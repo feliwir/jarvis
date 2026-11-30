@@ -253,6 +253,22 @@ pub fn futex_wake(address: *const u32, count: u64) -> Result<u64, SysError> {
     call(syscall::FUTEX_WAKE, [address as u64, count, 0, 0, 0, 0]).map(|v| v[0])
 }
 
+/// Sleeps and wakes with futexes, for queues between single threads.
+pub struct Futex;
+
+impl jarvis_ipc::Waker for Futex {
+    fn wait(&self, word: &core::sync::atomic::AtomicU32, value: u32) {
+        // A changed value or a spurious wakeup both just mean "recheck".
+        let _ = futex_wait(word.as_ptr(), value);
+    }
+
+    fn wake(&self, word: &core::sync::atomic::AtomicU32) {
+        let _ = futex_wake(word.as_ptr(), u64::MAX);
+    }
+}
+
+pub use jarvis_ipc as ipc;
+
 // ---- processes ----
 
 /// How a process ended.

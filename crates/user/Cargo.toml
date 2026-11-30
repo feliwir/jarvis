@@ -7,3 +7,4 @@ license.workspace = true
 
 [dependencies]
 jarvis-abi.workspace = true
+jarvis-ipc.workspace = true

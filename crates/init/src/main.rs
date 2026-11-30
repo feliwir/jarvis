@@ -9,10 +9,11 @@
 #![no_std]
 #![no_main]
 
+use jarvis_user::syscall::MAP_WRITE;
 use jarvis_user::{
-    AuditKind, BootTable, CapId, Exit, Rights, SysError, audit_read, boot, cap_derive,
-    endpoint_create, exit, irq_create, notification_create, notification_wait, ports_create,
-    println, signal, spawn, system_info, wait,
+    AuditKind, BootTable, CapId, Exit, Futex, Rights, SysError, audit_read, boot, cap_delete,
+    cap_derive, endpoint_create, exit, ipc, irq_create, map, memory_create, notification_create,
+    notification_wait, ports_create, println, signal, spawn, system_info, unmap, wait,
 };
 
 /// The test program among the boot programs.
@@ -29,6 +30,7 @@ mod role {
     pub const RTC: u64 = 6;
     pub const QUICK: u64 = 7;
     pub const SIGNALLER: u64 = 9;
+    pub const PIPE_WRITER: u64 = 10;
 }
 
 /// Badge on the client's endpoint capability; the server checks it.
@@ -260,6 +262,7 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
     checks.check(leaked == 0, "frames leaked");
 
     check_notifications(image, image_size, checks);
+    check_pipe(image, image_size, checks);
 
     // A blocking audit read wakes up when an event arrives.
     let quick = require(spawn(image, image_size, 64, role::QUICK, [None, None]), 105);
@@ -357,4 +360,59 @@ fn check_notifications(image: CapId, image_size: u64, checks: &mut Checks) {
         "a wait wakes when another process signals",
     );
     checks.check(wait(signaller) == Ok(Exit::Code(0)), "the signaller exited");
+}
+
+/// Where init maps the pipe's memory.
+const PIPE_AT: u64 = 0x4000_0000;
+const PIPE_BYTES: u64 = 256 * 1024;
+
+/// A child streams bytes through a pipe in shared memory; init reads them.
+/// The pipe holds far less than the stream, so both sides have to sleep
+/// and wake each other through futexes many times.
+fn check_pipe(image: CapId, image_size: u64, checks: &mut Checks) {
+    let memory = require(memory_create(1), 120);
+    require(map(memory, PIPE_AT, MAP_WRITE), 121);
+    // SAFETY: the page was just mapped here and nothing else uses it yet.
+    let pipe = unsafe { ipc::Pipe::create(PIPE_AT as *mut u8, PAGE as usize) };
+    let Some(pipe) = pipe else { exit(122) };
+    let caps = [Some((memory, Rights::READ | Rights::WRITE)), None];
+    let writer = require(
+        spawn(
+            image,
+            image_size,
+            64,
+            role::PIPE_WRITER | PIPE_BYTES << 8,
+            caps,
+        ),
+        123,
+    );
+
+    let mut buffer = [0u8; 512];
+    let mut received = 0u64;
+    let mut intact = true;
+    loop {
+        let n = pipe.read(&mut buffer, &Futex);
+        if n == 0 {
+            break;
+        }
+        intact &= buffer[..n]
+            .iter()
+            .enumerate()
+            .all(|(i, &byte)| byte == ((received + i as u64) * 31 % 253) as u8);
+        received += n as u64;
+    }
+    let _ = println!(
+        checks.console,
+        "pipe: {received} bytes through a {} byte buffer",
+        pipe.capacity()
+    );
+    checks.check(
+        received == PIPE_BYTES && intact,
+        "the pipe delivered the stream intact",
+    );
+    checks.check(wait(writer) == Ok(Exit::Code(0)), "the pipe writer exited");
+    checks.check(
+        unmap(PIPE_AT).is_ok() && cap_delete(memory).is_ok(),
+        "the pipe is released",
+    );
 }

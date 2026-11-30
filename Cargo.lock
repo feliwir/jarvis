@@ -21,6 +21,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "jarvis-ipc"
+version = "0.0.1"
+
+[[package]]
 name = "jarvis-kcore"
 version = "0.0.1"
 dependencies = [
@@ -40,4 +44,5 @@ name = "jarvis-user"
 version = "0.0.1"
 dependencies = [
  "jarvis-abi",
+ "jarvis-ipc",
 ]

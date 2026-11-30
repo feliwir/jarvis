@@ -1,0 +1,6 @@
+[package]
+name = "jarvis-ipc"
+description = "Queues in shared memory, for talking between processes without the kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true

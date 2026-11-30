@@ -29,6 +29,7 @@ mod role {
     pub const QUICK: u64 = 7;
     pub const OLD_ENTRY: u64 = 8;
     pub const SIGNALLER: u64 = 9;
+    pub const PIPE_WRITER: u64 = 10;
 }
 
 const PAGE: u64 = 4096;
@@ -63,6 +64,7 @@ extern "C" fn _start(arg: u64, first: u64, second: u64) -> ! {
         role::QUICK => "quick",
         role::OLD_ENTRY => "old-entry",
         role::SIGNALLER => "signaller",
+        role::PIPE_WRITER => "pipe-writer",
         _ => "intruder",
     };
     check(set_name(name).is_ok(), 99);
@@ -74,6 +76,7 @@ extern "C" fn _start(arg: u64, first: u64, second: u64) -> ! {
         role::WORKER => worker(first),
         role::RTC => rtc(first, second),
         role::QUICK => {}
+        role::PIPE_WRITER => pipe_writer(first, detail),
         role::SIGNALLER => {
             let Some(notification) = first else { exit(1) };
             check(jarvis_user::signal(notification).is_ok(), 2);
@@ -489,4 +492,35 @@ fn rtc(irq: Option<CapId>, ports: Option<CapId>) {
         check(read(0x0c) & 0x40 != 0, 9);
     }
     write(0x0b, control & !0x40);
+}
+
+// ---- pipe writer: streaming through shared memory ----
+
+/// Where the writer maps the pipe's memory.
+const PIPE_AT: u64 = 0x4000_0000;
+
+/// Streams `total` bytes of a known pattern through the pipe in `memory`,
+/// then closes its end.
+fn pipe_writer(memory: Option<CapId>, total: u64) {
+    let Some(memory) = memory else { exit(1) };
+    check(map(memory, PIPE_AT, MAP_WRITE).is_ok(), 2);
+    // SAFETY: the memory is mapped here and holds a pipe the reader set up.
+    let pipe = unsafe { jarvis_user::ipc::Pipe::attach(PIPE_AT as *mut u8, PAGE as usize) };
+    let Some(pipe) = pipe else { exit(3) };
+    let mut chunk = [0u8; 300];
+    let mut sent = 0;
+    while sent < total {
+        let len = chunk.len().min((total - sent) as usize);
+        for (i, byte) in chunk[..len].iter_mut().enumerate() {
+            *byte = pipe_pattern(sent + i as u64);
+        }
+        check(pipe.write(&chunk[..len], &jarvis_user::Futex).is_ok(), 4);
+        sent += len as u64;
+    }
+    pipe.close_write(&jarvis_user::Futex);
+}
+
+/// The byte at `position` in the stream the writer sends.
+fn pipe_pattern(position: u64) -> u8 {
+    (position * 31 % 253) as u8
 }
