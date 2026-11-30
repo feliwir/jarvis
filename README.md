@@ -20,8 +20,18 @@ no filesystem and no AI code yet.
   itself, so tasks cannot opt out or forge records. The AI daemon is the task
   holding the capability to read that stream; it observes and proposes, and
   acts only through capabilities the user granted it.
-- **Apps** are WebAssembly components, including ones the AI daemon generates
-  on the device, each started with exactly the capabilities the user approved.
+- **Unix compatibility** is source-level: programs are recompiled for Jarvis
+  against a POSIX layer (a port of relibc plus userspace servers) that maps
+  files, pipes and processes onto capabilities. A process sees only the file
+  namespace it was handed. Linux binaries are not supported.
+- **Apps** come in two forms. Native processes run system services and Unix
+  programs such as the uutils coreutils. WebAssembly components run untrusted
+  apps, including ones the AI daemon generates on the device, each started
+  with exactly the capabilities the user approved.
+- **Graphics are optional.** The display server is an ordinary userspace
+  server and nothing depends on it, so the system runs headless. The AI
+  daemon's user channel is a protocol with a text frontend and, later, a
+  graphical one.
 
 ## Layout
 
@@ -87,8 +97,15 @@ have finished:
 | 0 | Kernel foundation: boot, console, capabilities, audit ring (done) |
 | 1 | Memory and traps: frame allocator, paging, heap, exceptions, timer (done) |
 | 2 | Tasks and IPC: userspace, scheduler, syscalls, capability transfer (done) |
-| 3 | Core servers: init, process manager, virtio drivers, filesystem |
-| 4 | WebAssembly runtime with capability-mapped imports |
-| 5 | AI daemon: audit consumer, model providers, data policy, user channel |
-| 6 | Just-in-time apps: generate, review, approve, launch |
-| 7 | aarch64 and riscv64, real hardware |
+| 3 | Kernel for real userspace: system-wide revocation, call/reply IPC, memory objects, threads, floating-point state, interrupts to userspace, spawn |
+| 4 | Core servers: init, process manager, console/TTY, in-memory filesystem, pipes, virtio block |
+| 5 | POSIX layer: relibc port, Rust `std` target, a shell, a first subset of uutils coreutils |
+| 6 | Networking and a WebAssembly runtime with WASI |
+| 7 | AI daemon with a text frontend: audit consumer, model providers, data policy |
+| 8 | Just-in-time apps: generate, review, approve, launch |
+| 9 | Graphics: display server, input, UI toolkit, graphical AI frontend |
+| 10 | aarch64 and riscv64, real hardware |
+
+The kernel builds on stable Rust. From milestone 5, userspace programs that
+use `std` need a nightly toolchain, because `std` has to be built for the
+Jarvis target.
