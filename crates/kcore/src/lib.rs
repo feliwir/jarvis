@@ -6,3 +6,6 @@
 
 pub mod audit;
 pub mod cspace;
+pub mod frame;
+pub mod heap;
+pub mod sync;
