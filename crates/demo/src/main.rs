@@ -27,6 +27,7 @@ mod role {
     pub const WORKER: u64 = 5;
     pub const RTC: u64 = 6;
     pub const QUICK: u64 = 7;
+    pub const OLD_ENTRY: u64 = 8;
 }
 
 const PAGE: u64 = 4096;
@@ -58,6 +59,13 @@ extern "C" fn _start(arg: u64, first: u64, second: u64) -> ! {
         role::WORKER => worker(first),
         role::RTC => rtc(first, second),
         role::QUICK => {}
+        role::OLD_ENTRY => {
+            // The kernel is entered only through `syscall`; the old
+            // interrupt gate is closed to user code.
+            // SAFETY: deliberately not; this must fault.
+            unsafe { asm!("int 0x80") };
+            exit(2)
+        }
         _ => intruder(),
     }
     exit(0)
@@ -270,6 +278,12 @@ fn launcher(image: Option<CapId>, console: Option<CapId>, image_pages: u64) {
         4,
     );
     check(wait(crasher) == Ok(Exit::Fault(14)), 5);
+
+    let old_entry = expect(
+        spawn(image, length, budget, role::OLD_ENTRY, [None, None]),
+        20,
+    );
+    check(wait(old_entry) == Ok(Exit::Fault(13)), 21);
 
     // These only fit in the launcher's budget if the budgets of the
     // finished children came back.

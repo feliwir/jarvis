@@ -4,6 +4,11 @@
 //! back a status and up to six values. Which registers is up to each
 //! architecture; the meaning of the numbers is defined here.
 //!
+//! On x86_64, the `syscall` instruction enters the kernel with the number
+//! in `rax` and the arguments in `rdi`, `rsi`, `rdx`, `r10`, `r8` and `r9`.
+//! The status comes back in `rax` and the values in the argument
+//! registers. `rcx` and `r11` are overwritten.
+//!
 //! Capabilities are named by handles ([`CapId::to_raw`]), valid only in the
 //! process that holds them. Where a call can pass a capability along, the
 //! argument is a transfer ([`pack_transfer`]) or [`NO_CAP`].

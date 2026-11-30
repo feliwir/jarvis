@@ -10,7 +10,9 @@ const BREAKPOINT: u64 = 3;
 const DOUBLE_FAULT: usize = 8;
 const PAGE_FAULT: u64 = 14;
 /// Software interrupt user code raises to make a system call.
-const SYSCALL: u64 = 0x80;
+/// Vector number the `syscall` entry puts in the frame. No interrupt uses
+/// it, and user code cannot raise it with `int`.
+pub const SYSCALL_VECTOR: u64 = 0x80;
 /// Interrupts enabled; bit 1 is always set.
 const RFLAGS_USER: u64 = 0x202;
 /// First vector used for hardware interrupts; 0..32 are CPU exceptions.
@@ -41,6 +43,7 @@ trap_stubs:
     .endr
 
     .balign 16
+    .global trap_common
 trap_common:
     pushq %rax
     pushq %rbx
@@ -197,8 +200,9 @@ struct Gate {
     offset_low: u16,
     selector: u16,
     ist: u8,
-    /// Present, interrupt gate (interrupts stay off in the handler), and
-    /// the lowest privilege allowed to raise it with `int`.
+    /// Present, ring 0 only, interrupt gate (interrupts stay off in the
+    /// handler). User code raising any vector with `int` gets a protection
+    /// fault; it enters the kernel through `syscall`.
     kind: u8,
     offset_mid: u16,
     offset_high: u32,
@@ -216,12 +220,12 @@ impl Gate {
         reserved: 0,
     };
 
-    fn new(handler: u64, ist: u8, user_callable: bool) -> Self {
+    fn new(handler: u64, ist: u8) -> Self {
         Self {
             offset_low: handler as u16,
             selector: gdt::KERNEL_CODE,
             ist,
-            kind: if user_callable { 0xee } else { 0x8e },
+            kind: 0x8e,
             offset_mid: (handler >> 16) as u16,
             offset_high: (handler >> 32) as u32,
             reserved: 0,
@@ -255,10 +259,7 @@ pub fn init() {
             } else {
                 0
             };
-            // User code may raise only the system-call vector; any other
-            // `int` from ring 3 becomes a protection fault.
-            let user_callable = vector as u64 == SYSCALL;
-            (*idt)[vector] = Gate::new(stubs + vector as u64 * STUB_SIZE, ist, user_callable);
+            (*idt)[vector] = Gate::new(stubs + vector as u64 * STUB_SIZE, ist);
         }
         let pointer = TablePointer {
             limit: (size_of_val(&*idt) - 1) as u16,
@@ -279,7 +280,7 @@ pub fn breakpoints() -> u64 {
 extern "C" fn trap_handler(frame: &mut TrapFrame) {
     let irq_base = IRQ_BASE as u64;
     match frame.vector {
-        SYSCALL if frame.is_from_user() => crate::sys::on_syscall(frame),
+        SYSCALL_VECTOR if frame.is_from_user() => crate::sys::on_syscall(frame),
         vector if vector < irq_base && frame.is_from_user() => {
             let address = (vector == PAGE_FAULT).then(fault_address);
             let fault = Fault {

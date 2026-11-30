@@ -4,6 +4,7 @@ mod limine;
 pub mod paging;
 mod pic;
 mod port;
+mod syscall;
 mod trap;
 
 use core::arch::asm;
@@ -197,6 +198,7 @@ extern "C" fn _start() -> ! {
     serial_init();
     gdt::init();
     trap::init();
+    syscall::init();
     pic::init();
     fpu::init();
     let protections = harden();

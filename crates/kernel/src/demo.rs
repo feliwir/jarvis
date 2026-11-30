@@ -161,19 +161,20 @@ fn verify(system: &mut System) -> bool {
         count(AuditKind::CapRevoke),
         count(AuditKind::CapDenied),
     );
-    // The launcher starts four more processes: a worker, a crasher and two
-    // that exit right away. The intruder and the crasher are stopped.
-    let processes = PROCESSES.len() + 4;
+    // The launcher starts five more processes: a worker, a crasher, one
+    // using the old system-call gate, and two that exit right away. The
+    // intruder and the two others that misbehave are stopped.
+    let processes = PROCESSES.len() + 5;
     check(
         count(AuditKind::TaskSpawn) == processes,
         "one spawn event per process",
     );
     check(
-        count(AuditKind::TaskFault) == 2,
-        "two processes were stopped",
+        count(AuditKind::TaskFault) == 3,
+        "three processes were stopped",
     );
     check(
-        count(AuditKind::TaskExit) == processes - 2,
+        count(AuditKind::TaskExit) == processes - 3,
         "the rest exited",
     );
     check(

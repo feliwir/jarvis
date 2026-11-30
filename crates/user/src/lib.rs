@@ -18,10 +18,11 @@ pub fn raw_syscall(number: u64, args: [u64; 6]) -> (u64, [u64; 6]) {
     let status;
     let mut values = args;
     // SAFETY: the kernel treats every argument as untrusted, touches only
-    // these registers, and does not use the caller's stack.
+    // these registers (and `rcx` and `r11`, which `syscall` itself uses),
+    // and does not use the caller's stack.
     unsafe {
         core::arch::asm!(
-            "int 0x80",
+            "syscall",
             inlateout("rax") number => status,
             inlateout("rdi") values[0],
             inlateout("rsi") values[1],
@@ -29,6 +30,8 @@ pub fn raw_syscall(number: u64, args: [u64; 6]) -> (u64, [u64; 6]) {
             inlateout("r10") values[3],
             inlateout("r8") values[4],
             inlateout("r9") values[5],
+            lateout("rcx") _,
+            lateout("r11") _,
             options(nostack),
         );
     }
