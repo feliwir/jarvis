@@ -12,7 +12,8 @@
 #   OVMF_CODE   UEFI firmware image
 #   QEMU_ARGS   extra arguments appended to the QEMU command line
 #   JARVIS_KVM  0 to emulate the CPU even where KVM is available
-#   JARVIS_MEMORY  guest memory (default 4G)
+#   JARVIS_MEMORY  guest memory (default 8G)
+#   JARVIS_DISK_SIZE  size of a newly made data disk (default 8G, sparse)
 #   JARVIS_DISK, JARVIS_SCRATCH  other image files for the data and scratch
 #               disks, e.g. to run a second machine next to one in use
 #   JARVIS_EXTRA  more programs (paths, space-separated) to put on the boot
@@ -150,7 +151,7 @@ if [ "$magic" != "ef53" ]; then
     rm -f "$disk"
     mkdir -p "$root/disk"
     "$(command -v mke2fs || echo /usr/sbin/mke2fs)" -q -F -t ext2 -O ^dir_index,^resize_inode -b 4096 -L data \
-        -d "$root/disk" "$disk" 1G
+        -d "$root/disk" "$disk" "${JARVIS_DISK_SIZE:-8G}"
 fi
 scratch=${JARVIS_SCRATCH:-$root/target/scratch-x86.img}
 if [ ! -f "$scratch" ]; then
@@ -166,7 +167,7 @@ fi
 
 echo "run-x86: booting; the checks take a little while before the shell appears" >&2
 "$qemu" \
-    -machine q35 "${accel[@]}" -m "${JARVIS_MEMORY:-4G}" \
+    -machine q35 "${accel[@]}" -m "${JARVIS_MEMORY:-8G}" \
     -drive if=pflash,format=raw,readonly=on,file="$ovmf" \
     -drive format=raw,file=fat:rw:"$esp" \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \

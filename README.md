@@ -112,7 +112,7 @@ shell prompt. There is no AI code yet.
 | `tools/build-relibc.sh` | Fetches relibc at a pinned commit and builds it for Jarvis |
 | `tools/build-coreutils.sh` | Builds the uutils programs listed in `tools/coreutils.txt` |
 | `tools/jarvis-ld.sh` | Links a program against relibc for Jarvis |
-| `tools/fetch-model.sh` | Downloads the pinned language model into `disk/models` |
+| `tools/fetch-model.sh` | Downloads the pinned language models into `disk/models`: Qwen2.5-1.5B-Instruct for the assistant, SmolLM2-135M for quick tests |
 
 The libraries without hardware or system-call dependencies (`abi`, `kcore`,
 `ipc`, `tmpfs`, `tty`, `proto`) are tested on the host, and so is the
@@ -138,10 +138,11 @@ sudo apt install qemu-system-x86 ovmf
 
 Where this user may use `/dev/kvm`, QEMU runs with hardware
 virtualisation and the host's CPU (set `JARVIS_KVM=0` to emulate instead);
-the machine gets 4 GiB (`JARVIS_MEMORY`).
+the machine gets 8 GiB (`JARVIS_MEMORY`).
 
 The machine has two virtio disks in `target/`. `disk-x86.img` holds an
-ext2 file system labelled `data`, made once from the files in `disk/`
+ext2 file system labelled `data`, 8 GiB and sparse, made once from the
+files in `disk/`
 (which git ignores) and mounted at `/mnt/data`; it keeps what is written
 to it. Delete it to make a fresh one. `scratch-x86.img` has no file
 system; the boot checks write to it. With the e2fsprogs tools you can
@@ -210,7 +211,8 @@ capabilities it needs, and verifies the outcome:
   then ask it questions.
 - If the model is on the data disk (`tools/fetch-model.sh`, then delete
   `target/disk-x86.img` so it is made again), **infer** answers a short
-  prompt with SmolLM2-135M, a quantised model, on the CPU through candle.
+  prompt with SmolLM2-135M, a small quantised model, on the CPU through
+  candle; the assistant uses Qwen2.5-1.5B-Instruct.
 - **jsh** runs a script of coreutils commands with pipes, redirections,
   `/dev/null` and `$?`, and its output must match exactly.
 
@@ -243,8 +245,9 @@ editing itself is tested on the host.
   every exec reads the whole program file into memory first.
 - No C headers yet: C programs cannot be compiled for Jarvis until relibc's
   headers are generated (they need `cbindgen`).
-- The assistant's answers are only as good as the model: SmolLM2-135M
-  gets simple facts right but rambles and invents beyond them.
+- The assistant's answers are only as good as the model. Qwen2.5-1.5B
+  answers from the facts it is given; it still decodes greedily, without a
+  penalty for repeating itself.
 - There are no users or permissions; every process runs as root (uid 0)
   and sees the root it was given.
 - The kernel ends the run when no thread can continue and nothing is waiting

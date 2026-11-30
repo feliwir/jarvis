@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Downloads the model the boot image's inference test uses into
-# disk/models, where the data disk is made from: SmolLM2-135M-Instruct,
-# quantised to 8 bits (about 145 MB), and its tokenizer. Both are pinned
-# to a revision and checked against a SHA-256.
+# Downloads the language models into disk/models, where the data disk is
+# made from: Qwen2.5-1.5B-Instruct, quantised to 4 bits (about 1.1 GB),
+# the assistant's model, and SmolLM2-135M-Instruct (about 145 MB), a small
+# one for quick tests; each with its tokenizer. All are pinned to a
+# revision and checked against a SHA-256.
 #
 # The data disk is made from disk/ only when it does not exist yet; after
 # fetching, delete target/disk-x86.img to have the model on it.
@@ -23,6 +24,12 @@ fetch() {
     mv "$models/$file.partial" "$models/$file"
 }
 
+fetch https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/91cad51170dc346986eccefdc2dd33a9da36ead9/qwen2.5-1.5b-instruct-q4_k_m.gguf \
+    qwen2.5-1.5b-instruct-q4_k_m.gguf \
+    6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e
+fetch https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct/resolve/989aa7980e4cf806f80c7fef2b1adb7bc71aa306/tokenizer.json \
+    qwen2.5-1.5b-instruct-tokenizer.json \
+    c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539
 fetch https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/09816acd5d99df7be770d85ea30822623dab342c/SmolLM2-135M-Instruct-Q8_0.gguf \
     smollm2-135m-instruct-q8_0.gguf \
     5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83

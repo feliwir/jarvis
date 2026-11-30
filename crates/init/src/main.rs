@@ -1396,8 +1396,14 @@ fn check_processes(
 /// Set when the kernel command line asks for a shell after the checks.
 static INTERACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// The model the inference check uses, on the data disk.
-const MODEL: &str = "mnt/data/models/smollm2-135m-instruct-q8_0.gguf";
+/// The small model the inference check uses, on the data disk, and its
+/// tokenizer.
+const SMALL_MODEL: &str = "mnt/data/models/smollm2-135m-instruct-q8_0.gguf";
+const SMALL_TOKENIZER: &str = "/mnt/data/models/smollm2-135m-instruct-tokenizer.json";
+/// The assistant's model (the `llm` library's default).
+/// [`SMALL_MODEL`] as an absolute path, for programs.
+const SMALL_MODEL_PATH: &str = "/mnt/data/models/smollm2-135m-instruct-q8_0.gguf";
+const ASSISTANT_MODEL: &str = "mnt/data/models/qwen2.5-1.5b-instruct-q4_k_m.gguf";
 
 /// If the model is on the data disk, has it answer a short prompt: the
 /// program must print something and exit with 0. Its memory grows from the
@@ -1412,7 +1418,7 @@ fn check_inference(
 ) {
     use jarvis_user::file::READ_ACCESS;
     use jarvis_user::process::{EXITED, SLOT_PIPES, SLOT_ROOT};
-    if root.stat_path(buffer, MODEL).is_err() {
+    if root.stat_path(buffer, SMALL_MODEL).is_err() {
         let _ = println!(
             checks.console,
             "inference: no model on the data disk; tools/fetch-model.sh fetches one"
@@ -1431,7 +1437,16 @@ fn check_inference(
     let started = manager.spawn(
         buffer,
         program,
-        &["infer", "--tokens", "16", "What is an operating system?"],
+        &[
+            "infer",
+            "--model",
+            SMALL_MODEL_PATH,
+            "--tokenizer",
+            SMALL_TOKENIZER,
+            "--tokens",
+            "16",
+            "What is an operating system?",
+        ],
         &[],
         "/",
         &files,
@@ -1466,7 +1481,7 @@ fn start_assistant(
     use jarvis_user::process::{
         EXITED, SLOT_ASSISTANT, SLOT_AUDIT, SLOT_PIPES, SLOT_ROOT, SLOT_SERVE,
     };
-    if root.stat_path(buffer, MODEL).is_err() {
+    if root.stat_path(buffer, ASSISTANT_MODEL).is_err() {
         let _ = println!(
             checks.console,
             "assistant: no model on the data disk, not started"

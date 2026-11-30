@@ -1,22 +1,37 @@
 //! Local language models: a quantised GGUF model of the Llama family
-//! (SmolLM2, Llama, Mistral, ...) loaded with candle, chatted with in the
-//! ChatML format.
+//! (SmolLM2, Llama, Mistral, ...) or of Qwen2 (Qwen2, Qwen2.5), loaded
+//! with candle, chatted with in the ChatML format.
 
 use std::time::{Duration, Instant};
 
 use candle_core::quantized::gguf_file;
 use candle_core::{Device, Tensor};
 use candle_transformers::generation::LogitsProcessor;
-use candle_transformers::models::quantized_llama::ModelWeights;
+use candle_transformers::models::{quantized_llama, quantized_qwen2};
 use tokenizers::Tokenizer;
 
-pub const DEFAULT_MODEL: &str = "/mnt/data/models/smollm2-135m-instruct-q8_0.gguf";
-pub const DEFAULT_TOKENIZER: &str = "/mnt/data/models/smollm2-135m-instruct-tokenizer.json";
+pub const DEFAULT_MODEL: &str = "/mnt/data/models/qwen2.5-1.5b-instruct-q4_k_m.gguf";
+pub const DEFAULT_TOKENIZER: &str = "/mnt/data/models/qwen2.5-1.5b-instruct-tokenizer.json";
+
+/// The model's weights, by architecture.
+enum Weights {
+    Llama(quantized_llama::ModelWeights),
+    Qwen2(quantized_qwen2::ModelWeights),
+}
+
+impl Weights {
+    fn forward(&mut self, input: &Tensor, position: usize) -> candle_core::Result<Tensor> {
+        match self {
+            Self::Llama(weights) => weights.forward(input, position),
+            Self::Qwen2(weights) => weights.forward(input, position),
+        }
+    }
+}
 /// The end of a turn in the ChatML format SmolLM2 and Qwen use.
 const END_OF_TURN: &str = "<|im_end|>";
 
 pub struct Model {
-    weights: ModelWeights,
+    weights: Weights,
     tokenizer: Tokenizer,
     device: Device,
     /// How long loading took.
@@ -61,8 +76,24 @@ impl Model {
         let device = Device::Cpu;
         let mut file = std::fs::File::open(model).map_err(|e| format!("{model}: {e}"))?;
         let content = gguf_file::Content::read(&mut file).map_err(|e| format!("{model}: {e}"))?;
-        let weights =
-            ModelWeights::from_gguf(content, &mut file, &device).map_err(|e| e.to_string())?;
+        let architecture = content
+            .metadata
+            .get("general.architecture")
+            .and_then(|value| value.to_string().ok())
+            .cloned()
+            .unwrap_or_default();
+        let weights = match architecture.as_str() {
+            "qwen2" => quantized_qwen2::ModelWeights::from_gguf(content, &mut file, &device)
+                .map(Weights::Qwen2),
+            "llama" => quantized_llama::ModelWeights::from_gguf(content, &mut file, &device)
+                .map(Weights::Llama),
+            other => {
+                return Err(format!(
+                    "{model}: models of type \"{other}\" are not supported"
+                ));
+            }
+        }
+        .map_err(|e| e.to_string())?;
         let tokenizer = Tokenizer::from_file(tokenizer).map_err(|e| format!("{tokenizer}: {e}"))?;
         Ok(Self {
             weights,
