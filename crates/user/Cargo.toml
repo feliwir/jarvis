@@ -1,0 +1,9 @@
+[package]
+name = "jarvis-user"
+description = "Runtime for native Jarvis userspace programs: system calls and panic handling"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+jarvis-abi.workspace = true

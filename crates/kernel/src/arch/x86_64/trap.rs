@@ -4,10 +4,15 @@ use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::{gdt, pic};
+use crate::arch::Fault;
 
 const BREAKPOINT: u64 = 3;
 const DOUBLE_FAULT: usize = 8;
 const PAGE_FAULT: u64 = 14;
+/// Software interrupt user code raises to make a system call.
+const SYSCALL: u64 = 0x80;
+/// Interrupts enabled; bit 1 is always set.
+const RFLAGS_USER: u64 = 0x202;
 /// First vector used for hardware interrupts; 0..32 are CPU exceptions.
 pub const IRQ_BASE: u8 = 32;
 
@@ -55,6 +60,7 @@ trap_common:
     movq %rsp, %rdi
     cld
     call trap_handler
+trap_return:
     popq %r15
     popq %r14
     popq %r13
@@ -72,17 +78,25 @@ trap_common:
     popq %rax
     addq $16, %rsp
     iretq
+
+    // Resumes the context at %rdi without having come from a trap.
+    .global trap_resume
+trap_resume:
+    movq %rdi, %rsp
+    jmp trap_return
 "#,
     options(att_syntax)
 );
 
 unsafe extern "C" {
     static trap_stubs: u8;
+    fn trap_resume(frame: *const TrapFrame) -> !;
 }
 
-/// Machine state saved by the entry stubs, lowest address first.
+/// Machine state saved by the entry stubs, lowest address first. This is
+/// also what the kernel keeps for a task that is not running.
 #[repr(C)]
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct TrapFrame {
     pub r15: u64,
     pub r14: u64,
@@ -109,13 +123,58 @@ pub struct TrapFrame {
     pub ss: u64,
 }
 
+impl TrapFrame {
+    /// The state of a task about to run `entry` in user mode for the first
+    /// time, as if called with `args`.
+    pub fn user(entry: u64, stack_top: u64, args: [u64; 3]) -> Self {
+        Self {
+            rip: entry,
+            cs: gdt::USER_CODE as u64,
+            rflags: RFLAGS_USER,
+            // What a function sees on entry: 8 below a 16-byte boundary.
+            rsp: stack_top - 8,
+            ss: gdt::USER_DATA as u64,
+            rdi: args[0],
+            rsi: args[1],
+            rdx: args[2],
+            ..Self::default()
+        }
+    }
+
+    /// System-call number and arguments.
+    pub fn syscall(&self) -> (u64, [u64; 6]) {
+        (
+            self.rax,
+            [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9],
+        )
+    }
+
+    /// Sets what the task sees when its system call returns.
+    pub fn set_result(&mut self, status: u64, values: [u64; 6]) {
+        self.rax = status;
+        [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9] = values;
+    }
+
+    fn is_from_user(&self) -> bool {
+        self.cs & 3 == 3
+    }
+}
+
+/// Starts running `context`, abandoning the current stack.
+pub fn resume(context: &TrapFrame) -> ! {
+    // SAFETY: the frame is a complete saved state, and `trap_resume` only
+    // reads it.
+    unsafe { trap_resume(context) }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Gate {
     offset_low: u16,
     selector: u16,
     ist: u8,
-    /// Present, ring 0, interrupt gate (interrupts stay off in the handler).
+    /// Present, interrupt gate (interrupts stay off in the handler), and
+    /// the lowest privilege allowed to raise it with `int`.
     kind: u8,
     offset_mid: u16,
     offset_high: u32,
@@ -133,12 +192,12 @@ impl Gate {
         reserved: 0,
     };
 
-    fn new(handler: u64, ist: u8) -> Self {
+    fn new(handler: u64, ist: u8, user_callable: bool) -> Self {
         Self {
             offset_low: handler as u16,
             selector: gdt::KERNEL_CODE,
             ist,
-            kind: 0x8e,
+            kind: if user_callable { 0xee } else { 0x8e },
             offset_mid: (handler >> 16) as u16,
             offset_high: (handler >> 32) as u32,
             reserved: 0,
@@ -172,7 +231,10 @@ pub fn init() {
             } else {
                 0
             };
-            (*idt)[vector] = Gate::new(stubs + vector as u64 * STUB_SIZE, ist);
+            // User code may raise only the system-call vector; any other
+            // `int` from ring 3 becomes a protection fault.
+            let user_callable = vector as u64 == SYSCALL;
+            (*idt)[vector] = Gate::new(stubs + vector as u64 * STUB_SIZE, ist, user_callable);
         }
         let pointer = TablePointer {
             limit: (size_of_val(&*idt) - 1) as u16,
@@ -187,23 +249,32 @@ pub fn breakpoints() -> u64 {
     BREAKPOINTS.load(Ordering::Relaxed)
 }
 
-/// Rust side of every trap. Runs with interrupts off.
+/// Rust side of every trap. Runs with interrupts off. On return, the state
+/// in `frame` is resumed, which need not be the one that trapped.
 #[unsafe(no_mangle)]
 extern "C" fn trap_handler(frame: &mut TrapFrame) {
     let irq_base = IRQ_BASE as u64;
     match frame.vector {
+        SYSCALL if frame.is_from_user() => crate::sys::on_syscall(frame),
+        vector if vector < irq_base && frame.is_from_user() => {
+            let address = (vector == PAGE_FAULT).then(fault_address);
+            let fault = Fault {
+                number: vector,
+                error: frame.error,
+                address,
+                ip: frame.rip,
+            };
+            crate::sys::on_fault(frame, fault);
+        }
         BREAKPOINT => {
             BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
         }
         PAGE_FAULT => {
-            let address: u64;
-            // SAFETY: reading CR2 has no side effects.
-            unsafe {
-                asm!("mov {}, cr2", out(reg) address, options(nomem, nostack, preserves_flags))
-            };
             panic!(
-                "page fault at {address:#x} (error {:#x}) from rip {:#x}\n{frame:#x?}",
-                frame.error, frame.rip
+                "page fault at {:#x} (error {:#x}) from rip {:#x}\n{frame:#x?}",
+                fault_address(),
+                frame.error,
+                frame.rip
             );
         }
         vector if vector < irq_base => {
@@ -215,12 +286,21 @@ extern "C" fn trap_handler(frame: &mut TrapFrame) {
         vector if vector < irq_base + pic::LINES => {
             let line = (vector - irq_base) as u8;
             if pic::begin(line) {
+                // Acknowledge first: the timer handler may switch tasks.
+                pic::end(line);
                 if line == pic::TIMER_LINE {
                     crate::time::tick();
+                    crate::sys::on_timer(frame);
                 }
-                pic::end(line);
             }
         }
         vector => panic!("unexpected interrupt vector {vector}"),
     }
+}
+
+fn fault_address() -> u64 {
+    let address: u64;
+    // SAFETY: reading CR2 has no side effects.
+    unsafe { asm!("mov {}, cr2", out(reg) address, options(nomem, nostack, preserves_flags)) };
+    address
 }

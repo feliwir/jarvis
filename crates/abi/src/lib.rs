@@ -15,6 +15,11 @@ pub struct TaskId(pub u32);
 #[repr(transparent)]
 pub struct ObjectId(pub u64);
 
+impl ObjectId {
+    /// Placeholder where an event concerns no particular object.
+    pub const NONE: Self = Self(u64::MAX);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ObjectKind {

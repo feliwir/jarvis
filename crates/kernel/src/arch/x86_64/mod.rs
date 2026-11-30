@@ -9,11 +9,18 @@ use core::arch::asm;
 
 use super::{BootInfo, MemRegion};
 
+pub use trap::{TrapFrame as Context, resume};
+
 pub const NAME: &str = "x86_64";
 
 /// The heap's virtual range. Far from both the direct map at the bottom of
 /// the kernel half and the kernel image in the top 2 GiB.
 pub const KERNEL_HEAP_BASE: u64 = 0xffff_c000_0000_0000;
+/// End of the lower canonical half.
+pub const USER_END: u64 = 0x0000_8000_0000_0000;
+/// Where a new task's stack ends. The page above stays unmapped.
+pub const USER_STACK_TOP: u64 = 0x0000_7fff_ffff_f000;
+pub const ELF_MACHINE: u16 = jarvis_kcore::elf::MACHINE_X86_64;
 
 const COM1: u16 = 0x3f8;
 /// QEMU `isa-debug-exit` device; absent on real hardware, where writes to it
@@ -56,10 +63,42 @@ pub fn start_timer(hz: u32) {
     pic::start_timer(hz);
 }
 
-pub fn interrupts_enable() {
-    // SAFETY: the IDT is loaded before `kmain` runs, so every interrupt has
-    // a handler.
-    unsafe { asm!("sti", options(nomem, nostack)) };
+/// Turns on the CPU's protections against the kernel being tricked into
+/// using user memory, where the CPU has them. Returns their names.
+fn harden() -> [Option<&'static str>; 3] {
+    const CR4_UMIP: u64 = 1 << 11;
+    const CR4_SMEP: u64 = 1 << 20;
+    const CR4_SMAP: u64 = 1 << 21;
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+
+    let mut enabled = [None; 3];
+    if __cpuid(0).eax < 7 {
+        return enabled;
+    }
+    let features = __cpuid_count(7, 0);
+    let mut bits = 0;
+    // Kernel never executes user pages.
+    if features.ebx & 1 << 7 != 0 {
+        bits |= CR4_SMEP;
+        enabled[0] = Some("smep");
+    }
+    // Kernel never reads or writes user pages; it reaches user memory
+    // through the direct map after checking the task's page tables.
+    if features.ebx & 1 << 20 != 0 {
+        bits |= CR4_SMAP;
+        enabled[1] = Some("smap");
+    }
+    // User code cannot read the addresses of kernel tables.
+    if features.ecx & 1 << 2 != 0 {
+        bits |= CR4_UMIP;
+        enabled[2] = Some("umip");
+    }
+    // SAFETY: each bit is set only if the CPU reports the feature, and the
+    // kernel does none of the things they forbid.
+    unsafe {
+        asm!("mov {tmp}, cr4", "or {tmp}, {bits}", "mov cr4, {tmp}", tmp = out(reg) _, bits = in(reg) bits, options(nostack));
+    }
+    enabled
 }
 
 /// Checks that an exception enters the handler and returns to the code that
@@ -93,6 +132,7 @@ extern "C" fn _start() -> ! {
     gdt::init();
     trap::init();
     pic::init();
+    let protections = harden();
     if !limine::supported() {
         panic!(
             "bootloader does not speak Limine base revision {}",
@@ -109,7 +149,13 @@ extern "C" fn _start() -> ! {
         usable: [MemRegion::default(); BootInfo::MAX_REGIONS],
         usable_count: 0,
         direct_map_offset,
+        modules: [&[]; BootInfo::MAX_MODULES],
+        module_count: 0,
     };
+    for module in limine::modules().take(BootInfo::MAX_MODULES) {
+        boot.modules[boot.module_count] = module;
+        boot.module_count += 1;
+    }
     for region in regions.iter().filter(|r| r.kind == limine::MEMMAP_USABLE) {
         // Regions beyond the table are left unused rather than failing boot.
         if let Some(slot) = boot.usable.get_mut(boot.usable_count) {
@@ -120,5 +166,20 @@ extern "C" fn _start() -> ! {
             boot.usable_count += 1;
         }
     }
+    crate::kprintln!("cpu: protections:{}", Protections(protections));
     crate::kmain(&boot)
+}
+
+struct Protections([Option<&'static str>; 3]);
+
+impl core::fmt::Display for Protections {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.0.iter().all(Option::is_none) {
+            return f.write_str(" none");
+        }
+        self.0
+            .iter()
+            .flatten()
+            .try_for_each(|name| write!(f, " {name}"))
+    }
 }

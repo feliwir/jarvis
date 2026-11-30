@@ -1,22 +1,24 @@
 //! Four-level page tables.
 //!
-//! These functions edit the address space the CPU is currently running in,
-//! which for now is the one the bootloader built: the kernel image at its
-//! link address and all usable RAM in the direct map. Page-table frames are
-//! reached through the direct map.
+//! The upper half of every address space is the kernel's and is shared: all
+//! spaces point at the same kernel page tables. The lower half belongs to
+//! the task. Page-table frames are reached through the direct map.
 
 use core::arch::asm;
 
-use crate::arch::{MapError, MapFlags, PAGE_SIZE};
+use crate::arch::{MapError, MapFlags, PAGE_SIZE, USER_END};
 use crate::mm;
 
 const PRESENT: u64 = 1 << 0;
 const WRITABLE: u64 = 1 << 1;
+const USER: u64 = 1 << 2;
 const LARGE: u64 = 1 << 7;
 const NO_EXECUTE: u64 = 1 << 63;
 const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 
 const ENTRIES: usize = 512;
+/// Root-table entries below this index map the user half.
+const USER_ROOT_ENTRIES: usize = ENTRIES / 2;
 type Table = [u64; ENTRIES];
 
 /// Index into the table at `level` (3 is the root, 0 holds the pages).
@@ -24,118 +26,230 @@ fn index(virt: u64, level: u32) -> usize {
     (virt >> (12 + 9 * level)) as usize % ENTRIES
 }
 
-fn root() -> *mut Table {
+fn table(phys: u64) -> *mut Table {
+    mm::phys_to_virt(phys).cast()
+}
+
+fn active_root() -> u64 {
     let cr3: u64;
     // SAFETY: reading CR3 has no side effects.
     unsafe { asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags)) };
-    mm::phys_to_virt(cr3 & ADDRESS).cast()
+    cr3 & ADDRESS
 }
 
-/// Walks to the lowest-level table for `virt`. Returns a pointer to the
-/// page's entry, or the error that stopped the walk. With `alloc_frame`,
-/// missing tables are created; without, a missing table is `Ok(None)`.
-///
-/// # Safety
-/// The active page tables must be well-formed and reachable through the
-/// direct map, and nothing else may be editing them.
-unsafe fn walk(
-    virt: u64,
-    mut alloc_frame: Option<&mut dyn FnMut() -> Option<u64>>,
-) -> Result<Option<*mut u64>, MapError> {
-    let mut table = root();
-    for level in [3, 2, 1] {
-        // SAFETY: `table` is a live page table per this function's contract.
-        let entry = unsafe { &mut (*table)[index(virt, level)] };
-        if *entry & PRESENT == 0 {
-            let Some(alloc_frame) = alloc_frame.as_mut() else {
-                return Ok(None);
-            };
-            let frame = alloc_frame().ok_or(MapError::OutOfFrames)?;
-            // SAFETY: the frame is fresh from the allocator, so nothing else
-            // refers to it, and it is in the direct map.
-            unsafe { mm::phys_to_virt(frame).write_bytes(0, PAGE_SIZE as usize) };
-            // Permissions are enforced at the page entry, so tables allow
-            // everything the kernel may need below them.
-            *entry = frame | PRESENT | WRITABLE;
-        } else if *entry & LARGE != 0 {
-            return Err(MapError::LargePage);
+/// A set of page tables. This is a handle: dropping it frees nothing, see
+/// [`destroy`](Self::destroy).
+#[derive(Debug, PartialEq, Eq)]
+pub struct AddressSpace {
+    /// Physical address of the root table.
+    root: u64,
+}
+
+impl AddressSpace {
+    /// The address space the CPU is running in.
+    pub fn active() -> Self {
+        Self {
+            root: active_root(),
         }
-        table = mm::phys_to_virt(*entry & ADDRESS).cast();
     }
-    // SAFETY: as above.
-    Ok(Some(unsafe { &raw mut (*table)[index(virt, 0)] }))
-}
 
-/// Maps the page at `virt` to the frame at `phys`. Page tables that do not
-/// exist yet are taken from `alloc_frame`.
-///
-/// # Safety
-/// The mapping must not alias memory in a way that breaks Rust's rules:
-/// `phys` must be a frame the caller owns. See also [`walk`].
-pub unsafe fn map_page(
-    virt: u64,
-    phys: u64,
-    flags: MapFlags,
-    alloc_frame: &mut dyn FnMut() -> Option<u64>,
-) -> Result<(), MapError> {
-    assert!(
-        virt.is_multiple_of(PAGE_SIZE) && phys.is_multiple_of(PAGE_SIZE),
-        "unaligned mapping"
-    );
-    // SAFETY: forwarded to the caller.
-    let entry = unsafe { walk(virt, Some(alloc_frame))? }.expect("walk creates missing tables");
-    // SAFETY: `walk` returned a pointer into a live table.
-    unsafe {
-        if *entry & PRESENT != 0 {
-            return Err(MapError::AlreadyMapped);
+    /// Creates an address space with the kernel half of the active one and
+    /// an empty user half. `None` if no frame is free.
+    ///
+    /// Kernel mappings added later are visible here only if they fall under
+    /// a root entry that already exists, which holds for the kernel image,
+    /// the direct map and the heap.
+    pub fn new_user() -> Option<Self> {
+        let root = mm::alloc_frame()?;
+        // SAFETY: the new frame is unaliased and in the direct map; the
+        // active root is a live table that is only read.
+        unsafe {
+            let (new, active) = (&mut *table(root), &*table(active_root()));
+            new[..USER_ROOT_ENTRIES].fill(0);
+            new[USER_ROOT_ENTRIES..].copy_from_slice(&active[USER_ROOT_ENTRIES..]);
         }
-        let mut bits = phys | PRESENT;
-        if flags.writable {
-            bits |= WRITABLE;
-        }
-        if !flags.executable {
-            bits |= NO_EXECUTE;
-        }
-        // The entry was not present, so no stale translation can be cached.
-        *entry = bits;
+        Some(Self { root })
     }
-    Ok(())
-}
 
-/// Removes the mapping of the page at `virt` and returns the frame it
-/// pointed to. Page tables are left in place.
-///
-/// # Safety
-/// Nothing may use the page afterwards. See also [`walk`].
-pub unsafe fn unmap_page(virt: u64) -> Option<u64> {
-    // SAFETY: forwarded to the caller.
-    let entry = unsafe { walk(virt, None) }.ok()??;
-    // SAFETY: `walk` returned a pointer into a live table.
-    unsafe {
-        if *entry & PRESENT == 0 {
+    /// Makes the CPU run in this address space.
+    pub fn activate(&self) {
+        if active_root() != self.root {
+            // SAFETY: every address space maps the kernel identically, so
+            // the code and stack in use stay valid across the switch.
+            unsafe { asm!("mov cr3, {}", in(reg) self.root, options(nostack, preserves_flags)) };
+        }
+    }
+
+    /// Walks to the entry for the page at `virt`. With `create`, missing
+    /// tables are allocated; without, a missing table is `Ok(None)`.
+    ///
+    /// # Safety
+    /// The tables must be well-formed and nothing else may be editing them.
+    unsafe fn walk(&self, virt: u64, create: bool) -> Result<Option<*mut u64>, MapError> {
+        let user = virt < USER_END;
+        let mut current = table(self.root);
+        for level in [3, 2, 1] {
+            // SAFETY: `current` is a live page table per this function's contract.
+            let entry = unsafe { &mut (*current)[index(virt, level)] };
+            if *entry & PRESENT == 0 {
+                if !create {
+                    return Ok(None);
+                }
+                let frame = mm::alloc_frame().ok_or(MapError::OutOfFrames)?;
+                // SAFETY: the frame is fresh from the allocator, so nothing
+                // else refers to it, and it is in the direct map.
+                unsafe { mm::phys_to_virt(frame).write_bytes(0, PAGE_SIZE as usize) };
+                // Permissions are enforced at the page entry, so tables allow
+                // everything that may be needed below them. Only tables in
+                // the user half are reachable from user mode.
+                *entry = frame | PRESENT | WRITABLE | if user { USER } else { 0 };
+            } else if *entry & LARGE != 0 {
+                return Err(MapError::LargePage);
+            }
+            current = table(*entry & ADDRESS);
+        }
+        // SAFETY: as above.
+        Ok(Some(unsafe { &raw mut (*current)[index(virt, 0)] }))
+    }
+
+    /// Maps the page at `virt` to the frame at `phys`.
+    ///
+    /// # Panics
+    /// If an address is unaligned, or `flags.user` does not match the half
+    /// of the address space `virt` lies in.
+    ///
+    /// # Safety
+    /// For a kernel mapping, `phys` must be a frame the caller owns, so the
+    /// mapping does not alias memory Rust code relies on. See also [`walk`].
+    pub unsafe fn map_page(&self, virt: u64, phys: u64, flags: MapFlags) -> Result<(), MapError> {
+        assert!(
+            virt.is_multiple_of(PAGE_SIZE) && phys.is_multiple_of(PAGE_SIZE),
+            "unaligned mapping"
+        );
+        assert_eq!(
+            flags.user,
+            virt < USER_END,
+            "mapping {virt:#x} in the wrong half"
+        );
+        // SAFETY: forwarded to the caller.
+        let entry = unsafe { self.walk(virt, true)? }.expect("walk creates missing tables");
+        // SAFETY: `walk` returned a pointer into a live table.
+        unsafe {
+            if *entry & PRESENT != 0 {
+                return Err(MapError::AlreadyMapped);
+            }
+            let mut bits = phys | PRESENT;
+            if flags.writable {
+                bits |= WRITABLE;
+            }
+            if !flags.executable {
+                bits |= NO_EXECUTE;
+            }
+            if flags.user {
+                bits |= USER;
+            }
+            // The entry was not present, so no stale translation can be cached.
+            *entry = bits;
+        }
+        Ok(())
+    }
+
+    /// Removes the mapping of the page at `virt` and returns the frame it
+    /// pointed to. Page tables are left in place.
+    ///
+    /// # Safety
+    /// Nothing may use the page afterwards. See also [`walk`].
+    pub unsafe fn unmap_page(&self, virt: u64) -> Option<u64> {
+        // SAFETY: forwarded to the caller.
+        let entry = unsafe { self.walk(virt, false) }.ok()??;
+        // SAFETY: `walk` returned a pointer into a live table.
+        unsafe {
+            if *entry & PRESENT == 0 {
+                return None;
+            }
+            let phys = *entry & ADDRESS;
+            *entry = 0;
+            asm!("invlpg [{}]", in(reg) virt, options(nostack, preserves_flags));
+            Some(phys)
+        }
+    }
+
+    /// The physical address `virt` is mapped to, if any.
+    pub fn translate(&self, virt: u64) -> Option<u64> {
+        self.lookup(virt, 0)
+    }
+
+    /// Like [`translate`](Self::translate), but only for memory that code
+    /// running in user mode can read.
+    pub fn translate_user(&self, virt: u64) -> Option<u64> {
+        if virt >= USER_END {
             return None;
         }
-        let phys = *entry & ADDRESS;
-        *entry = 0;
-        asm!("invlpg [{}]", in(reg) virt, options(nostack, preserves_flags));
-        Some(phys)
+        self.lookup(virt, USER)
+    }
+
+    /// Translates `virt`, requiring `required` bits at every level.
+    fn lookup(&self, virt: u64, required: u64) -> Option<u64> {
+        let mut current = table(self.root);
+        for level in [3, 2, 1, 0] {
+            // SAFETY: the tables are well-formed and only read here.
+            let entry = unsafe { (*current)[index(virt, level)] };
+            if entry & (PRESENT | required) != PRESENT | required {
+                return None;
+            }
+            if level == 0 || entry & LARGE != 0 {
+                let page_mask = (1u64 << (12 + 9 * level)) - 1;
+                return Some((entry & ADDRESS & !page_mask) | (virt & page_mask));
+            }
+            current = table(entry & ADDRESS);
+        }
+        unreachable!("level 0 always returns")
+    }
+
+    /// Frees the user half: every mapped frame and every page table,
+    /// including the root.
+    ///
+    /// # Panics
+    /// If this is the active address space.
+    ///
+    /// # Safety
+    /// Every frame mapped in the user half must have come from
+    /// [`mm::alloc_frame`] and be referenced by nothing else.
+    pub unsafe fn destroy(self) {
+        assert_ne!(
+            active_root(),
+            self.root,
+            "destroying the active address space"
+        );
+        // SAFETY: forwarded to the caller; the kernel half is not touched.
+        unsafe {
+            for entry in &(&*table(self.root))[..USER_ROOT_ENTRIES] {
+                if entry & PRESENT != 0 {
+                    free_subtree(entry & ADDRESS, 2);
+                }
+            }
+        }
+        mm::free_frame(self.root);
     }
 }
 
-/// The physical address `virt` is mapped to, if any.
-pub fn translate(virt: u64) -> Option<u64> {
-    let mut table = root();
-    for level in [3, 2, 1, 0] {
-        // SAFETY: the active tables are well-formed and only read here.
-        let entry = unsafe { (*table)[index(virt, level)] };
+/// Frees the table at `phys` on `level` and everything below it.
+///
+/// # Safety
+/// As for [`AddressSpace::destroy`].
+unsafe fn free_subtree(phys: u64, level: u32) {
+    // SAFETY: `phys` is a live page table owned by the space being destroyed.
+    for entry in unsafe { &*table(phys) } {
         if entry & PRESENT == 0 {
-            return None;
+            continue;
         }
-        if level == 0 || entry & LARGE != 0 {
-            let page_mask = (1u64 << (12 + 9 * level)) - 1;
-            return Some((entry & ADDRESS & !page_mask) | (virt & page_mask));
+        if level == 0 {
+            mm::free_frame(entry & ADDRESS);
+        } else {
+            // SAFETY: as above, one level down. User mappings never use
+            // large pages, so every present entry is a table.
+            unsafe { free_subtree(entry & ADDRESS, level - 1) };
         }
-        table = mm::phys_to_virt(entry & ADDRESS).cast();
     }
-    unreachable!("level 0 always returns")
+    mm::free_frame(phys);
 }

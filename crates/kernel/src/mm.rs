@@ -7,6 +7,7 @@ use jarvis_kcore::frame::FrameBitmap;
 use jarvis_kcore::heap::Heap;
 use jarvis_kcore::sync::SpinLock;
 
+use crate::arch::paging::AddressSpace;
 use crate::arch::{self, BootInfo, MapFlags, PAGE_SIZE};
 
 /// Fixed for now; the heap does not grow.
@@ -123,20 +124,16 @@ fn init_frames(boot: &BootInfo) {
 }
 
 fn init_heap() {
-    let flags = MapFlags {
-        writable: true,
-        executable: false,
-    };
+    let space = AddressSpace::active();
     for offset in (0..HEAP_SIZE).step_by(PAGE_SIZE as usize) {
         let frame = alloc_frame().expect("out of memory mapping the kernel heap");
         // SAFETY: the frame is freshly allocated and the heap range is
         // reserved for this purpose, so the mapping aliases nothing.
         let mapped = unsafe {
-            arch::paging::map_page(
+            space.map_page(
                 arch::KERNEL_HEAP_BASE + offset,
                 frame,
-                flags,
-                &mut alloc_frame,
+                MapFlags::KERNEL_DATA,
             )
         };
         if let Err(error) = mapped {

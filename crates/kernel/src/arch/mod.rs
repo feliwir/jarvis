@@ -7,11 +7,15 @@
 //! - `shutdown(success: bool) -> !`: power off, or halt where that is impossible
 //! - `halt() -> !`: stop this CPU for good
 //! - `start_timer(hz)`: periodic interrupt that calls [`crate::time::tick`]
-//! - `interrupts_enable()`
+//!   and [`crate::sys::on_timer`]
+//! - `Context`: saved state of a task, with `user`, `syscall` and
+//!   `set_result`
+//! - `resume(&Context) -> !`: start running a context
+//! - `USER_STACK_TOP`, `ELF_MACHINE`
 //! - `self_check()`: exercise the trap path on the running machine
 //! - `KERNEL_HEAP_BASE`: start of the virtual range reserved for the heap
-//! - `paging::{map_page, unmap_page, translate}`: edit the kernel address
-//!   space one page at a time
+//! - `USER_END`: first address above the user half of an address space
+//! - `paging::AddressSpace`: create, edit, activate and destroy page tables
 //!
 //! and calls [`crate::kmain`] once the machine is in a state where portable
 //! Rust can run: traps are handled, interrupts are still off.
@@ -38,10 +42,18 @@ pub struct BootInfo {
     pub usable_count: usize,
     /// Physical address `p` in usable RAM is mapped at `direct_map_offset + p`.
     pub direct_map_offset: u64,
+    /// Files loaded with the kernel, in boot-configuration order.
+    pub modules: [&'static [u8]; BootInfo::MAX_MODULES],
+    pub module_count: usize,
 }
 
 impl BootInfo {
     pub const MAX_REGIONS: usize = 64;
+    pub const MAX_MODULES: usize = 8;
+
+    pub fn modules(&self) -> &[&'static [u8]] {
+        &self.modules[..self.module_count]
+    }
 
     pub fn usable(&self) -> &[MemRegion] {
         &self.usable[..self.usable_count]
@@ -53,6 +65,17 @@ impl BootInfo {
 pub struct MapFlags {
     pub writable: bool,
     pub executable: bool,
+    /// Reachable from user mode. Must be set exactly for addresses below
+    /// `USER_END`.
+    pub user: bool,
+}
+
+impl MapFlags {
+    pub const KERNEL_DATA: Self = Self {
+        writable: true,
+        executable: false,
+        user: false,
+    };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,4 +85,17 @@ pub enum MapError {
     AlreadyMapped,
     /// The address lies inside a large-page mapping.
     LargePage,
+}
+
+/// Why the CPU refused to continue running a task.
+#[derive(Clone, Copy, Debug)]
+pub struct Fault {
+    /// The architecture's exception number.
+    pub number: u64,
+    /// The architecture's error code for the exception.
+    pub error: u64,
+    /// The memory address involved, for faults that have one.
+    pub address: Option<u64>,
+    /// The instruction that faulted.
+    pub ip: u64,
 }

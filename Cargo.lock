@@ -7,6 +7,13 @@ name = "jarvis-abi"
 version = "0.0.1"
 
 [[package]]
+name = "jarvis-demo"
+version = "0.0.1"
+dependencies = [
+ "jarvis-user",
+]
+
+[[package]]
 name = "jarvis-kcore"
 version = "0.0.1"
 dependencies = [
@@ -19,4 +26,11 @@ version = "0.0.1"
 dependencies = [
  "jarvis-abi",
  "jarvis-kcore",
+]
+
+[[package]]
+name = "jarvis-user"
+version = "0.0.1"
+dependencies = [
+ "jarvis-abi",
 ]

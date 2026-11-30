@@ -1,8 +1,12 @@
 [alias]
-build-x86 = "build -p jarvis-kernel --target x86_64-unknown-none"
+build-x86 = "build -p jarvis-kernel -p jarvis-demo --target x86_64-unknown-none"
+lint-x86  = "clippy -p jarvis-kernel -p jarvis-demo --target x86_64-unknown-none"
 run-x86   = "run -p jarvis-kernel --target x86_64-unknown-none"
 
 [target.x86_64-unknown-none]
 runner = "tools/run-x86.sh"
-# Limine loads the kernel at its fixed higher-half link address.
+# Applies to the kernel and to userspace programs alike. Both are linked
+# at fixed addresses, and the kernel code model (addresses within 2 GiB of
+# either end of the address space) covers the kernel at the top and user
+# programs at the bottom.
 rustflags = ["-C", "relocation-model=static", "-C", "code-model=kernel"]

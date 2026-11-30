@@ -1,0 +1,30 @@
+OUTPUT_FORMAT(elf64-x86-64)
+ENTRY(_start)
+
+PHDRS
+{
+    text   PT_LOAD FLAGS(0x5); /* r-x */
+    rodata PT_LOAD FLAGS(0x4); /* r-- */
+    data   PT_LOAD FLAGS(0x6); /* rw- */
+}
+
+SECTIONS
+{
+    . = 0x400000;
+
+    /* Each segment starts on its own page: the kernel refuses to give one
+       page two sets of permissions. */
+    .text : { *(.text .text.*) } :text
+
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+    .rodata : { *(.rodata .rodata.*) } :rodata
+
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+    .data : { *(.data .data.*) } :data
+    .bss : { *(.bss .bss.*) *(COMMON) } :data
+
+    /DISCARD/ : {
+        *(.eh_frame*)
+        *(.note .note.*)
+    }
+}

@@ -7,8 +7,16 @@
 use core::arch::asm;
 
 pub const KERNEL_CODE: u16 = 0x08;
-const KERNEL_DATA: u16 = 0x10;
-const TSS_SELECTOR: u16 = 0x18;
+pub const KERNEL_DATA: u16 = 0x10;
+// The low two bits request ring 3.
+pub const USER_DATA: u16 = 0x18 | 3;
+pub const USER_CODE: u16 = 0x20 | 3;
+const TSS_SELECTOR: u16 = 0x28;
+
+/// Stack the CPU switches to when a trap arrives from user mode. The kernel
+/// handles one trap at a time and never blocks inside one, so a single
+/// stack serves every task.
+const KERNEL_STACK_SIZE: usize = 32 * 1024;
 
 /// Interrupt-stack-table slot used for double faults (1-based, as in the IDT).
 pub const DOUBLE_FAULT_IST: u8 = 1;
@@ -17,7 +25,7 @@ const DOUBLE_FAULT_STACK_SIZE: usize = 16 * 1024;
 #[repr(C, packed)]
 struct Tss {
     reserved0: u32,
-    /// Stacks for privilege changes; unused until userspace exists.
+    /// Stacks for privilege changes. Only ring 0's is used.
     rsp: [u64; 3],
     reserved1: u64,
     ist: [u64; 7],
@@ -33,11 +41,12 @@ struct TablePointer {
 }
 
 #[repr(C, align(16))]
-struct Stack([u8; DOUBLE_FAULT_STACK_SIZE]);
+struct Stack<const N: usize>([u8; N]);
 
 // These are written once in `init`, before interrupts are on and while only
 // the boot CPU runs, then only read by the CPU itself.
-static mut DOUBLE_FAULT_STACK: Stack = Stack([0; DOUBLE_FAULT_STACK_SIZE]);
+static mut DOUBLE_FAULT_STACK: Stack<DOUBLE_FAULT_STACK_SIZE> = Stack([0; DOUBLE_FAULT_STACK_SIZE]);
+static mut KERNEL_STACK: Stack<KERNEL_STACK_SIZE> = Stack([0; KERNEL_STACK_SIZE]);
 static mut TSS: Tss = Tss {
     reserved0: 0,
     rsp: [0; 3],
@@ -48,13 +57,21 @@ static mut TSS: Tss = Tss {
     // Past the end of the TSS: no I/O permission bitmap.
     io_map_base: size_of::<Tss>() as u16,
 };
-static mut GDT: [u64; 5] = [
+static mut GDT: [u64; 7] = [
     0,
     0x00af_9a00_0000_ffff, // kernel code: present, ring 0, 64-bit
     0x00cf_9200_0000_ffff, // kernel data: present, ring 0, writable
+    0x00cf_f200_0000_ffff, // user data: present, ring 3, writable
+    0x00af_fa00_0000_ffff, // user code: present, ring 3, 64-bit
     0,                     // TSS descriptor, low half
     0,                     // TSS descriptor, high half
 ];
+
+/// Top of the stack used for traps from user mode.
+pub fn kernel_stack_top() -> u64 {
+    // SAFETY: only the address is taken.
+    unsafe { (&raw const KERNEL_STACK).add(1) as u64 }
+}
 
 /// Loads the kernel's own GDT and TSS, replacing the bootloader's.
 pub fn init() {
@@ -65,12 +82,13 @@ pub fn init() {
     unsafe {
         let stack_top = (&raw mut DOUBLE_FAULT_STACK).add(1) as u64;
         (&raw mut TSS.ist[(DOUBLE_FAULT_IST - 1) as usize]).write_unaligned(stack_top);
+        (&raw mut TSS.rsp[0]).write_unaligned(kernel_stack_top());
 
         let tss = &raw const TSS as u64;
         let limit = (size_of::<Tss>() - 1) as u64;
         let gdt = &raw mut GDT;
-        (*gdt)[3] = limit | (tss & 0x00ff_ffff) << 16 | 0x89 << 40 | (tss >> 24 & 0xff) << 56;
-        (*gdt)[4] = tss >> 32;
+        (*gdt)[5] = limit | (tss & 0x00ff_ffff) << 16 | 0x89 << 40 | (tss >> 24 & 0xff) << 56;
+        (*gdt)[6] = tss >> 32;
 
         let pointer = TablePointer {
             limit: (size_of_val(&*gdt) - 1) as u16,

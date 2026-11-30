@@ -30,6 +30,22 @@ struct HhdmResponse {
     offset: u64,
 }
 
+/// A file the bootloader loaded alongside the kernel. More fields follow in
+/// the protocol; these are the ones the kernel reads.
+#[repr(C)]
+struct File {
+    revision: u64,
+    address: *const u8,
+    size: u64,
+}
+
+#[repr(C)]
+struct ModuleResponse {
+    revision: u64,
+    module_count: u64,
+    modules: *const *const File,
+}
+
 /// Layout shared by every request; only the response type differs.
 #[repr(C)]
 struct Request<Response> {
@@ -56,6 +72,10 @@ struct Requests {
     base_revision: [u64; 3],
     memmap: Request<MemmapResponse>,
     hhdm: Request<HhdmResponse>,
+    modules: Request<ModuleResponse>,
+    /// Count and list of modules the kernel names itself; part of the
+    /// module request. Unused: modules come from the boot configuration.
+    internal_modules: [u64; 2],
     end_marker: [u64; 2],
 }
 
@@ -78,6 +98,8 @@ static REQUESTS: BootloaderWritten = BootloaderWritten(UnsafeCell::new(Requests 
     base_revision: [0xf9562b2d5c95a6c8, 0x6a7b384944536bdc, BASE_REVISION],
     memmap: Request::new([0x67cf3d9d378a806f, 0xe304acdfc50c3c62]),
     hhdm: Request::new([0x48dcf1cb8ad2b852, 0x63984e959a98244b]),
+    modules: Request::new([0x3e7e279702be32af, 0xca1c4f3bd1280cee]),
+    internal_modules: [0; 2],
     end_marker: [0xadc0e0531bb10d03, 0x9572709f31764c62],
 }));
 
@@ -99,6 +121,25 @@ pub fn direct_map_offset() -> Option<u64> {
                 .as_ref()?
                 .offset,
         )
+    }
+}
+
+/// Contents of the files the boot configuration lists as modules, in order.
+pub fn modules() -> impl Iterator<Item = &'static [u8]> {
+    // SAFETY: as in `memory_map`. Module contents are in memory the
+    // bootloader reserved for them, mapped in the direct map and never
+    // handed to the frame allocator.
+    unsafe {
+        let response = (&raw const (*REQUESTS.0.get()).modules.response)
+            .read_volatile()
+            .as_ref();
+        let files: &[&File] = match response {
+            Some(r) => core::slice::from_raw_parts(r.modules.cast(), r.module_count as usize),
+            None => &[],
+        };
+        files
+            .iter()
+            .map(|file| core::slice::from_raw_parts(file.address, file.size as usize))
     }
 }
 
