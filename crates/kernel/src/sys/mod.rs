@@ -677,6 +677,18 @@ impl System {
         }
     }
 
+    /// A copy of a memory object's frame list. Fails instead of
+    /// panicking when the kernel heap cannot hold it: the list is as long
+    /// as a program made the object.
+    fn frames_of(&self, id: ObjectId) -> Result<Vec<u64>, SysError> {
+        let frames = &self.memory(id).frames;
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(frames.len())
+            .map_err(|_| SysError::OutOfMemory)?;
+        copy.extend_from_slice(frames);
+        Ok(copy)
+    }
+
     fn memory_mut(&mut self, id: ObjectId) -> &mut Memory {
         match self.objects.get_mut(&id.0) {
             Some(Object::Memory(memory)) => memory,
@@ -693,7 +705,7 @@ impl System {
         flags: arch::MapFlags,
         cap: Option<CapId>,
     ) -> Result<(), SysError> {
-        let frames = self.memory(object).frames.clone();
+        let frames = self.frames_of(object)?;
         let flags = arch::MapFlags {
             device: self.memory(object).device,
             ..flags

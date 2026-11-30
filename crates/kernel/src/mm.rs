@@ -11,7 +11,7 @@ use crate::arch::paging::AddressSpace;
 use crate::arch::{self, BootInfo, MapFlags, PAGE_SIZE};
 
 /// Fixed for now; the heap does not grow.
-pub const HEAP_SIZE: u64 = 8 * 1024 * 1024;
+pub const HEAP_SIZE: u64 = 64 * 1024 * 1024;
 
 // These locks are not interrupt-safe, so interrupt handlers must not
 // allocate frames or heap memory.

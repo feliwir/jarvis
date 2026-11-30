@@ -637,7 +637,13 @@ impl System {
             }
         };
 
-        let frames = self.memory(image.object).frames.clone();
+        let frames = match self.frames_of(image.object) {
+            Ok(frames) => frames,
+            Err(error) => {
+                self.finish_spawn(child, Err(error))?;
+                return Err(error);
+            }
+        };
         let result = (|| {
             let loaded = mm::with_window(&frames, length as usize, |bytes| self.load(child, bytes));
             let entry = loaded.ok_or(SysError::InvalidArgument)??;
