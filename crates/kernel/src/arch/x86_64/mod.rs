@@ -1,5 +1,8 @@
+mod gdt;
 mod limine;
+mod pic;
 mod port;
+mod trap;
 
 use core::arch::asm;
 
@@ -43,6 +46,33 @@ pub fn shutdown(success: bool) -> ! {
     halt()
 }
 
+/// Starts a periodic interrupt that calls [`crate::time::tick`].
+pub fn start_timer(hz: u32) {
+    pic::start_timer(hz);
+}
+
+pub fn interrupts_enable() {
+    // SAFETY: the IDT is loaded before `kmain` runs, so every interrupt has
+    // a handler.
+    unsafe { asm!("sti", options(nomem, nostack)) };
+}
+
+/// Checks that an exception enters the handler and returns to the code that
+/// raised it with its state intact.
+pub fn self_check() {
+    let before = trap::breakpoints();
+    let sent: u64 = 0x0123_4567_89ab_cdef;
+    let value: u64;
+    // SAFETY: the breakpoint handler only counts and returns.
+    unsafe { asm!("int3", "mov {out}, {inp}", inp = in(reg) sent, out = out(reg) value) };
+    assert_eq!(
+        trap::breakpoints(),
+        before + 1,
+        "breakpoint did not reach its handler"
+    );
+    assert_eq!(value, sent, "registers not preserved across a trap");
+}
+
 pub fn halt() -> ! {
     loop {
         // SAFETY: stopping the CPU with interrupts off has no memory effects.
@@ -55,6 +85,9 @@ pub fn halt() -> ! {
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     serial_init();
+    gdt::init();
+    trap::init();
+    pic::init();
     let Some(regions) = limine::memory_map() else {
         panic!(
             "bootloader does not speak Limine base revision {}",

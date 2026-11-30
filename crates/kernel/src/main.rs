@@ -4,6 +4,7 @@
 
 mod arch;
 mod console;
+mod time;
 
 use arch::BootInfo;
 use jarvis_abi::{AuditKind, Capability, ObjectId, ObjectKind, Rights, TaskId};
@@ -18,6 +19,8 @@ fn kmain(boot: &BootInfo) -> ! {
         boot.usable_bytes / (1024 * 1024),
         boot.usable_regions
     );
+    arch::start_timer(time::TICK_HZ);
+    arch::interrupts_enable();
     self_check();
     kprintln!("nothing to schedule yet, powering off");
     arch::shutdown(true)
@@ -80,6 +83,19 @@ fn self_check() {
         seen += 1;
     }
     assert_eq!(seen, 3);
+
+    arch::self_check();
+    kprintln!("traps: exception round trip ok");
+
+    // Bounded, so a dead timer fails the check instead of hanging the boot.
+    let start = time::ticks();
+    let mut spins = 0u64;
+    while time::ticks() < start + 3 {
+        spins += 1;
+        assert!(spins < 2_000_000_000, "timer interrupt never arrived");
+        core::hint::spin_loop();
+    }
+    kprintln!("timer: ticking at {} Hz", time::TICK_HZ);
     kprintln!("self-check passed");
 }
 
