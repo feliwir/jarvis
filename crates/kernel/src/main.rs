@@ -9,7 +9,6 @@ mod console;
 mod demo;
 mod mm;
 mod sys;
-mod task;
 mod time;
 
 use alloc::boxed::Box;

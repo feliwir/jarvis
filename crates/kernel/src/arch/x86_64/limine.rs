@@ -64,6 +64,18 @@ impl<Response> Request<Response> {
     }
 }
 
+/// Asks for a bigger stack than the 64 KiB the bootloader gives by default.
+#[repr(C)]
+struct StackSizeRequest {
+    id: [u64; 4],
+    revision: u64,
+    response: *mut u64,
+    size: u64,
+}
+
+/// Size of the stack the kernel boots on.
+pub const BOOT_STACK_SIZE: u64 = 256 * 1024;
+
 /// Everything the bootloader scans for, in the order the protocol wants.
 #[repr(C)]
 struct Requests {
@@ -76,6 +88,7 @@ struct Requests {
     /// Count and list of modules the kernel names itself; part of the
     /// module request. Unused: modules come from the boot configuration.
     internal_modules: [u64; 2],
+    stack_size: StackSizeRequest,
     end_marker: [u64; 2],
 }
 
@@ -100,6 +113,17 @@ static REQUESTS: BootloaderWritten = BootloaderWritten(UnsafeCell::new(Requests 
     hhdm: Request::new([0x48dcf1cb8ad2b852, 0x63984e959a98244b]),
     modules: Request::new([0x3e7e279702be32af, 0xca1c4f3bd1280cee]),
     internal_modules: [0; 2],
+    stack_size: StackSizeRequest {
+        id: [
+            0xc7b1dd30df4c8b88,
+            0x0a82e883a194f07b,
+            0x224ef0460a8e8926,
+            0xe1cb0fc25f46ea3d,
+        ],
+        revision: 0,
+        response: null_mut(),
+        size: BOOT_STACK_SIZE,
+    },
     end_marker: [0xadc0e0531bb10d03, 0x9572709f31764c62],
 }));
 
@@ -140,6 +164,16 @@ pub fn modules() -> impl Iterator<Item = &'static [u8]> {
         files
             .iter()
             .map(|file| core::slice::from_raw_parts(file.address, file.size as usize))
+    }
+}
+
+/// Whether the bootloader gave the kernel a stack of [`BOOT_STACK_SIZE`].
+pub fn stack_size_granted() -> bool {
+    // SAFETY: as in `memory_map`.
+    unsafe {
+        !(&raw const (*REQUESTS.0.get()).stack_size.response)
+            .read_volatile()
+            .is_null()
     }
 }
 

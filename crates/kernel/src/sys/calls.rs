@@ -1,0 +1,542 @@
+//! System-call implementations.
+//!
+//! Every call checks all its arguments before changing anything, so a
+//! refused call leaves the system as it was.
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+use jarvis_abi::syscall::{self as sc, NAME_MAX, NO_CAP, OK, SysError};
+use jarvis_abi::{AuditKind, CapId, ObjectId, ObjectKind, Rights};
+
+use super::{
+    CAPS_PER_PROCESS, Endpoint, Exit, Message, Name, Object, Pid, State, System, Tid, cap_error,
+};
+use crate::arch::{self, Context, MapFlags};
+use crate::{kprintln, mm};
+
+/// What a system call leaves for the dispatcher to do.
+enum Flow {
+    /// Return these values to the caller with status [`OK`].
+    Done([u64; 6]),
+    /// As `Done` with no values, then let another thread run.
+    Yield,
+    /// The caller's saved state is already up to date, or it waits, or it
+    /// is gone.
+    Handled,
+}
+
+const DONE: Result<Flow, SysError> = Ok(Flow::Done([0; 6]));
+
+fn done(value: u64) -> Result<Flow, SysError> {
+    Ok(Flow::Done([value, 0, 0, 0, 0, 0]))
+}
+
+fn words(args: &[u64]) -> [u64; 4] {
+    [args[0], args[1], args[2], args[3]]
+}
+
+impl System {
+    /// Runs a system call for `tid`. Returns whether another thread should
+    /// get the CPU next.
+    pub(super) fn syscall(&mut self, tid: Tid, number: u64, args: [u64; 6]) -> bool {
+        let pid = self.threads[&tid].process;
+        let result = match number {
+            sc::DEBUG_WRITE => self.debug_write(pid, args[0], args[1], args[2]),
+            sc::YIELD => Ok(Flow::Yield),
+            sc::EXIT => {
+                self.terminate(pid, Exit::Code(args[0]), false);
+                Ok(Flow::Handled)
+            }
+            sc::SEND => self.send(tid, pid, args, false),
+            sc::RECV => self.recv(tid, pid, args[0]),
+            sc::CALL => self.send(tid, pid, args, true),
+            sc::REPLY => self.reply(tid, pid, words(&args[0..4]), args[4]),
+            sc::REPLY_RECV => {
+                // The reply is best-effort: the caller may be gone.
+                let _ = self.reply(tid, pid, words(&args[1..5]), args[5]);
+                self.recv(tid, pid, args[0])
+            }
+            sc::CAP_DERIVE => self.cap_derive(pid, args[0], args[1], args[2]),
+            sc::CAP_REVOKE => self.cap_revoke(pid, args[0]),
+            sc::CAP_DELETE => self.cap_delete(pid, args[0]),
+            sc::ENDPOINT_CREATE => self.endpoint_create(pid),
+            sc::MEMORY_CREATE => self.memory_create(pid, args[0]),
+            sc::MAP => self.map_call(pid, args[0], args[1], args[2]),
+            sc::UNMAP => self.unmap_call(pid, args[0]),
+            sc::THREAD_CREATE => self.thread_create(pid, args[0], args[1], args[2]),
+            sc::THREAD_EXIT => self.thread_exit(tid, pid, args[0]),
+            sc::SET_TLS => self.set_tls(tid, args[0]),
+            sc::FUTEX_WAIT => self.futex_wait(tid, pid, args[0], args[1]),
+            sc::FUTEX_WAKE => self.futex_wake_call(pid, args[0], args[1]),
+            sc::SPAWN => self.spawn_call(pid, args),
+            sc::WAIT => self.wait(tid, pid, args[0]),
+            sc::SET_NAME => self.set_name(pid, args[0], args[1]),
+            sc::IRQ_WAIT => self.irq_wait(tid, pid, args[0]),
+            sc::PORT_IN => self.port_in(pid, args[0], args[1], args[2]),
+            sc::PORT_OUT => self.port_out(pid, args[0], args[1], args[2], args[3]),
+            _ => Err(SysError::InvalidSyscall),
+        };
+        let (status, values, rotate) = match result {
+            Ok(Flow::Done(values)) => (OK, values, false),
+            Ok(Flow::Yield) => (OK, [0; 6], true),
+            Ok(Flow::Handled) => return false,
+            Err(error) => (error as u64, [0; 6], false),
+        };
+        self.thread(tid).context.set_result(status, values);
+        rotate
+    }
+
+    // ---- console and names ----
+
+    fn debug_write(
+        &mut self,
+        pid: Pid,
+        console: u64,
+        address: u64,
+        length: u64,
+    ) -> Result<Flow, SysError> {
+        self.lookup(pid, console, ObjectKind::Console, Rights::WRITE)?;
+        let mut buffer = [0; sc::DEBUG_WRITE_MAX];
+        let buffer = buffer
+            .get_mut(..length as usize)
+            .ok_or(SysError::InvalidArgument)?;
+        self.read_user(pid, address, buffer)?;
+        let text = core::str::from_utf8(buffer).map_err(|_| SysError::InvalidArgument)?;
+        kprintln!(
+            "[{}:{pid}] {}",
+            self.processes[&pid].name.as_str(),
+            text.trim_end_matches('\n')
+        );
+        DONE
+    }
+
+    fn set_name(&mut self, pid: Pid, address: u64, length: u64) -> Result<Flow, SysError> {
+        let mut buffer = [0; NAME_MAX];
+        let buffer = buffer
+            .get_mut(..length as usize)
+            .ok_or(SysError::InvalidArgument)?;
+        self.read_user(pid, address, buffer)?;
+        let name = core::str::from_utf8(buffer).map_err(|_| SysError::InvalidArgument)?;
+        self.processes.get_mut(&pid).expect("live process").name = Name::new(name);
+        DONE
+    }
+
+    // ---- messages ----
+
+    fn endpoint(&mut self, id: ObjectId) -> &mut Endpoint {
+        match self.objects.get_mut(&id.0) {
+            Some(Object::Endpoint(endpoint)) => endpoint,
+            _ => unreachable!("capability kind was checked against the object"),
+        }
+    }
+
+    fn send(&mut self, tid: Tid, pid: Pid, args: [u64; 6], call: bool) -> Result<Flow, SysError> {
+        let via = self.lookup(pid, args[0], ObjectKind::Endpoint, Rights::SEND)?;
+        let transfer = match args[5] {
+            NO_CAP => None,
+            raw => Some(self.check_transfer(pid, raw)?),
+        };
+        let message = Message {
+            endpoint: via.object,
+            badge: via.badge,
+            words: words(&args[1..5]),
+            transfer,
+        };
+        match self.endpoint(via.object).receivers.pop_front() {
+            Some(receiver) => {
+                self.deliver(tid, receiver, message, call);
+                if call { Ok(Flow::Handled) } else { DONE }
+            }
+            None => {
+                self.endpoint(via.object).senders.push_back(tid);
+                self.thread(tid).state = State::Sending {
+                    endpoint: via.object,
+                    message,
+                    call,
+                };
+                Ok(Flow::Handled)
+            }
+        }
+    }
+
+    fn recv(&mut self, tid: Tid, pid: Pid, handle: u64) -> Result<Flow, SysError> {
+        let via = self.lookup(pid, handle, ObjectKind::Endpoint, Rights::RECV)?;
+        self.drop_pending_reply(tid);
+        match self.endpoint(via.object).senders.pop_front() {
+            Some(sender) => {
+                let State::Sending { message, call, .. } =
+                    core::mem::replace(&mut self.thread(sender).state, State::Ready)
+                else {
+                    unreachable!("only sending threads queue as senders");
+                };
+                if !call {
+                    self.wake(sender, OK, [0; 6]);
+                }
+                self.deliver(sender, tid, message, call);
+            }
+            None => {
+                self.endpoint(via.object).receivers.push_back(tid);
+                self.thread(tid).state = State::Receiving {
+                    endpoint: via.object,
+                };
+            }
+        }
+        // Either the message is already in the caller's saved state, or the
+        // caller now waits.
+        Ok(Flow::Handled)
+    }
+
+    /// Completes a rendezvous: writes the message into the receiver's saved
+    /// state and makes it runnable. A caller then waits for the reply.
+    fn deliver(&mut self, sender: Tid, receiver: Tid, message: Message, call: bool) {
+        let (from, to) = (
+            self.threads[&sender].process,
+            self.threads[&receiver].process,
+        );
+        // A capability that went away since the message was sent is not
+        // delivered; the refusal is audited.
+        let handle = message.transfer.map_or(NO_CAP, |transfer| {
+            self.grant(from, transfer, to).map_or(NO_CAP, CapId::to_raw)
+        });
+        let [a, b, c, d] = message.words;
+        self.wake(receiver, OK, [message.badge, a, b, c, d, handle]);
+        if call {
+            self.thread(receiver).reply_to = Some(sender);
+            self.thread(sender).state = State::AwaitingReply;
+        }
+        self.audit(from, AuditKind::IpcSend, message.endpoint, a);
+        self.audit(to, AuditKind::IpcRecv, message.endpoint, message.badge);
+    }
+
+    fn reply(
+        &mut self,
+        tid: Tid,
+        pid: Pid,
+        words: [u64; 4],
+        transfer: u64,
+    ) -> Result<Flow, SysError> {
+        let transfer = match transfer {
+            NO_CAP => None,
+            raw => Some(self.check_transfer(pid, raw)?),
+        };
+        let caller = self
+            .thread(tid)
+            .reply_to
+            .take()
+            .ok_or(SysError::InvalidArgument)?;
+        let to = self.threads[&caller].process;
+        let handle = transfer.map_or(NO_CAP, |transfer| {
+            self.grant(pid, transfer, to).map_or(NO_CAP, CapId::to_raw)
+        });
+        let [a, b, c, d] = words;
+        self.wake(caller, OK, [0, a, b, c, d, handle]);
+        self.audit(pid, AuditKind::IpcSend, ObjectId::NONE, a);
+        self.audit(to, AuditKind::IpcRecv, ObjectId::NONE, 0);
+        DONE
+    }
+
+    // ---- capabilities ----
+
+    fn cap_derive(
+        &mut self,
+        pid: Pid,
+        handle: u64,
+        rights: u64,
+        badge: u64,
+    ) -> Result<Flow, SysError> {
+        let id = CapId::from_raw(handle).ok_or(SysError::InvalidCap)?;
+        let rights = u32::try_from(rights)
+            .ok()
+            .filter(|bits| Rights::from_bits_truncate(*bits).bits() == *bits)
+            .map(Rights::from_bits_truncate)
+            .ok_or(SysError::InvalidArgument)?;
+        let object = self
+            .caps
+            .get(pid, id)
+            .map_or(ObjectId::NONE, |cap| cap.object);
+        match self.caps.derive(pid, id, rights, badge) {
+            Ok(new) => {
+                self.audit(pid, AuditKind::CapDerive, object, rights.bits() as u64);
+                done(new.to_raw())
+            }
+            Err(error) => {
+                self.audit(pid, AuditKind::CapDenied, object, rights.bits() as u64);
+                Err(cap_error(error))
+            }
+        }
+    }
+
+    fn cap_revoke(&mut self, pid: Pid, handle: u64) -> Result<Flow, SysError> {
+        let id = CapId::from_raw(handle).ok_or(SysError::InvalidCap)?;
+        let mut removed = Vec::new();
+        let count = self
+            .caps
+            .revoke(pid, id, |r| removed.push(r))
+            .map_err(cap_error)?;
+        let object = self
+            .caps
+            .get(pid, id)
+            .map_or(ObjectId::NONE, |cap| cap.object);
+        self.after_removal(removed);
+        self.audit(pid, AuditKind::CapRevoke, object, count as u64);
+        done(count as u64)
+    }
+
+    fn cap_delete(&mut self, pid: Pid, handle: u64) -> Result<Flow, SysError> {
+        let id = CapId::from_raw(handle).ok_or(SysError::InvalidCap)?;
+        let removed = self.caps.delete(pid, id).map_err(cap_error)?;
+        self.after_removal(vec![removed]);
+        DONE
+    }
+
+    // ---- objects ----
+
+    fn endpoint_create(&mut self, pid: Pid) -> Result<Flow, SysError> {
+        let object = self.create_endpoint();
+        let handle = self.insert_root(pid, object, Rights::SEND | Rights::RECV | Rights::GRANT)?;
+        done(handle.to_raw())
+    }
+
+    fn memory_create(&mut self, pid: Pid, pages: u64) -> Result<Flow, SysError> {
+        let object = self.create_memory(pid, pages)?;
+        let handle = self.insert_root(pid, object, Rights::READ | Rights::WRITE | Rights::GRANT)?;
+        done(handle.to_raw())
+    }
+
+    fn map_call(
+        &mut self,
+        pid: Pid,
+        handle: u64,
+        address: u64,
+        flags: u64,
+    ) -> Result<Flow, SysError> {
+        let writable = flags & sc::MAP_WRITE != 0;
+        let executable = flags & sc::MAP_EXECUTE != 0;
+        if flags & !(sc::MAP_WRITE | sc::MAP_EXECUTE) != 0 || (writable && executable) {
+            return Err(SysError::InvalidArgument);
+        }
+        let rights = if writable {
+            Rights::READ | Rights::WRITE
+        } else {
+            Rights::READ
+        };
+        let cap = self.lookup(pid, handle, ObjectKind::Memory, rights)?;
+        let flags = MapFlags {
+            writable,
+            executable,
+            user: true,
+        };
+        self.map(pid, cap.object, address, flags, CapId::from_raw(handle))?;
+        DONE
+    }
+
+    fn unmap_call(&mut self, pid: Pid, address: u64) -> Result<Flow, SysError> {
+        let index = self.processes[&pid]
+            .mappings
+            .iter()
+            .position(|m| m.start == address)
+            .ok_or(SysError::InvalidArgument)?;
+        self.unmap(pid, index);
+        DONE
+    }
+
+    // ---- threads ----
+
+    fn thread_create(
+        &mut self,
+        pid: Pid,
+        entry: u64,
+        stack_top: u64,
+        arg: u64,
+    ) -> Result<Flow, SysError> {
+        // A non-canonical address would make the return to user mode
+        // itself fault, in the kernel.
+        if entry >= arch::USER_END || !(16..=arch::USER_END).contains(&stack_top) {
+            return Err(SysError::BadAddress);
+        }
+        let tid = self.add_thread(pid, Context::user(entry, stack_top, [arg, 0, 0, 0, 0]))?;
+        done(tid as u64)
+    }
+
+    fn thread_exit(&mut self, tid: Tid, pid: Pid, clear: u64) -> Result<Flow, SysError> {
+        self.remove_thread(tid);
+        // Only now is the thread's stack no longer in use, so this is the
+        // moment a joining thread may reuse it.
+        if clear != 0
+            && let Ok((_, key)) = self.user_u32(pid, clear, Some(0))
+        {
+            self.futex_wake(key, u64::MAX);
+        }
+        if self.processes[&pid].threads == 0 {
+            self.terminate(pid, Exit::Code(0), false);
+        }
+        Ok(Flow::Handled)
+    }
+
+    fn set_tls(&mut self, tid: Tid, address: u64) -> Result<Flow, SysError> {
+        if address >= arch::USER_END {
+            return Err(SysError::BadAddress);
+        }
+        self.thread(tid).thread_pointer = address;
+        arch::set_thread_pointer(address);
+        DONE
+    }
+
+    fn futex_wait(
+        &mut self,
+        tid: Tid,
+        pid: Pid,
+        address: u64,
+        expected: u64,
+    ) -> Result<Flow, SysError> {
+        let expected = u32::try_from(expected).map_err(|_| SysError::InvalidArgument)?;
+        let (value, key) = self.user_u32(pid, address, None)?;
+        if value != expected {
+            return Err(SysError::TryAgain);
+        }
+        self.futexes.push((key, tid));
+        self.thread(tid).state = State::Futex;
+        Ok(Flow::Handled)
+    }
+
+    fn futex_wake_call(&mut self, pid: Pid, address: u64, count: u64) -> Result<Flow, SysError> {
+        let (_, key) = self.user_u32(pid, address, None)?;
+        done(self.futex_wake(key, count))
+    }
+
+    // ---- processes ----
+
+    fn spawn_call(&mut self, pid: Pid, args: [u64; 6]) -> Result<Flow, SysError> {
+        let [image, length, budget, arg, first, second] = args;
+        let image = self.lookup(pid, image, ObjectKind::Memory, Rights::READ)?;
+        let mut transfers = [None; 2];
+        for (slot, raw) in transfers.iter_mut().zip([first, second]) {
+            if raw != NO_CAP {
+                *slot = Some(self.check_transfer(pid, raw)?);
+            }
+        }
+        // Room for the handle the parent gets back.
+        if self.caps.count(pid) >= CAPS_PER_PROCESS {
+            return Err(SysError::CapSpaceFull);
+        }
+        let parent = self.processes.get_mut(&pid).expect("live process");
+        if budget > parent.budget {
+            return Err(SysError::OutOfMemory);
+        }
+        parent.budget -= budget;
+        let child = match self.create_process(Name::new("child"), Some(pid), budget, false) {
+            Ok(child) => child,
+            Err(error) => {
+                self.processes.get_mut(&pid).expect("live process").budget += budget;
+                return Err(error);
+            }
+        };
+
+        let frames = self.memory(image.object).frames.clone();
+        let result = (|| {
+            let loaded = mm::with_window(&frames, length as usize, |bytes| self.load(child, bytes));
+            let entry = loaded.ok_or(SysError::InvalidArgument)??;
+            let mut handles = [NO_CAP; 2];
+            for (handle, transfer) in handles.iter_mut().zip(transfers) {
+                if let Some(transfer) = transfer {
+                    *handle = self.grant(pid, transfer, child)?.to_raw();
+                }
+            }
+            self.start_thread(child, entry, [arg, handles[0], handles[1], NO_CAP, NO_CAP])
+        })();
+        // On failure the child's budget and anything charged to it return
+        // to the parent.
+        let child = self.finish_spawn(child, result)?;
+        let object = self.processes[&child].object;
+        let handle = self.insert_root(pid, object, Rights::READ | Rights::GRANT)?;
+        done(handle.to_raw())
+    }
+
+    fn wait(&mut self, tid: Tid, pid: Pid, handle: u64) -> Result<Flow, SysError> {
+        let cap = self.lookup(pid, handle, ObjectKind::Task, Rights::READ)?;
+        let Some(Object::Process(target)) = self.objects.get(&cap.object.0) else {
+            unreachable!("capability kind was checked against the object");
+        };
+        let process = self
+            .processes
+            .get_mut(target)
+            .expect("a process lives while capabilities name it");
+        match process.exit {
+            Some(exit) => Ok(Flow::Done(exit.wait_result())),
+            None => {
+                process.waiters.push(tid);
+                self.thread(tid).state = State::WaitProcess;
+                Ok(Flow::Handled)
+            }
+        }
+    }
+
+    // ---- devices ----
+
+    fn irq_wait(&mut self, tid: Tid, pid: Pid, handle: u64) -> Result<Flow, SysError> {
+        let cap = self.lookup(pid, handle, ObjectKind::Irq, Rights::READ)?;
+        let Some(Object::Irq(irq)) = self.objects.get_mut(&cap.object.0) else {
+            unreachable!("capability kind was checked against the object");
+        };
+        if irq.waiter.is_some() {
+            return Err(SysError::InvalidArgument);
+        }
+        if irq.pending {
+            // The line stays masked while the driver handles this one.
+            irq.pending = false;
+            return DONE;
+        }
+        irq.waiter = Some(tid);
+        arch::irq_unmask(irq.line);
+        self.thread(tid).state = State::WaitIrq;
+        Ok(Flow::Handled)
+    }
+
+    /// Checks that `pid` may access `width` bytes at `port` with `rights`.
+    fn port_access(
+        &mut self,
+        pid: Pid,
+        handle: u64,
+        port: u64,
+        width: u64,
+        rights: Rights,
+    ) -> Result<(u16, u8), SysError> {
+        let cap = self.lookup(pid, handle, ObjectKind::IoPorts, rights)?;
+        let Some(&Object::IoPorts { base, count }) = self.objects.get(&cap.object.0) else {
+            unreachable!("capability kind was checked against the object");
+        };
+        if !matches!(width, 1 | 2 | 4) {
+            return Err(SysError::InvalidArgument);
+        }
+        if port < base as u64 || port + width > base as u64 + count as u64 {
+            self.audit(pid, AuditKind::CapDenied, cap.object, port);
+            return Err(SysError::Denied);
+        }
+        Ok((port as u16, width as u8))
+    }
+
+    fn port_in(&mut self, pid: Pid, handle: u64, port: u64, width: u64) -> Result<Flow, SysError> {
+        let (port, width) = self.port_access(pid, handle, port, width, Rights::READ)?;
+        // SAFETY: the process holds a capability for the port.
+        let value = unsafe { arch::port_read(port, width) }.ok_or(SysError::InvalidArgument)?;
+        done(value as u64)
+    }
+
+    fn port_out(
+        &mut self,
+        pid: Pid,
+        handle: u64,
+        port: u64,
+        width: u64,
+        value: u64,
+    ) -> Result<Flow, SysError> {
+        let (port, width) = self.port_access(pid, handle, port, width, Rights::WRITE)?;
+        // SAFETY: the process holds a capability for the port.
+        if unsafe { arch::port_write(port, width, value as u32) } {
+            DONE
+        } else {
+            Err(SysError::InvalidArgument)
+        }
+    }
+}

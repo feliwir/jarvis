@@ -180,12 +180,12 @@ impl AddressSpace {
     }
 
     /// Like [`translate`](Self::translate), but only for memory that code
-    /// running in user mode can read.
-    pub fn translate_user(&self, virt: u64) -> Option<u64> {
+    /// running in user mode can read, or with `writable`, write.
+    pub fn translate_user(&self, virt: u64, writable: bool) -> Option<u64> {
         if virt >= USER_END {
             return None;
         }
-        self.lookup(virt, USER)
+        self.lookup(virt, USER | if writable { WRITABLE } else { 0 })
     }
 
     /// Translates `virt`, requiring `required` bits at every level.
@@ -206,15 +206,15 @@ impl AddressSpace {
         unreachable!("level 0 always returns")
     }
 
-    /// Frees the user half: every mapped frame and every page table,
-    /// including the root.
+    /// Frees the page tables of the user half, including the root. The
+    /// frames mapped there are left alone: they belong to whoever mapped
+    /// them.
     ///
     /// # Panics
     /// If this is the active address space.
     ///
     /// # Safety
-    /// Every frame mapped in the user half must have come from
-    /// [`mm::alloc_frame`] and be referenced by nothing else.
+    /// Nothing may use the address space afterwards.
     pub unsafe fn destroy(self) {
         assert_ne!(
             active_root(),
@@ -233,22 +233,20 @@ impl AddressSpace {
     }
 }
 
-/// Frees the table at `phys` on `level` and everything below it.
+/// Frees the table at `phys` on `level` and the tables below it.
 ///
 /// # Safety
 /// As for [`AddressSpace::destroy`].
 unsafe fn free_subtree(phys: u64, level: u32) {
-    // SAFETY: `phys` is a live page table owned by the space being destroyed.
-    for entry in unsafe { &*table(phys) } {
-        if entry & PRESENT == 0 {
-            continue;
-        }
-        if level == 0 {
-            mm::free_frame(entry & ADDRESS);
-        } else {
-            // SAFETY: as above, one level down. User mappings never use
-            // large pages, so every present entry is a table.
-            unsafe { free_subtree(entry & ADDRESS, level - 1) };
+    if level > 0 {
+        // SAFETY: `phys` is a live page table owned by the space being
+        // destroyed.
+        for entry in unsafe { &*table(phys) } {
+            if entry & PRESENT != 0 {
+                // SAFETY: as above, one level down. User mappings never use
+                // large pages, so every present entry is a table.
+                unsafe { free_subtree(entry & ADDRESS, level - 1) };
+            }
         }
     }
     mm::free_frame(phys);

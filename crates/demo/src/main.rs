@@ -1,19 +1,36 @@
 //! Test program for the kernel's boot scenario (`crates/kernel/src/demo.rs`).
 //!
-//! The kernel starts this program once per role. Each role checks what it
-//! observes and exits with 0, or with the number of the check that failed.
+//! The kernel starts this program once per role, and the launcher role
+//! starts more copies of it. Each role checks what it observes and exits
+//! with 0 (42 for the worker), or with the number of the check that failed.
 #![no_std]
 #![no_main]
 
+use core::arch::asm;
 use core::hint::black_box;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use jarvis_user::syscall::{MAP_EXECUTE, MAP_WRITE};
 use jarvis_user::{
-    CapId, Rights, SysError, debug_write, exit, println, raw_syscall, recv, send, syscall,
+    CapId, Exit, Rights, SysError, call_endpoint, cap_delete, cap_derive, cap_revoke, debug_write,
+    exit, futex_wait, futex_wake, irq_wait, map, memory_create, port_in, port_out, println,
+    raw_syscall, recv, reply_recv, send, set_name, set_thread_pointer, spawn, syscall,
+    thread_create, thread_exit, wait, yield_now,
 };
 
+mod role {
+    pub const CLIENT: u64 = 0;
+    pub const SERVER: u64 = 1;
+    pub const SPINNER: u64 = 2;
+    pub const INTRUDER: u64 = 3;
+    pub const LAUNCHER: u64 = 4;
+    pub const WORKER: u64 = 5;
+    pub const RTC: u64 = 6;
+    pub const QUICK: u64 = 7;
+}
+
+const PAGE: u64 = 4096;
 const CLIENT_BADGE: u64 = 7;
-const FIRST: [u64; 4] = [1, 2, 3, 4];
-const SECOND: [u64; 4] = [5, 6, 7, 8];
 /// An address inside the kernel image.
 const KERNEL_ADDRESS: u64 = 0xffff_ffff_8000_0000;
 
@@ -24,15 +41,39 @@ fn check(condition: bool, code: u64) {
     }
 }
 
+/// The value inside `result`, or exit with `code`.
+fn expect<T>(result: Result<T, SysError>, code: u64) -> T {
+    result.unwrap_or_else(|_| exit(code))
+}
+
 #[unsafe(no_mangle)]
-extern "C" fn _start(role: u64, first_cap: u64, second_cap: u64) -> ! {
-    match role {
-        0 => client(CapId::from_raw(first_cap), CapId::from_raw(second_cap)),
-        1 => server(CapId::from_raw(first_cap)),
-        2 => spinner(),
+extern "C" fn _start(arg: u64, first: u64, second: u64) -> ! {
+    let (first, second) = (CapId::from_raw(first), CapId::from_raw(second));
+    let detail = arg >> 8;
+    match arg & 0xff {
+        role::CLIENT => client(first, second),
+        role::SERVER => server(first),
+        role::SPINNER => spinner(detail),
+        role::LAUNCHER => launcher(first, second, detail),
+        role::WORKER => worker(first),
+        role::RTC => rtc(first, second),
+        role::QUICK => {}
         _ => intruder(),
     }
     exit(0)
+}
+
+// ---- client and server: calls, capability transfer, revocation ----
+
+/// Requests the server understands, as the first word of a call.
+mod op {
+    pub const ADD_ONE: u64 = 1;
+    /// Comes with a console capability for the server to keep.
+    pub const TAKE_CONSOLE: u64 = 2;
+    /// The server prints with the console it was given, and replies with
+    /// the status it got.
+    pub const PRINT: u64 = 3;
+    pub const QUIT: u64 = 4;
 }
 
 /// Holds a send-only endpoint and a console it may pass on.
@@ -40,9 +81,9 @@ fn client(endpoint: Option<CapId>, console: Option<CapId>) {
     let (Some(endpoint), Some(console)) = (endpoint, console) else {
         exit(1)
     };
-    check(println!(console, "sending two messages").is_ok(), 2);
+    check(println!(console, "calling the server").is_ok(), 2);
 
-    // The kernel must refuse pointers into its own memory or into nothing.
+    // The kernel refuses pointers into its own memory or into nothing.
     let write = |address: u64| {
         raw_syscall(
             syscall::DEBUG_WRITE,
@@ -58,25 +99,46 @@ fn client(endpoint: Option<CapId>, console: Option<CapId>) {
         SysError::check(write(0x1000)) == Err(SysError::BadAddress),
         4,
     );
-
-    // The endpoint is send-only.
+    // The endpoint is send-only, and it is not a console.
     check(recv(endpoint).err() == Some(SysError::Denied), 5);
-    // Passing on a capability cannot add rights: the console is not readable.
-    let too_much = Rights::WRITE | Rights::READ;
+    check(debug_write(endpoint, "x") == Err(SysError::WrongKind), 6);
+    // Passing a capability on cannot add rights: the console is not readable.
+    let too_much = Some((console, Rights::WRITE | Rights::READ));
     check(
-        send(endpoint, FIRST, Some((console, too_much))) == Err(SysError::Denied),
-        6,
+        call_endpoint(endpoint, [op::ADD_ONE, 1, 0, 0], too_much) == Err(SysError::Denied),
+        7,
     );
-    // An endpoint is not a console.
-    check(debug_write(endpoint, "x") == Err(SysError::WrongKind), 7);
-
-    // Pass the console on write-only, so the server cannot hand it further.
+    // A badged capability keeps its badge: no posing as another client.
     check(
-        send(endpoint, FIRST, Some((console, Rights::WRITE))).is_ok(),
+        cap_derive(endpoint, Rights::SEND, 99) == Err(SysError::Denied),
         8,
     );
-    check(send(endpoint, SECOND, None).is_ok(), 9);
-    check(println!(console, "both messages were received").is_ok(), 10);
+
+    let answer = expect(call_endpoint(endpoint, [op::ADD_ONE, 41, 0, 0], None), 9);
+    check(answer.words[0] == 42, 10);
+
+    // Lend the server a console through a copy that can be revoked on its
+    // own, without touching the client's original.
+    let lent = expect(cap_derive(console, Rights::WRITE | Rights::GRANT, 0), 11);
+    let lend = Some((lent, Rights::WRITE));
+    expect(
+        call_endpoint(endpoint, [op::TAKE_CONSOLE, 0, 0, 0], lend),
+        12,
+    );
+    let printed = expect(call_endpoint(endpoint, [op::PRINT, 0, 0, 0], None), 13);
+    check(printed.words[0] == 0, 14);
+
+    // Revoking the lent copy reaches into the server's process.
+    check(cap_revoke(lent) == Ok(1), 15);
+    let printed = expect(call_endpoint(endpoint, [op::PRINT, 0, 0, 0], None), 16);
+    check(printed.words[0] == SysError::InvalidCap as u64, 17);
+    check(cap_delete(lent).is_ok(), 18);
+
+    expect(call_endpoint(endpoint, [op::QUIT, 0, 0, 0], None), 19);
+    check(
+        println!(console, "the server lost the console when it was revoked").is_ok(),
+        20,
+    );
 }
 
 /// Holds a receive-only endpoint and nothing else.
@@ -84,9 +146,9 @@ fn server(endpoint: Option<CapId>) {
     let Some(endpoint) = endpoint else { exit(1) };
     // Without a console capability there is no way to print: guessing
     // handles does not work.
-    for guess in 0..8 {
+    for index in 0..64 {
         let forged = CapId {
-            index: guess,
+            index,
             generation: 0,
         };
         if forged != endpoint {
@@ -97,42 +159,81 @@ fn server(endpoint: Option<CapId>) {
         }
     }
     // The endpoint is receive-only.
-    check(send(endpoint, FIRST, None) == Err(SysError::Denied), 3);
+    check(send(endpoint, [0; 4], None) == Err(SysError::Denied), 3);
 
-    let Ok(first) = recv(endpoint) else { exit(4) };
-    check(first.badge == CLIENT_BADGE && first.words == FIRST, 5);
-    let Some(console) = first.cap else { exit(6) };
-    check(
-        println!(
-            console,
-            "got {:?} from badge {}, and a console", first.words, first.badge
-        )
-        .is_ok(),
-        7,
-    );
-
-    // The console arrived without the grant right.
-    check(
-        send(endpoint, FIRST, Some((console, Rights::WRITE))) == Err(SysError::Denied),
-        8,
-    );
-
-    let Ok(second) = recv(endpoint) else { exit(9) };
-    check(
-        second.badge == CLIENT_BADGE && second.words == SECOND && second.cap.is_none(),
-        10,
-    );
-    check(println!(console, "got {:?}", second.words).is_ok(), 11);
+    let mut console = None;
+    let mut request = expect(jarvis_user::recv(endpoint), 4);
+    loop {
+        check(request.badge == CLIENT_BADGE, 5);
+        let answer = match request.words[0] {
+            op::ADD_ONE => request.words[1] + 1,
+            op::TAKE_CONSOLE => {
+                console = request.cap;
+                check(console.is_some(), 6);
+                0
+            }
+            op::PRINT => {
+                let console = console.unwrap_or_else(|| exit(7));
+                match println!(console, "printing with a borrowed console") {
+                    Ok(()) => 0,
+                    Err(error) => error as u64,
+                }
+            }
+            op::QUIT => {
+                check(jarvis_user::reply([0; 4], None).is_ok(), 8);
+                return;
+            }
+            _ => exit(9),
+        };
+        request = expect(reply_recv(endpoint, [answer, 0, 0, 0], None), 10);
+    }
 }
 
-/// Computes without ever calling the kernel. The others only get to run
-/// alongside it if the kernel takes the CPU away.
-fn spinner() {
-    let mut sum = 0u64;
-    for i in 0..100_000_000u64 {
-        sum = black_box(sum.wrapping_add(i));
+// ---- spinners: preemption and floating-point state ----
+
+/// Computes without ever calling the kernel, with its own values in two
+/// vector registers. The other spinner uses different values, so if the
+/// kernel did not save these registers across preemption, one would see
+/// the other's.
+fn spinner(variant: u64) {
+    let value = 0x1111_1111_1111_1111 * (variant + 1);
+    let (first, last) = hold_vector_registers(value, 60_000_000);
+    check(first == value && last == value, 2);
+}
+
+/// Puts `value` in two vector registers, counts down `iterations`, and
+/// returns what the registers hold afterwards.
+///
+/// This program is built without floating point, so the compiler cannot
+/// be told that the registers are in use. Instead the block saves and
+/// restores them itself, leaving them as it found them.
+fn hold_vector_registers(value: u64, iterations: u64) -> (u64, u64) {
+    let (first, last): (u64, u64);
+    // SAFETY: the kernel enables SSE for user code; the block only touches
+    // registers and its own stack space, and restores both vector
+    // registers before it ends.
+    unsafe {
+        asm!(
+            "sub rsp, 32",
+            "movdqu [rsp], xmm0",
+            "movdqu [rsp + 16], xmm15",
+            "movq xmm0, {value}",
+            "movq xmm15, {value}",
+            "2:",
+            "dec {count}",
+            "jnz 2b",
+            "movq {first}, xmm0",
+            "movq {last}, xmm15",
+            "movdqu xmm0, [rsp]",
+            "movdqu xmm15, [rsp + 16]",
+            "add rsp, 32",
+            value = in(reg) value,
+            count = inout(reg) iterations => _,
+            first = lateout(reg) first,
+            last = lateout(reg) last,
+        );
     }
-    check(sum == 4_999_999_950_000_000, 2);
+    (first, last)
 }
 
 /// Tries to read kernel memory. The kernel should stop it right there.
@@ -141,4 +242,219 @@ fn intruder() {
     let stolen = unsafe { (KERNEL_ADDRESS as *const u8).read_volatile() };
     black_box(stolen);
     exit(2)
+}
+
+// ---- launcher: starting and waiting for processes ----
+
+/// Holds the program image and a console. Starts copies of this program
+/// and checks how they end.
+fn launcher(image: Option<CapId>, console: Option<CapId>, image_pages: u64) {
+    let (Some(image), Some(console)) = (image, console) else {
+        exit(1)
+    };
+    let length = image_pages * PAGE;
+    let budget = 64;
+
+    let worker = spawn(
+        image,
+        length,
+        budget,
+        role::WORKER,
+        [Some((console, Rights::WRITE)), None],
+    );
+    let worker = expect(worker, 2);
+    check(wait(worker) == Ok(Exit::Code(42)), 3);
+
+    let crasher = expect(
+        spawn(image, length, budget, role::INTRUDER, [None, None]),
+        4,
+    );
+    check(wait(crasher) == Ok(Exit::Fault(14)), 5);
+
+    // These only fit in the launcher's budget if the budgets of the
+    // finished children came back.
+    for code in [6, 7] {
+        let quick = expect(
+            spawn(image, length, budget, role::QUICK, [None, None]),
+            code,
+        );
+        check(wait(quick) == Ok(Exit::Code(0)), code + 10);
+    }
+
+    // Refusals: more budget than the launcher has, an image that is not a
+    // program, and passing on a right the launcher lacks.
+    check(
+        spawn(image, length, 100_000, role::QUICK, [None, None]) == Err(SysError::OutOfMemory),
+        8,
+    );
+    let blank = expect(memory_create(1), 9);
+    check(
+        spawn(blank, PAGE, budget, role::QUICK, [None, None]) == Err(SysError::InvalidArgument),
+        10,
+    );
+    let read_console = Some((console, Rights::READ));
+    check(
+        spawn(image, length, budget, role::QUICK, [read_console, None]) == Err(SysError::Denied),
+        11,
+    );
+    check(println!(console, "children ended as expected").is_ok(), 12);
+}
+
+// ---- worker: threads, futexes, thread pointers, memory ----
+
+const STACKS: u64 = 0x1000_0000;
+const STACK_PAGES: u64 = 4;
+const TLS: u64 = 0x2000_0000;
+const SPARE: u64 = 0x3000_0000;
+const THREADS: usize = 3;
+const INCREMENTS: u32 = 1000;
+
+/// Threads wait here until the main thread opens it.
+static GATE: AtomicU32 = AtomicU32::new(0);
+/// Set to 0 by the kernel when the thread is gone.
+static RUNNING: [AtomicU32; THREADS] = [const { AtomicU32::new(1) }; THREADS];
+static COUNTER: AtomicU32 = AtomicU32::new(0);
+static TLS_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+/// Reads the first word of the thread's own block.
+fn thread_word() -> u64 {
+    let value;
+    // SAFETY: every thread that calls this has set its thread pointer to a
+    // mapped, readable block.
+    unsafe { asm!("mov {}, qword ptr fs:[0]", out(reg) value, options(nostack, readonly)) };
+    value
+}
+
+/// Gives the calling thread its own block at `TLS + 64 * index`, holding
+/// `value`.
+fn claim_thread_block(index: u64, value: u64) {
+    let block = TLS + 64 * index;
+    // SAFETY: the TLS page is mapped writable and each thread uses its own
+    // block.
+    unsafe { (block as *mut u64).write_volatile(value) };
+    check(set_thread_pointer(block).is_ok(), 30);
+}
+
+fn worker(console: Option<CapId>) {
+    let Some(console) = console else { exit(1) };
+    check(set_name("worker").is_ok(), 2);
+
+    let stacks = expect(memory_create(THREADS as u64 * STACK_PAGES), 3);
+    check(map(stacks, STACKS, MAP_WRITE).is_ok(), 4);
+    let tls = expect(memory_create(1), 5);
+    check(map(tls, TLS, MAP_WRITE).is_ok(), 6);
+
+    // Refusals: writing through a read-only copy, memory that would be
+    // writable and executable, overlapping or kernel addresses, more than
+    // the budget.
+    let read_only = expect(cap_derive(stacks, Rights::READ, 0), 7);
+    check(map(read_only, SPARE, MAP_WRITE) == Err(SysError::Denied), 8);
+    check(
+        map(stacks, SPARE, MAP_WRITE | MAP_EXECUTE) == Err(SysError::InvalidArgument),
+        9,
+    );
+    check(map(stacks, STACKS, 0) == Err(SysError::InvalidArgument), 10);
+    check(
+        map(stacks, KERNEL_ADDRESS, 0) == Err(SysError::BadAddress),
+        11,
+    );
+    check(memory_create(10_000) == Err(SysError::OutOfMemory), 12);
+    // A mapping lives only as long as the capability it was made with.
+    check(map(read_only, SPARE, 0).is_ok(), 13);
+    check(cap_delete(read_only).is_ok(), 14);
+    check(
+        jarvis_user::unmap(SPARE) == Err(SysError::InvalidArgument),
+        15,
+    );
+
+    claim_thread_block(0, 0xabc);
+    for index in 1..=THREADS as u64 {
+        let stack_top = STACKS + index * STACK_PAGES * PAGE;
+        check(thread_create(thread_main, stack_top, index).is_ok(), 16);
+    }
+    // Let the threads reach the gate, then open it.
+    for _ in 0..10 {
+        yield_now();
+    }
+    GATE.store(1, Ordering::Release);
+    check(futex_wake(GATE.as_ptr(), u64::MAX).is_ok(), 17);
+    for running in &RUNNING {
+        while running.load(Ordering::Acquire) != 0 {
+            let _ = futex_wait(running.as_ptr(), 1);
+        }
+    }
+
+    check(
+        COUNTER.load(Ordering::Relaxed) == THREADS as u32 * INCREMENTS,
+        18,
+    );
+    check(TLS_ERRORS.load(Ordering::Relaxed) == 0, 19);
+    check(thread_word() == 0xabc, 20);
+    check(
+        println!(
+            console,
+            "{THREADS} threads joined, counter and thread pointers intact"
+        )
+        .is_ok(),
+        21,
+    );
+    exit(42)
+}
+
+extern "C" fn thread_main(index: u64) -> ! {
+    claim_thread_block(index, index);
+    while GATE.load(Ordering::Acquire) == 0 {
+        let _ = futex_wait(GATE.as_ptr(), 0);
+    }
+    for step in 0..INCREMENTS {
+        COUNTER.fetch_add(1, Ordering::Relaxed);
+        if step % 100 == 0 {
+            yield_now();
+        }
+    }
+    if thread_word() != index {
+        TLS_ERRORS.fetch_add(1, Ordering::Relaxed);
+    }
+    thread_exit(RUNNING[index as usize - 1].as_ptr())
+}
+
+// ---- rtc: a userspace driver ----
+
+const RTC_INDEX: u16 = 0x70;
+const RTC_DATA: u16 = 0x71;
+const RTC_INTERRUPTS: u32 = 8;
+
+/// Drives the real-time clock's periodic interrupt through an interrupt
+/// capability and a port range of two ports.
+fn rtc(irq: Option<CapId>, ports: Option<CapId>) {
+    let (Some(irq), Some(ports)) = (irq, ports) else {
+        exit(1)
+    };
+    // Only the two ports granted are reachable.
+    check(port_in(ports, 0x72, 1) == Err(SysError::Denied), 2);
+    check(port_in(ports, RTC_DATA, 2) == Err(SysError::Denied), 3);
+
+    // Register indices with bit 7 set keep non-maskable interrupts off
+    // while the clock is reprogrammed.
+    let read = |register: u32| {
+        expect(port_out(ports, RTC_INDEX, 1, 0x80 | register), 4);
+        expect(port_in(ports, RTC_DATA, 1), 5)
+    };
+    let write = |register: u32, value: u32| {
+        expect(port_out(ports, RTC_INDEX, 1, 0x80 | register), 6);
+        expect(port_out(ports, RTC_DATA, 1, value), 7);
+    };
+    // 16 interrupts a second: rate 12 divides 32768 Hz by 2^11.
+    let rate = read(0x0a);
+    write(0x0a, (rate & 0xf0) | 12);
+    let control = read(0x0b);
+    write(0x0b, control | 0x40);
+    // Reading register C acknowledges an interrupt; the clock sends no more
+    // until it is read.
+    read(0x0c);
+    for _ in 0..RTC_INTERRUPTS {
+        expect(irq_wait(irq), 8);
+        check(read(0x0c) & 0x40 != 0, 9);
+    }
+    write(0x0b, control & !0x40);
 }

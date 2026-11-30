@@ -1,7 +1,8 @@
 //! Runtime for native userspace programs.
 //!
-//! A program defines `_start` (see [`jarvis_abi::syscall`] for what the
-//! kernel passes it) and uses the functions here to talk to the kernel.
+//! A program defines `_start`, which the kernel calls with an argument and
+//! up to four capability handles, and uses the functions here to talk to
+//! the kernel. See [`jarvis_abi::syscall`] for what each call does.
 #![no_std]
 
 use core::fmt;
@@ -39,6 +40,16 @@ fn call(number: u64, args: [u64; 6]) -> Result<[u64; 6], SysError> {
     SysError::check(status).map(|()| values)
 }
 
+fn handle(raw: u64) -> CapId {
+    CapId::from_raw(raw).expect("the kernel returns valid handles")
+}
+
+fn transfer(pass: Option<(CapId, Rights)>) -> u64 {
+    pass.map_or(NO_CAP, |(cap, rights)| syscall::pack_transfer(cap, rights))
+}
+
+// ---- console and control ----
+
 /// Writes to the kernel debug console. At most
 /// [`syscall::DEBUG_WRITE_MAX`] bytes of UTF-8.
 pub fn debug_write(console: CapId, text: &str) -> Result<(), SysError> {
@@ -60,9 +71,39 @@ pub fn yield_now() {
     let _ = call(syscall::YIELD, [0; 6]);
 }
 
+/// Ends the process.
 pub fn exit(code: u64) -> ! {
     loop {
         let _ = call(syscall::EXIT, [code, 0, 0, 0, 0, 0]);
+    }
+}
+
+pub fn set_name(name: &str) -> Result<(), SysError> {
+    call(
+        syscall::SET_NAME,
+        [name.as_ptr() as u64, name.len() as u64, 0, 0, 0, 0],
+    )
+    .map(drop)
+}
+
+// ---- messages ----
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Received {
+    /// Identifies which capability the sender used; set by whoever handed
+    /// it out, not by the sender. Always 0 for replies.
+    pub badge: u64,
+    pub words: [u64; MESSAGE_WORDS],
+    pub cap: Option<CapId>,
+}
+
+impl Received {
+    fn from_values([badge, a, b, c, d, cap]: [u64; 6]) -> Self {
+        Self {
+            badge,
+            words: [a, b, c, d],
+            cap: CapId::from_raw(cap),
+        }
     }
 }
 
@@ -74,29 +115,207 @@ pub fn send(
     words: [u64; MESSAGE_WORDS],
     pass: Option<(CapId, Rights)>,
 ) -> Result<(), SysError> {
-    let pass = pass.map_or(NO_CAP, |(cap, rights)| syscall::pack_transfer(cap, rights));
     let [a, b, c, d] = words;
-    call(syscall::SEND, [endpoint.to_raw(), a, b, c, d, pass]).map(drop)
-}
-
-#[derive(Debug)]
-pub struct Received {
-    /// Identifies which capability the sender used; set by whoever handed
-    /// it out, not by the sender.
-    pub badge: u64,
-    pub words: [u64; MESSAGE_WORDS],
-    pub cap: Option<CapId>,
+    call(
+        syscall::SEND,
+        [endpoint.to_raw(), a, b, c, d, transfer(pass)],
+    )
+    .map(drop)
 }
 
 /// Waits for a message on `endpoint`.
 pub fn recv(endpoint: CapId) -> Result<Received, SysError> {
-    let [badge, a, b, c, d, cap] = call(syscall::RECV, [endpoint.to_raw(), 0, 0, 0, 0, 0])?;
-    Ok(Received {
-        badge,
-        words: [a, b, c, d],
-        cap: CapId::from_raw(cap),
+    call(syscall::RECV, [endpoint.to_raw(), 0, 0, 0, 0, 0]).map(Received::from_values)
+}
+
+/// Sends a message and waits for the answer.
+pub fn call_endpoint(
+    endpoint: CapId,
+    words: [u64; MESSAGE_WORDS],
+    pass: Option<(CapId, Rights)>,
+) -> Result<Received, SysError> {
+    let [a, b, c, d] = words;
+    call(
+        syscall::CALL,
+        [endpoint.to_raw(), a, b, c, d, transfer(pass)],
+    )
+    .map(Received::from_values)
+}
+
+/// Answers the last call received.
+pub fn reply(words: [u64; MESSAGE_WORDS], pass: Option<(CapId, Rights)>) -> Result<(), SysError> {
+    let [a, b, c, d] = words;
+    call(syscall::REPLY, [a, b, c, d, transfer(pass), 0]).map(drop)
+}
+
+/// Answers the last call received, then waits for the next message.
+pub fn reply_recv(
+    endpoint: CapId,
+    words: [u64; MESSAGE_WORDS],
+    pass: Option<(CapId, Rights)>,
+) -> Result<Received, SysError> {
+    let [a, b, c, d] = words;
+    call(
+        syscall::REPLY_RECV,
+        [endpoint.to_raw(), a, b, c, d, transfer(pass)],
+    )
+    .map(Received::from_values)
+}
+
+// ---- capabilities ----
+
+/// Copies a capability with `rights` (a subset of its own) and, if it has
+/// none yet, a badge.
+pub fn cap_derive(cap: CapId, rights: Rights, badge: u64) -> Result<CapId, SysError> {
+    call(
+        syscall::CAP_DERIVE,
+        [cap.to_raw(), rights.bits() as u64, badge, 0, 0, 0],
+    )
+    .map(|v| handle(v[0]))
+}
+
+/// Takes away every copy made from `cap`, in every process. Returns how
+/// many were removed.
+pub fn cap_revoke(cap: CapId) -> Result<u64, SysError> {
+    call(syscall::CAP_REVOKE, [cap.to_raw(), 0, 0, 0, 0, 0]).map(|v| v[0])
+}
+
+pub fn cap_delete(cap: CapId) -> Result<(), SysError> {
+    call(syscall::CAP_DELETE, [cap.to_raw(), 0, 0, 0, 0, 0]).map(drop)
+}
+
+// ---- objects and memory ----
+
+pub fn endpoint_create() -> Result<CapId, SysError> {
+    call(syscall::ENDPOINT_CREATE, [0; 6]).map(|v| handle(v[0]))
+}
+
+/// Creates `pages` pages of zeroed memory, charged to this process.
+pub fn memory_create(pages: u64) -> Result<CapId, SysError> {
+    call(syscall::MEMORY_CREATE, [pages, 0, 0, 0, 0, 0]).map(|v| handle(v[0]))
+}
+
+/// Maps a memory object at `address`. The mapping goes away with `memory`.
+pub fn map(memory: CapId, address: u64, flags: u64) -> Result<(), SysError> {
+    call(syscall::MAP, [memory.to_raw(), address, flags, 0, 0, 0]).map(drop)
+}
+
+pub fn unmap(address: u64) -> Result<(), SysError> {
+    call(syscall::UNMAP, [address, 0, 0, 0, 0, 0]).map(drop)
+}
+
+// ---- threads ----
+
+/// Starts a thread at `entry` with `stack_top` as its stack and `arg` as
+/// its first argument. `entry` must never return; end it with
+/// [`thread_exit`]. Returns the thread id.
+pub fn thread_create(
+    entry: extern "C" fn(u64) -> !,
+    stack_top: u64,
+    arg: u64,
+) -> Result<u64, SysError> {
+    call(
+        syscall::THREAD_CREATE,
+        [entry as usize as u64, stack_top, arg, 0, 0, 0],
+    )
+    .map(|v| v[0])
+}
+
+/// Ends the calling thread. Once it is gone, the `u32` at `clear` (if not
+/// null) is set to 0 and its futex waiters are woken.
+pub fn thread_exit(clear: *const u32) -> ! {
+    loop {
+        let _ = call(syscall::THREAD_EXIT, [clear as u64, 0, 0, 0, 0, 0]);
+    }
+}
+
+pub fn set_thread_pointer(address: u64) -> Result<(), SysError> {
+    call(syscall::SET_TLS, [address, 0, 0, 0, 0, 0]).map(drop)
+}
+
+/// Waits while the `u32` at `address` holds `expected`. Wakeups can be
+/// spurious; callers recheck their condition.
+pub fn futex_wait(address: *const u32, expected: u32) -> Result<(), SysError> {
+    call(
+        syscall::FUTEX_WAIT,
+        [address as u64, expected as u64, 0, 0, 0, 0],
+    )
+    .map(drop)
+}
+
+/// Wakes up to `count` threads waiting on `address`. Returns how many.
+pub fn futex_wake(address: *const u32, count: u64) -> Result<u64, SysError> {
+    call(syscall::FUTEX_WAKE, [address as u64, count, 0, 0, 0, 0]).map(|v| v[0])
+}
+
+// ---- processes ----
+
+/// How a process ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exit {
+    Code(u64),
+    /// Stopped by the kernel, with the architecture's fault number.
+    Fault(u64),
+}
+
+/// Starts a program from the ELF image in `image`, giving it `budget`
+/// frames out of this process's own and copies of up to two capabilities.
+pub fn spawn(
+    image: CapId,
+    length: u64,
+    budget: u64,
+    arg: u64,
+    caps: [Option<(CapId, Rights)>; 2],
+) -> Result<CapId, SysError> {
+    let [first, second] = caps.map(transfer);
+    call(
+        syscall::SPAWN,
+        [image.to_raw(), length, budget, arg, first, second],
+    )
+    .map(|v| handle(v[0]))
+}
+
+/// Waits for a process to end.
+pub fn wait(process: CapId) -> Result<Exit, SysError> {
+    let values = call(syscall::WAIT, [process.to_raw(), 0, 0, 0, 0, 0])?;
+    Ok(if values[0] == syscall::FAULTED {
+        Exit::Fault(values[1])
+    } else {
+        Exit::Code(values[1])
     })
 }
+
+// ---- devices ----
+
+/// Waits for the interrupt `irq` stands for.
+pub fn irq_wait(irq: CapId) -> Result<(), SysError> {
+    call(syscall::IRQ_WAIT, [irq.to_raw(), 0, 0, 0, 0, 0]).map(drop)
+}
+
+pub fn port_in(ports: CapId, port: u16, width: u8) -> Result<u32, SysError> {
+    call(
+        syscall::PORT_IN,
+        [ports.to_raw(), port as u64, width as u64, 0, 0, 0],
+    )
+    .map(|v| v[0] as u32)
+}
+
+pub fn port_out(ports: CapId, port: u16, width: u8, value: u32) -> Result<(), SysError> {
+    call(
+        syscall::PORT_OUT,
+        [
+            ports.to_raw(),
+            port as u64,
+            width as u64,
+            value as u64,
+            0,
+            0,
+        ],
+    )
+    .map(drop)
+}
+
+// ---- formatting ----
 
 /// Formats into a fixed buffer for [`debug_write`]; output that does not
 /// fit is cut off.

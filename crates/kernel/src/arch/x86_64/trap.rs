@@ -94,7 +94,7 @@ unsafe extern "C" {
 }
 
 /// Machine state saved by the entry stubs, lowest address first. This is
-/// also what the kernel keeps for a task that is not running.
+/// also what the kernel keeps for a thread that is not running.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TrapFrame {
@@ -124,9 +124,9 @@ pub struct TrapFrame {
 }
 
 impl TrapFrame {
-    /// The state of a task about to run `entry` in user mode for the first
+    /// The state of a thread about to run `entry` in user mode for the first
     /// time, as if called with `args`.
-    pub fn user(entry: u64, stack_top: u64, args: [u64; 3]) -> Self {
+    pub fn user(entry: u64, stack_top: u64, args: [u64; 5]) -> Self {
         Self {
             rip: entry,
             cs: gdt::USER_CODE as u64,
@@ -137,6 +137,23 @@ impl TrapFrame {
             rdi: args[0],
             rsi: args[1],
             rdx: args[2],
+            rcx: args[3],
+            r8: args[4],
+            ..Self::default()
+        }
+    }
+
+    /// Waits in the kernel for the next interrupt. Carries no state: it is
+    /// built afresh every time there is nothing to run.
+    pub fn idle() -> Self {
+        Self {
+            rip: idle_loop as extern "C" fn() -> ! as usize as u64,
+            cs: gdt::KERNEL_CODE as u64,
+            rflags: RFLAGS_USER,
+            // Nothing else uses the trap stack while idling: an interrupt
+            // from here pushes its frame below this point.
+            rsp: gdt::kernel_stack_top() - 8,
+            ss: gdt::KERNEL_DATA as u64,
             ..Self::default()
         }
     }
@@ -149,7 +166,7 @@ impl TrapFrame {
         )
     }
 
-    /// Sets what the task sees when its system call returns.
+    /// Sets what the thread sees when its system call returns.
     pub fn set_result(&mut self, status: u64, values: [u64; 6]) {
         self.rax = status;
         [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9] = values;
@@ -157,6 +174,13 @@ impl TrapFrame {
 
     fn is_from_user(&self) -> bool {
         self.cs & 3 == 3
+    }
+}
+
+extern "C" fn idle_loop() -> ! {
+    loop {
+        // SAFETY: interrupts are on here, so `hlt` wakes on the next one.
+        unsafe { asm!("hlt", options(nomem, nostack)) };
     }
 }
 
@@ -286,11 +310,13 @@ extern "C" fn trap_handler(frame: &mut TrapFrame) {
         vector if vector < irq_base + pic::LINES => {
             let line = (vector - irq_base) as u8;
             if pic::begin(line) {
-                // Acknowledge first: the timer handler may switch tasks.
+                // Acknowledge first: the handlers may switch threads.
                 pic::end(line);
                 if line == pic::TIMER_LINE {
                     crate::time::tick();
                     crate::sys::on_timer(frame);
+                } else {
+                    crate::sys::on_irq(frame, line);
                 }
             }
         }

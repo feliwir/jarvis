@@ -1,3 +1,4 @@
+mod fpu;
 mod gdt;
 mod limine;
 pub mod paging;
@@ -9,6 +10,7 @@ use core::arch::asm;
 
 use super::{BootInfo, MemRegion};
 
+pub use fpu::FpuState;
 pub use trap::{TrapFrame as Context, resume};
 
 pub const NAME: &str = "x86_64";
@@ -16,9 +18,13 @@ pub const NAME: &str = "x86_64";
 /// The heap's virtual range. Far from both the direct map at the bottom of
 /// the kernel half and the kernel image in the top 2 GiB.
 pub const KERNEL_HEAP_BASE: u64 = 0xffff_c000_0000_0000;
+/// Where the kernel temporarily maps memory objects it needs to read as one
+/// piece, such as a program image.
+pub const KERNEL_WINDOW: u64 = 0xffff_d000_0000_0000;
+pub const KERNEL_WINDOW_SIZE: u64 = 64 * 1024 * 1024;
 /// End of the lower canonical half.
 pub const USER_END: u64 = 0x0000_8000_0000_0000;
-/// Where a new task's stack ends. The page above stays unmapped.
+/// Where a new process's stack ends. The page above stays unmapped.
 pub const USER_STACK_TOP: u64 = 0x0000_7fff_ffff_f000;
 pub const ELF_MACHINE: u16 = jarvis_kcore::elf::MACHINE_X86_64;
 
@@ -61,6 +67,66 @@ pub fn shutdown(success: bool) -> ! {
 /// Starts a periodic interrupt that calls [`crate::time::tick`].
 pub fn start_timer(hz: u32) {
     pic::start_timer(hz);
+}
+
+/// Interrupt lines that can be handed to userspace drivers: all but the
+/// timer and the cascade.
+pub fn irq_line_assignable(line: u8) -> bool {
+    (line as u64) < pic::LINES && line != pic::TIMER_LINE && line != pic::CASCADE_LINE
+}
+
+pub fn irq_mask(line: u8) {
+    pic::mask(line);
+}
+
+pub fn irq_unmask(line: u8) {
+    pic::unmask(line);
+}
+
+/// Reads `width` bytes (1, 2 or 4) from an I/O port.
+///
+/// # Safety
+/// The caller must have authority over the port.
+pub unsafe fn port_read(port: u16, width: u8) -> Option<u32> {
+    // SAFETY: forwarded to the caller.
+    unsafe {
+        match width {
+            1 => Some(port::inb(port) as u32),
+            2 => Some(port::inw(port) as u32),
+            4 => Some(port::inl(port)),
+            _ => None,
+        }
+    }
+}
+
+/// Writes `width` bytes (1, 2 or 4) to an I/O port. Returns false for any
+/// other width.
+///
+/// # Safety
+/// The caller must have authority over the port.
+pub unsafe fn port_write(port: u16, width: u8, value: u32) -> bool {
+    // SAFETY: forwarded to the caller.
+    unsafe {
+        match width {
+            1 => port::outb(port, value as u8),
+            2 => port::outw(port, value as u16),
+            4 => port::outl(port, value),
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Sets the thread pointer user code reaches through the `fs` segment.
+/// Must be below [`USER_END`].
+pub fn set_thread_pointer(address: u64) {
+    const FS_BASE: u32 = 0xc000_0100;
+    assert!(address < USER_END, "thread pointer outside user memory");
+    // SAFETY: a canonical address in FS_BASE only affects `fs`-relative
+    // accesses, which the kernel does not make.
+    unsafe {
+        asm!("wrmsr", in("ecx") FS_BASE, in("eax") address as u32, in("edx") (address >> 32) as u32, options(nostack, preserves_flags));
+    }
 }
 
 /// Turns on the CPU's protections against the kernel being tricked into
@@ -132,11 +198,18 @@ extern "C" fn _start() -> ! {
     gdt::init();
     trap::init();
     pic::init();
+    fpu::init();
     let protections = harden();
     if !limine::supported() {
         panic!(
             "bootloader does not speak Limine base revision {}",
             limine::BASE_REVISION
+        );
+    }
+    if !limine::stack_size_granted() {
+        panic!(
+            "bootloader did not provide a {} KiB stack",
+            limine::BOOT_STACK_SIZE / 1024
         );
     }
     let (Some(regions), Some(direct_map_offset)) =

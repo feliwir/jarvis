@@ -7,13 +7,21 @@
 //! - `shutdown(success: bool) -> !`: power off, or halt where that is impossible
 //! - `halt() -> !`: stop this CPU for good
 //! - `start_timer(hz)`: periodic interrupt that calls [`crate::time::tick`]
-//!   and [`crate::sys::on_timer`]
-//! - `Context`: saved state of a task, with `user`, `syscall` and
-//!   `set_result`
+//!   and [`crate::sys::on_timer`]; other interrupts call
+//!   [`crate::sys::on_irq`]
+//! - `irq_line_assignable`, `irq_mask`, `irq_unmask`: interrupt lines for
+//!   userspace drivers
+//! - `port_read`, `port_write`: I/O ports, where the architecture has them
+//! - `Context`: saved registers of a thread, with `user`, `idle`,
+//!   `syscall` and `set_result`
+//! - `FpuState`: saved floating-point registers, with `save` and `restore`
+//! - `set_thread_pointer(u64)`
 //! - `resume(&Context) -> !`: start running a context
 //! - `USER_STACK_TOP`, `ELF_MACHINE`
 //! - `self_check()`: exercise the trap path on the running machine
 //! - `KERNEL_HEAP_BASE`: start of the virtual range reserved for the heap
+//! - `KERNEL_WINDOW`, `KERNEL_WINDOW_SIZE`: range for temporary kernel
+//!   mappings
 //! - `USER_END`: first address above the user half of an address space
 //! - `paging::AddressSpace`: create, edit, activate and destroy page tables
 //!
