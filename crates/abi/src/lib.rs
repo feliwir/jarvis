@@ -4,7 +4,8 @@
 //! kernel/user boundary and, for [`AuditEvent`], is what the AI daemon reads.
 #![no_std]
 
-/// Identifies a task (an address space plus its threads).
+/// Identifies a process (an address space, a set of capabilities, and
+/// threads). Task 0 is the kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct TaskId(pub u32);
@@ -33,6 +34,10 @@ pub enum ObjectKind {
     AuditStream = 3,
     /// The kernel's debug console.
     Console = 4,
+    /// A hardware interrupt line.
+    Irq = 5,
+    /// A range of I/O ports.
+    IoPorts = 6,
 }
 
 pub mod syscall;
