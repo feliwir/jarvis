@@ -7,6 +7,16 @@ name = "jarvis-abi"
 version = "0.0.1"
 
 [[package]]
+name = "jarvis-console"
+version = "0.0.1"
+dependencies = [
+ "jarvis-kcore",
+ "jarvis-proto",
+ "jarvis-tty",
+ "jarvis-user",
+]
+
+[[package]]
 name = "jarvis-demo"
 version = "0.0.1"
 dependencies = [
@@ -54,6 +64,10 @@ version = "0.0.1"
 
 [[package]]
 name = "jarvis-tmpfs"
+version = "0.0.1"
+
+[[package]]
+name = "jarvis-tty"
 version = "0.0.1"
 
 [[package]]

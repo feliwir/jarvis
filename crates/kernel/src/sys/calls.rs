@@ -80,6 +80,7 @@ impl System {
             sc::SIGNAL => self.signal(pid, args[0]),
             sc::NOTIFICATION_WAIT => self.notification_wait(tid, pid, args[0]),
             sc::CONSOLE_READ => self.console_read(tid, pid, args[0], args[1], args[2]),
+            sc::CONSOLE_WRITE => self.console_write(pid, args[0], args[1], args[2]),
             sc::PORTS_CREATE => self.ports_create(pid, args[0], args[1], args[2]),
             sc::IRQ_WAIT => self.irq_wait(tid, pid, args[0]),
             sc::PORT_IN => self.port_in(pid, args[0], args[1], args[2]),
@@ -117,6 +118,23 @@ impl System {
             self.processes[&pid].name.as_str(),
             text.trim_end_matches('\n')
         );
+        DONE
+    }
+
+    fn console_write(
+        &mut self,
+        pid: Pid,
+        console: u64,
+        address: u64,
+        length: u64,
+    ) -> Result<Flow, SysError> {
+        self.lookup(pid, console, ObjectKind::Console, Rights::WRITE)?;
+        let mut buffer = [0; sc::DEBUG_WRITE_MAX];
+        let buffer = buffer
+            .get_mut(..length as usize)
+            .ok_or(SysError::InvalidArgument)?;
+        self.read_user(pid, address, buffer)?;
+        buffer.iter().for_each(|&byte| arch::console_putc(byte));
         DONE
     }
 

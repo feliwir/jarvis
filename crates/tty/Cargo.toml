@@ -1,0 +1,6 @@
+[package]
+name = "jarvis-tty"
+description = "Terminal line discipline: line editing, echo and end of input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true

@@ -20,6 +20,8 @@ use jarvis_user::{
 const DEMO: &str = "jarvis-demo";
 /// The file system server.
 const FS: &str = "jarvis-fs";
+/// The terminal server.
+const CONSOLE_SERVER: &str = "jarvis-console";
 const PAGE: u64 = 4096;
 
 /// Role numbers, as the test program knows them.
@@ -267,6 +269,7 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
     check_notifications(image, image_size, checks);
     check_pipe(image, image_size, checks);
     check_files(table, image, image_size, checks);
+    check_terminal(table, checks);
 
     // A blocking audit read wakes up when an event arrives.
     let quick = require(spawn(image, image_size, 64, role::QUICK, [None, None]), 105);
@@ -537,4 +540,46 @@ fn check_files(table: &BootTable, image: CapId, image_size: u64, checks: &mut Ch
 
 fn require_fs<T>(result: Result<T, jarvis_user::fs::Error>, code: u64) -> T {
     result.unwrap_or_else(|_| exit(code))
+}
+
+/// Where init maps the page it shares with the terminal server.
+const TTY_AREA: u64 = 0x6000_0000;
+
+/// Starts the terminal server and uses it for output and mode changes.
+/// Typed input needs a person, so it is not part of the boot checks.
+fn check_terminal(table: &BootTable, checks: &mut Checks) {
+    use jarvis_user::tty::Terminal;
+    let console = checks.console;
+    let (server_image, server_size) = initial(table, CONSOLE_SERVER);
+    let endpoint = require(endpoint_create(), 140);
+    let caps = [
+        Some((endpoint, Rights::SEND | Rights::RECV | Rights::GRANT)),
+        Some((console, Rights::READ | Rights::WRITE)),
+    ];
+    require(spawn(server_image, server_size, 256, 0, caps), 141);
+    let Ok(terminal) = Terminal::connect(endpoint, TTY_AREA) else {
+        exit(142)
+    };
+    checks.check(
+        terminal
+            .write(b"terminal: output goes through the terminal server\n")
+            .is_ok(),
+        "write to the terminal",
+    );
+    let mut buffer = [0u8; 16];
+    checks.check(
+        terminal.try_read(&mut buffer) == Ok((0, false)),
+        "nothing typed yet",
+    );
+    checks.check(
+        terminal.mode() == Ok((true, true)),
+        "starts line-edited with echo",
+    );
+    checks.check(terminal.set_mode(false, false).is_ok(), "switch to raw");
+    checks.check(terminal.mode() == Ok((false, false)), "now raw");
+    checks.check(terminal.set_mode(true, true).is_ok(), "switch back");
+    checks.check(
+        terminal.disconnect().is_ok(),
+        "disconnect from the terminal",
+    );
 }

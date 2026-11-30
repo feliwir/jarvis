@@ -8,6 +8,7 @@
 pub mod fs;
 #[cfg(all(feature = "heap", target_os = "none"))]
 pub mod heap;
+pub mod tty;
 
 use core::fmt;
 
@@ -68,6 +69,23 @@ pub fn debug_write(console: CapId, text: &str) -> Result<(), SysError> {
             console.to_raw(),
             text.as_ptr() as u64,
             text.len() as u64,
+            0,
+            0,
+            0,
+        ],
+    )
+    .map(drop)
+}
+
+/// Writes raw bytes to the console, as a terminal would. At most
+/// [`syscall::DEBUG_WRITE_MAX`] bytes.
+pub fn console_write(console: CapId, bytes: &[u8]) -> Result<(), SysError> {
+    call(
+        syscall::CONSOLE_WRITE,
+        [
+            console.to_raw(),
+            bytes.as_ptr() as u64,
+            bytes.len() as u64,
             0,
             0,
             0,
