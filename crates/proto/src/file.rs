@@ -87,6 +87,9 @@ pub const TTY_SET_GROUP: u64 = 42;
 pub const PIPE_CREATE: u64 = 60;
 /// On a pipe's read end: → capability: a write end for the same pipe.
 pub const PIPE_WRITER: u64 = 61;
+/// On the pipe server's factory capability: → capability: the null
+/// device, which reads as empty and takes any write.
+pub const NULL_OPEN: u64 = 62;
 
 // ---- open flags ----
 

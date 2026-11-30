@@ -30,6 +30,10 @@ pub const SPAWN_FILE: u64 = 3;
 /// `[flags]` ([`REPLACE`]), capability: the program file (read access) →
 /// `[process id]`.
 pub const SPAWN_START: u64 = 4;
+/// `[exit code]` → `[process id]`: a child that has already exited with
+/// that code. Stands in for a child whose start failed before it could
+/// run, so the parent can wait for it as for any other.
+pub const SPAWN_EXITED: u64 = 5;
 /// [`SPAWN_START`] flag: the new program replaces the caller, keeping its
 /// process id; the caller ends once the new program runs (`exec`).
 pub const REPLACE: u64 = 1;

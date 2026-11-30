@@ -105,6 +105,10 @@ struct Manager {
 
 type Outcome = Result<Answer, Error>;
 
+fn pid_of_caller(request: &Received) -> Pid {
+    request.badge
+}
+
 fn done(results: [u64; 3]) -> Outcome {
     Ok(Answer::words([0, results[0], results[1], results[2]]))
 }
@@ -199,6 +203,18 @@ impl Manager {
             proto::SPAWN_START => {
                 let program = request.cap.ok_or(Error::BadRequest)?;
                 self.start(buffer, pid, program, a & proto::REPLACE != 0)
+            }
+            proto::SPAWN_EXITED => {
+                let pid = self.next_pid;
+                self.next_pid += 1;
+                let (group, session) = {
+                    let process = self.process(pid_of_caller(request));
+                    (process.group, process.session)
+                };
+                let mut child = Process::new(request.badge, group, session);
+                child.state = State::Ended(proto::EXITED, a & 0xff);
+                self.processes.insert(pid, child);
+                done([pid, 0, 0])
             }
             proto::STARTUP_BLOCK => {
                 let startup = self.process(pid).startup.as_ref().ok_or(Error::NotFound)?;

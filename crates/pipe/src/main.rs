@@ -16,7 +16,7 @@
 
 extern crate alloc;
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 
 use jarvis_proto::file::{self as proto, Error, Kind, Stat};
@@ -60,6 +60,8 @@ struct Server {
     endpoint: CapId,
     pipes: BTreeMap<u64, Pipe>,
     ends: BTreeMap<u64, End>,
+    /// Badges of null devices.
+    nulls: BTreeSet<u64>,
     next_badge: u64,
     next_pipe: u64,
 }
@@ -71,14 +73,18 @@ fn status(error: Error) -> [u64; 4] {
 impl Server {
     fn handle(&mut self, buffer: &mut MessageBuffer, request: Received) -> Answer {
         if request.closed {
+            self.nulls.remove(&request.badge);
             self.end_closed(buffer, request.badge);
             return Answer::Later;
         }
         let result = if request.badge == FACTORY_BADGE {
             match request.words[0] {
                 proto::PIPE_CREATE => self.create(),
+                proto::NULL_OPEN => self.null(),
                 _ => Err(Error::NotSupported),
             }
+        } else if self.nulls.contains(&request.badge) {
+            self.null_request(buffer, &request)
         } else {
             self.request(buffer, &request)
         };
@@ -116,6 +122,58 @@ impl Server {
             cap: Some(cap),
             length: 0,
         })
+    }
+
+    /// A null device of its own: reads end at once, writes vanish.
+    fn null(&mut self) -> Result<Answer, Error> {
+        if self.nulls.len() >= MAX_ENDS {
+            return Err(Error::NoSpace);
+        }
+        let badge = self.next_badge;
+        let cap = cap_derive(self.endpoint, Rights::SEND | Rights::GRANT, badge)
+            .map_err(|_| Error::NoSpace)?;
+        self.next_badge += 1;
+        self.nulls.insert(badge);
+        Ok(Answer::Reply {
+            words: [proto::OK, 0, 0, 0],
+            cap: Some(cap),
+            length: 0,
+        })
+    }
+
+    fn null_request(
+        &mut self,
+        buffer: &mut MessageBuffer,
+        request: &Received,
+    ) -> Result<Answer, Error> {
+        match request.words[0] {
+            proto::READ => Ok(Answer::words([proto::OK, 0, 0, 0])),
+            proto::WRITE => Ok(Answer::words([proto::OK, request.length as u64, 0, 0])),
+            proto::STAT => {
+                let stat = Stat {
+                    kind: Kind::Terminal as u32,
+                    mode: 0o666,
+                    inode: 0,
+                    links: 1,
+                    ..Stat::default()
+                };
+                buffer.data_mut()[..Stat::SIZE].copy_from_slice(&stat.to_bytes());
+                Ok(Answer::Reply {
+                    words: [proto::OK, 0, 0, 0],
+                    cap: None,
+                    length: Stat::SIZE,
+                })
+            }
+            proto::SEEK => Ok(Answer::words([proto::OK, 0, 0, 0])),
+            proto::GET_FLAGS => Ok(Answer::words([
+                proto::OK,
+                proto::READ_ACCESS | proto::WRITE_ACCESS,
+                0,
+                0,
+            ])),
+            proto::SET_FLAGS => Ok(Answer::status(proto::OK)),
+            _ => Err(Error::NotSupported),
+        }
     }
 
     fn create(&mut self) -> Result<Answer, Error> {
@@ -313,6 +371,7 @@ extern "C" fn _start(_arg: u64, endpoint: u64) -> ! {
         endpoint,
         pipes: BTreeMap::new(),
         ends: BTreeMap::new(),
+        nulls: BTreeSet::new(),
         next_badge: FACTORY_BADGE + 1,
         next_pipe: 1,
     };
