@@ -196,6 +196,8 @@ enum Object {
     /// A saved call: the caller waiting for the answer, until it comes or
     /// the caller goes.
     Reply(Option<Tid>),
+    /// Authority over device memory and DMA.
+    DeviceAuthority,
 }
 
 impl Object {
@@ -211,6 +213,7 @@ impl Object {
             Object::Notification(_) => ObjectKind::Notification,
             Object::IoPorts { .. } => ObjectKind::IoPorts,
             Object::Reply(_) => ObjectKind::Reply,
+            Object::DeviceAuthority => ObjectKind::DeviceAuthority,
         }
     }
 }
@@ -231,6 +234,8 @@ struct Memory {
     frames: Vec<u64>,
     charged_to: Option<Pid>,
     mappings: u32,
+    /// Device registers, not RAM: never freed, mapped uncached.
+    device: bool,
 }
 
 #[derive(Default)]
@@ -400,7 +405,13 @@ impl System {
             frames,
             charged_to: None,
             mappings: 0,
+            device: false,
         })))
+    }
+
+    /// Authority over device memory and DMA.
+    pub fn create_device_authority(&mut self) -> ObjectId {
+        self.add_object(Object::DeviceAuthority)
     }
 
     /// Authority to create interrupt objects for single lines.
@@ -581,6 +592,9 @@ impl System {
                 let Some(Object::Memory(memory)) = self.objects.remove(&id.0) else {
                     unreachable!()
                 };
+                if memory.device {
+                    return;
+                }
                 for frame in &memory.frames {
                     mm::free_frame(*frame);
                 }
@@ -652,6 +666,7 @@ impl System {
             frames,
             charged_to: Some(pid),
             mappings: 0,
+            device: false,
         })))
     }
 
@@ -679,6 +694,10 @@ impl System {
         cap: Option<CapId>,
     ) -> Result<(), SysError> {
         let frames = self.memory(object).frames.clone();
+        let flags = arch::MapFlags {
+            device: self.memory(object).device,
+            ..flags
+        };
         let pages = frames.len() as u64;
         let end = pages
             .checked_mul(PAGE_SIZE)

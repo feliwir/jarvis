@@ -113,12 +113,22 @@ cp "$kernel" "$esp/boot/jarvis-kernel"
 
 status=0
 # shellcheck disable=SC2086
+# A disk for the virtio block device; created empty once and kept.
+disk=$root/target/disk-x86.img
+if [ ! -f "$disk" ]; then
+    truncate -s 256M "$disk"
+fi
+
 echo "run-x86: booting; the checks take a little while before the shell appears" >&2
 "$qemu" \
     -machine q35 -cpu max -m 1G \
     -drive if=pflash,format=raw,readonly=on,file="$ovmf" \
     -drive format=raw,file=fat:rw:"$esp" \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+    -drive if=none,id=disk,format=raw,file="$disk" \
+    -device virtio-blk-pci,drive=disk,disable-legacy=on \
+    -netdev user,id=net \
+    -device virtio-net-pci,netdev=net,disable-legacy=on \
     -display none -serial stdio -no-reboot \
     ${QEMU_ARGS:-} || status=$?
 

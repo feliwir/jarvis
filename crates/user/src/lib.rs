@@ -610,6 +610,25 @@ pub fn ports_create(ports: CapId, first: u16, count: u16) -> Result<CapId, SysEr
     .map(|v| handle(v[0]))
 }
 
+/// A memory object for `pages` pages of device registers at physical
+/// address `base`.
+pub fn device_memory(authority: CapId, base: u64, pages: u64) -> Result<CapId, SysError> {
+    call(
+        syscall::DEVICE_MEMORY,
+        [authority.to_raw(), base, pages, 0, 0, 0],
+    )
+    .map(|v| handle(v[0]))
+}
+
+/// The physical address of page `page` of `memory`, for a device to use.
+pub fn memory_physical(authority: CapId, memory: CapId, page: u64) -> Result<u64, SysError> {
+    call(
+        syscall::MEMORY_PHYSICAL,
+        [authority.to_raw(), memory.to_raw(), page, 0, 0, 0],
+    )
+    .map(|v| v[0])
+}
+
 /// Waits for the interrupt `irq` stands for.
 pub fn irq_wait(irq: CapId) -> Result<(), SysError> {
     call(syscall::IRQ_WAIT, [irq.to_raw(), 0, 0, 0, 0, 0]).map(drop)

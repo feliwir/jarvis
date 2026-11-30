@@ -1,0 +1,6 @@
+[package]
+name = "jarvis-pci"
+description = "PCI configuration space: enumeration, BARs and capabilities"
+version.workspace = true
+edition.workspace = true
+license.workspace = true

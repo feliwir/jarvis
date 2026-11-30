@@ -43,6 +43,12 @@ pub fn run(boot: &BootInfo) -> ! {
         cap: system.capability(ports, all, 0),
         size: 0,
     });
+    let devices = system.create_device_authority();
+    caps.push(InitialCap {
+        name: boot::DEVICES,
+        cap: system.capability(devices, Rights::READ | Rights::WRITE | Rights::GRANT, 0),
+        size: 0,
+    });
     let irq_control = system.create_irq_control();
     let irq_control = system.capability(irq_control, Rights::READ | Rights::GRANT, 0);
     caps.push(InitialCap {

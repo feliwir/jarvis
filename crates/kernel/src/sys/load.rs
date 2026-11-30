@@ -67,6 +67,7 @@ impl System {
                 writable: false,
                 executable: false,
                 user: true,
+                device: false,
             };
             self.map(pid, page, boot::TABLE_ADDRESS, flags, None)
                 .inspect_err(|_| self.collect(page))?;
@@ -94,6 +95,7 @@ impl System {
             writable: false,
             executable: false,
             user: true,
+            device: false,
         };
         // SAFETY: the information page is the kernel's; user code can only
         // read it. Being outside every memory object, it is never freed with
@@ -167,6 +169,7 @@ impl System {
             writable: true,
             executable: false,
             user: true,
+            device: false,
         };
         self.map(pid, stack, STACK_BOTTOM, flags, None)
             .inspect_err(|_| self.collect(stack))?;
@@ -209,6 +212,7 @@ impl System {
             writable: segment.writable,
             executable: segment.executable,
             user: true,
+            device: false,
         };
         self.map(pid, object, first, flags, None)
             .inspect_err(|_| self.collect(object))

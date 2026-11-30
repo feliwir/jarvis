@@ -44,6 +44,9 @@ pub enum ObjectKind {
     Notification = 8,
     /// A saved call, answered once.
     Reply = 9,
+    /// Authority over devices: map their registers, and learn where memory
+    /// is so they can reach it directly (DMA).
+    DeviceAuthority = 10,
 }
 
 pub mod boot;

@@ -9,6 +9,8 @@
 //! - `shutdown(success: bool) -> !`: power off, or halt where that is impossible
 //! - `halt() -> !`: stop this CPU for good
 //! - `wall_clock() -> Option<u64>`: Unix time from the hardware clock
+//! - `is_device_range(base, length)`: whether a physical range is free of
+//!   RAM, so it may be mapped as device memory
 //! - `start_timer(hz)`: periodic interrupt that calls [`crate::time::tick`]
 //!   and [`crate::sys::on_timer`]; other interrupts call
 //!   [`crate::sys::on_irq`]
@@ -84,6 +86,8 @@ pub struct MapFlags {
     /// Reachable from user mode. Must be set exactly for addresses below
     /// `USER_END`.
     pub user: bool,
+    /// Device registers: uncached, and never used as a system-call buffer.
+    pub device: bool,
 }
 
 impl MapFlags {
@@ -91,6 +95,7 @@ impl MapFlags {
         writable: true,
         executable: false,
         user: false,
+        device: false,
     };
 }
 

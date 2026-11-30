@@ -211,6 +211,20 @@ pub const REPLY_TO: u64 = 37;
 /// argument.
 pub const SLEEP: u64 = 39;
 
+// ---- devices, continued ----
+
+/// Make a memory object of a device's registers. Arguments: device
+/// authority ([`Rights::WRITE`]), physical address (page-aligned), number
+/// of pages. Value: memory handle with read, write and grant rights. The
+/// range must not be RAM. Mapped, it is uncached, and system calls refuse
+/// it as a buffer.
+pub const DEVICE_MEMORY: u64 = 40;
+/// The physical address of a page of a memory object, for a device to
+/// reach it directly. Arguments: device authority ([`Rights::READ`]),
+/// memory ([`Rights::READ`]), page index. The page stays where it is as
+/// long as the memory object lives.
+pub const MEMORY_PHYSICAL: u64 = 41;
+
 /// End another process. Arguments: process ([`Rights::WRITE`]), a code
 /// that [`WAIT`] reports with [`KILLED`].
 pub const KILL: u64 = 38;

@@ -18,6 +18,8 @@ pub const AUDIT: &str = "audit";
 /// Every I/O port the kernel does not use itself.
 pub const IO_PORTS: &str = "io-ports";
 /// Creates interrupt capabilities for single lines.
+/// Authority over device memory and DMA.
+pub const DEVICES: &str = "devices";
 pub const IRQ_CONTROL: &str = "irq-control";
 
 #[repr(C)]

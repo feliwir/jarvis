@@ -282,6 +282,7 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
 
     let mut buffer = require(MessageBuffer::install(MESSAGE_BUFFER), 109);
     check_messages(&mut buffer, image, image_size, checks);
+    check_devices(table, checks);
     check_notifications(image, image_size, checks);
     check_pipe(image, image_size, checks);
     let root = check_files(table, &mut buffer, image, image_size, checks);
@@ -306,6 +307,135 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
     checks.check(saw_exit, "a blocking audit read saw the next exit");
     checks.check(wait(quick) == Ok(Exit::Code(0)), "the quick process exited");
 }
+
+/// PCI configuration space through the legacy ports: an address
+/// register at 0xcf8 and a data register at 0xcfc.
+struct PortConfig {
+    ports: CapId,
+}
+
+impl jarvis_pci::ConfigSpace for PortConfig {
+    fn read32(&mut self, address: jarvis_pci::Address, offset: u8) -> u32 {
+        let _ = jarvis_user::port_out(self.ports, 0xcf8, 4, config_address(address, offset));
+        jarvis_user::port_in(self.ports, 0xcfc, 4).unwrap_or(u32::MAX)
+    }
+
+    fn write32(&mut self, address: jarvis_pci::Address, offset: u8, value: u32) {
+        let _ = jarvis_user::port_out(self.ports, 0xcf8, 4, config_address(address, offset));
+        let _ = jarvis_user::port_out(self.ports, 0xcfc, 4, value);
+    }
+}
+
+fn config_address(address: jarvis_pci::Address, offset: u8) -> u32 {
+    1 << 31
+        | (address.bus as u32) << 16
+        | (address.device as u32) << 11
+        | (address.function as u32) << 8
+        | (offset & 0xfc) as u32
+}
+
+/// Lists the PCI devices, maps a virtio device's registers through the
+/// device authority, and checks what that authority refuses.
+fn check_devices(table: &BootTable, checks: &mut Checks) {
+    use jarvis_pci::ConfigSpace as _;
+    let (devices, _) = initial(table, boot::DEVICES);
+    let (io_ports, _) = initial(table, boot::IO_PORTS);
+    let ports = require(ports_create(io_ports, 0xcf8, 8), 190);
+    let mut config = PortConfig { ports };
+    let mut virtio = [None; 4];
+    let mut count = 0;
+    jarvis_pci::enumerate(&mut config, |_, function| {
+        count += 1;
+        let _ = println!(
+            checks.console,
+            "pci {}: {:04x}:{:04x} class {:02x}.{:02x}",
+            function.address,
+            function.vendor,
+            function.device,
+            function.class,
+            function.subclass
+        );
+        // Modern virtio devices: vendor 1af4, device 1040 + type.
+        if function.vendor == 0x1af4 && function.device >= 0x1040 {
+            if let Some(slot) = virtio.iter_mut().find(|slot| slot.is_none()) {
+                *slot = Some(function);
+            }
+        }
+    });
+    checks.check(count > 0, "find PCI devices");
+    let block = virtio
+        .iter()
+        .flatten()
+        .find(|f| f.device == 0x1042)
+        .copied();
+    let network = virtio
+        .iter()
+        .flatten()
+        .find(|f| f.device == 0x1041)
+        .copied();
+    checks.check(block.is_some(), "find the virtio block device");
+    checks.check(network.is_some(), "find the virtio network device");
+
+    // The common configuration of the block device: a virtio vendor
+    // capability (id 9) of type 1 names the BAR and the offset in it.
+    if let Some(block) = block {
+        let mut common = None;
+        jarvis_pci::capabilities(&mut config, block.address, |config, offset, id| {
+            if id == 0x09 && config.read8(block.address, offset + 3) == 1 {
+                let bar = config.read8(block.address, offset + 4);
+                let at = config.read32(block.address, offset + 8);
+                common = Some((bar, at));
+            }
+        });
+        let mapped = common.and_then(|(index, at)| {
+            let jarvis_pci::Bar::Memory { base, size, .. } =
+                jarvis_pci::bar(&mut config, block.address, index)?
+            else {
+                return None;
+            };
+            jarvis_pci::enable(&mut config, block.address, jarvis_pci::COMMAND_MEMORY);
+            let memory = jarvis_user::device_memory(devices, base, size.div_ceil(PAGE)).ok()?;
+            map(memory, DEVICE_WINDOW, MAP_WRITE).ok()?;
+            // `num_queues` is the 16-bit field at offset 0x12.
+            let address = DEVICE_WINDOW + at as u64 + 0x12;
+            // SAFETY: mapped just above, uncached; the device answers
+            // reads of its common configuration.
+            let queues = unsafe { (address as *const u16).read_volatile() };
+            let _ = unmap(DEVICE_WINDOW);
+            let _ = cap_delete(memory);
+            Some(queues)
+        });
+        let _ = println!(checks.console, "virtio block: {mapped:?} queues");
+        checks.check(
+            mapped.is_some_and(|queues| queues >= 1),
+            "read a device register through device memory",
+        );
+    }
+
+    // RAM is never device memory: the start of the kernel's free memory
+    // lies well above 1 MiB on every machine this boots on.
+    checks.check(
+        jarvis_user::device_memory(devices, 0x10_0000, 1) == Err(SysError::Denied),
+        "RAM cannot be mapped as a device",
+    );
+    // A page given to a device has a physical address, but only with the
+    // authority.
+    let page = require(memory_create(1), 191);
+    let physical = jarvis_user::memory_physical(devices, page, 0);
+    checks.check(
+        physical.is_ok_and(|p| p != 0 && p % PAGE == 0),
+        "a DMA page has a physical address",
+    );
+    checks.check(
+        jarvis_user::memory_physical(page, page, 0) == Err(SysError::WrongKind),
+        "physical addresses need the device authority",
+    );
+    let _ = cap_delete(page);
+    let _ = cap_delete(ports);
+}
+
+/// Where init maps device registers while checking them.
+const DEVICE_WINDOW: u64 = 0x5800_0000;
 
 /// Where init keeps its message buffer.
 const MESSAGE_BUFFER: u64 = 0x4800_0000;

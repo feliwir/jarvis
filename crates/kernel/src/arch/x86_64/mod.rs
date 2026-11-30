@@ -75,6 +75,25 @@ pub fn console_putc(byte: u8) {
     }
 }
 
+/// Whether `[base, base + length)` may be handed out as device memory: it
+/// must not overlap anything in the memory map but reserved ranges and the
+/// framebuffer. RAM in any use (free, the kernel's, the bootloader's,
+/// firmware tables) is refused.
+pub fn is_device_range(base: u64, length: u64) -> bool {
+    const RESERVED: u64 = 1;
+    const FRAMEBUFFER: u64 = 7;
+    let Some(end) = base.checked_add(length) else {
+        return false;
+    };
+    let Some(regions) = limine::memory_map() else {
+        return false;
+    };
+    regions.iter().all(|region| {
+        let overlaps = base < region.base + region.length && region.base < end;
+        !overlaps || matches!(region.kind, RESERVED | FRAMEBUFFER)
+    })
+}
+
 /// Unix time from the hardware clock, if it can be read.
 pub fn wall_clock() -> Option<u64> {
     rtc::now()

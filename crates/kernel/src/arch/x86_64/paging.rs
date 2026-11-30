@@ -12,7 +12,12 @@ use crate::mm;
 const PRESENT: u64 = 1 << 0;
 const WRITABLE: u64 = 1 << 1;
 const USER: u64 = 1 << 2;
+const WRITE_THROUGH: u64 = 1 << 3;
+const NO_CACHE: u64 = 1 << 4;
 const LARGE: u64 = 1 << 7;
+/// Ignored by the CPU; marks device registers, which the kernel must not
+/// touch on behalf of a process.
+const DEVICE: u64 = 1 << 9;
 const NO_EXECUTE: u64 = 1 << 63;
 const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 
@@ -148,6 +153,9 @@ impl AddressSpace {
             if flags.user {
                 bits |= USER;
             }
+            if flags.device {
+                bits |= DEVICE | NO_CACHE | WRITE_THROUGH;
+            }
             // The entry was not present, so no stale translation can be cached.
             *entry = bits;
         }
@@ -176,7 +184,7 @@ impl AddressSpace {
 
     /// The physical address `virt` is mapped to, if any.
     pub fn translate(&self, virt: u64) -> Option<u64> {
-        self.lookup(virt, 0)
+        self.lookup(virt, 0).map(|(phys, _)| phys)
     }
 
     /// Like [`translate`](Self::translate), but only for memory that code
@@ -186,10 +194,13 @@ impl AddressSpace {
             return None;
         }
         self.lookup(virt, USER | if writable { WRITABLE } else { 0 })
+            .filter(|&(_, entry)| entry & DEVICE == 0)
+            .map(|(phys, _)| phys)
     }
 
-    /// Translates `virt`, requiring `required` bits at every level.
-    fn lookup(&self, virt: u64, required: u64) -> Option<u64> {
+    /// Translates `virt`, requiring `required` bits at every level. Returns
+    /// the physical address and the last entry.
+    fn lookup(&self, virt: u64, required: u64) -> Option<(u64, u64)> {
         let mut current = table(self.root);
         for level in [3, 2, 1, 0] {
             // SAFETY: the tables are well-formed and only read here.
@@ -199,7 +210,7 @@ impl AddressSpace {
             }
             if level == 0 || entry & LARGE != 0 {
                 let page_mask = (1u64 << (12 + 9 * level)) - 1;
-                return Some((entry & ADDRESS & !page_mask) | (virt & page_mask));
+                return Some(((entry & ADDRESS & !page_mask) | (virt & page_mask), entry));
             }
             current = table(entry & ADDRESS);
         }

@@ -36,6 +36,7 @@ dependencies = [
 name = "jarvis-init"
 version = "0.0.1"
 dependencies = [
+ "jarvis-pci",
  "jarvis-user",
 ]
 
@@ -57,6 +58,10 @@ dependencies = [
  "jarvis-abi",
  "jarvis-kcore",
 ]
+
+[[package]]
+name = "jarvis-pci"
+version = "0.0.1"
 
 [[package]]
 name = "jarvis-pipe"

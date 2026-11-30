@@ -69,6 +69,8 @@ impl System {
             sc::REPLY_SAVE => self.reply_save(tid, pid),
             sc::REPLY_TO => self.reply_to(tid, pid, args[0], words(&args[1..5]), args[5]),
             sc::KILL => self.kill(pid, args[0], args[1]),
+            sc::DEVICE_MEMORY => self.device_memory(pid, args[0], args[1], args[2]),
+            sc::MEMORY_PHYSICAL => self.memory_physical(pid, args[0], args[1], args[2]),
             sc::CAP_DERIVE => self.cap_derive(pid, args[0], args[1], args[2]),
             sc::CAP_REVOKE => self.cap_revoke(pid, args[0]),
             sc::CAP_DELETE => self.cap_delete(pid, args[0]),
@@ -497,6 +499,7 @@ impl System {
             writable,
             executable,
             user: true,
+            device: false,
         };
         self.map(pid, cap.object, address, flags, CapId::from_raw(handle))?;
         DONE
@@ -587,6 +590,9 @@ impl System {
     fn spawn_call(&mut self, pid: Pid, args: [u64; 6]) -> Result<Flow, SysError> {
         let [image, length, budget, arg, first, second] = args;
         let image = self.lookup(pid, image, ObjectKind::Memory, Rights::READ)?;
+        if self.memory(image.object).device {
+            return Err(SysError::InvalidArgument);
+        }
         let mut transfers = [None; 2];
         for (slot, raw) in transfers.iter_mut().zip([first, second]) {
             if raw != NO_CAP {
@@ -819,6 +825,55 @@ impl System {
                 Err(cap_error(error))
             }
         }
+    }
+
+    fn device_memory(
+        &mut self,
+        pid: Pid,
+        authority: u64,
+        base: u64,
+        pages: u64,
+    ) -> Result<Flow, SysError> {
+        self.lookup(pid, authority, ObjectKind::DeviceAuthority, Rights::WRITE)?;
+        let length = pages
+            .checked_mul(arch::PAGE_SIZE)
+            .filter(|&length| length > 0 && pages <= 1 << 20)
+            .ok_or(SysError::InvalidArgument)?;
+        if !base.is_multiple_of(arch::PAGE_SIZE) || !arch::is_device_range(base, length) {
+            self.audit(pid, AuditKind::CapDenied, ObjectId::NONE, base);
+            return Err(SysError::Denied);
+        }
+        let mut frames = Vec::new();
+        frames
+            .try_reserve_exact(pages as usize)
+            .map_err(|_| SysError::OutOfMemory)?;
+        frames.extend((0..pages).map(|page| base + page * arch::PAGE_SIZE));
+        let object = self.add_object(Object::Memory(super::Memory {
+            frames,
+            charged_to: None,
+            mappings: 0,
+            device: true,
+        }));
+        let handle = self.insert_root(pid, object, Rights::READ | Rights::WRITE | Rights::GRANT)?;
+        done(handle.to_raw())
+    }
+
+    fn memory_physical(
+        &mut self,
+        pid: Pid,
+        authority: u64,
+        memory: u64,
+        page: u64,
+    ) -> Result<Flow, SysError> {
+        self.lookup(pid, authority, ObjectKind::DeviceAuthority, Rights::READ)?;
+        let cap = self.lookup(pid, memory, ObjectKind::Memory, Rights::READ)?;
+        let frame = self
+            .memory(cap.object)
+            .frames
+            .get(page as usize)
+            .copied()
+            .ok_or(SysError::InvalidArgument)?;
+        done(frame)
     }
 
     fn irq_wait(&mut self, tid: Tid, pid: Pid, handle: u64) -> Result<Flow, SysError> {
