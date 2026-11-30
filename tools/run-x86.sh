@@ -11,6 +11,8 @@
 #   QEMU        qemu-system-x86_64 binary
 #   OVMF_CODE   UEFI firmware image
 #   QEMU_ARGS   extra arguments appended to the QEMU command line
+#   JARVIS_EXTRA  more programs (paths, space-separated) to put on the boot
+#               image; init installs them in /bin like the others
 set -euo pipefail
 
 kernel=$(realpath "$1")
@@ -109,6 +111,10 @@ cp "$kernel" "$esp/boot/jarvis-kernel"
     done
     cp "$coreutils_dir/coreutils" "$esp/boot/coreutils"
     printf '    module_path: boot():/boot/coreutils\n'
+    for extra in ${JARVIS_EXTRA:-}; do
+        cp "$extra" "$esp/boot/$(basename "$extra")"
+        printf '    module_path: boot():/boot/%s\n' "$(basename "$extra")"
+    done
 } > "$esp/limine.conf"
 
 status=0
