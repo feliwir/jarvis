@@ -153,6 +153,42 @@ if [ "$magic" != "ef53" ]; then
     "$(command -v mke2fs || echo /usr/sbin/mke2fs)" -q -F -t ext2 -O ^dir_index,^resize_inode -b 4096 -L data \
         -d "$root/disk" "$disk" "${JARVIS_DISK_SIZE:-8G}"
 fi
+# An existing data disk is brought up to date, unless another machine has
+# it open: it grows to the configured size, and files in disk/ that it
+# lacks are copied onto it. Nothing on it is overwritten or removed.
+tool() { command -v "$1" || echo "/usr/sbin/$1"; }
+in_use=
+for fd in /proc/[0-9]*/fd/*; do
+    if [ "$(readlink "$fd" 2>/dev/null)" = "$(realpath "$disk")" ]; then
+        in_use=1
+        break
+    fi
+done
+if [ -n "$in_use" ]; then
+    echo "run-x86: the data disk is in use by another machine; not updating it" >&2
+else
+    want=$(numfmt --from=iec "${JARVIS_DISK_SIZE:-8G}")
+    if [ "$(stat -c %s "$disk")" -lt "$want" ]; then
+        echo "run-x86: growing the data disk to ${JARVIS_DISK_SIZE:-8G}" >&2
+        truncate -s "$want" "$disk"
+        "$(tool e2fsck)" -fy "$disk" >/dev/null 2>&1 || true
+        "$(tool resize2fs)" "$disk" >/dev/null 2>&1
+    fi
+    debugfs=$(tool debugfs)
+    (cd "$root/disk" && find . -mindepth 1 | sort) | while read -r entry; do
+        path=${entry#./}
+        if ! "$debugfs" -R "stat \"/$path\"" "$disk" 2>&1 | grep -q "File not found"; then
+            continue
+        fi
+        if [ -d "$root/disk/$path" ]; then
+            "$debugfs" -w -R "mkdir \"/$path\"" "$disk" >/dev/null 2>&1
+        else
+            echo "run-x86: copying $path onto the data disk" >&2
+            "$debugfs" -w -R "write \"$root/disk/$path\" \"/$path\"" "$disk" >/dev/null 2>&1
+        fi
+    done
+fi
+
 scratch=${JARVIS_SCRATCH:-$root/target/scratch-x86.img}
 if [ ! -f "$scratch" ]; then
     truncate -s 64M "$scratch"

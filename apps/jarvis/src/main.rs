@@ -25,7 +25,11 @@ fn ask(daemon: jarvis_native::CapId, op: u64, text: &str) -> Result<String, Stri
 
 fn main() {
     let Some(daemon) = jarvis_native::slot(SLOT_ASSISTANT) else {
-        eprintln!("jarvis: no assistant is available to this program");
+        eprintln!(
+            "jarvis: no assistant is available to this program. init starts it only \
+             when its model is on the data disk (/mnt/data/models); on the host, \
+             tools/fetch-model.sh fetches it and the next cargo run-x86 copies it onto the disk."
+        );
         std::process::exit(1);
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
