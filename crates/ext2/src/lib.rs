@@ -259,7 +259,9 @@ impl<D: Device> Ext2<D> {
         let mut table = vec![0u8; count * 32];
         device.read(descriptors_at, &mut table)?;
         let groups = table
-            .chunks_exact(32)
+            .as_chunks::<32>()
+            .0
+            .iter()
             .map(|d| Group {
                 block_bitmap: get32(d, 0),
                 inode_bitmap: get32(d, 4),
@@ -321,7 +323,7 @@ impl<D: Device> Ext2<D> {
         self.device.write(1024, &superblock)?;
         let mut table = vec![0u8; self.groups.len() * 32];
         self.device.read(self.descriptors_at, &mut table)?;
-        for (descriptor, group) in table.chunks_exact_mut(32).zip(&self.groups) {
+        for (descriptor, group) in table.as_chunks_mut::<32>().0.iter_mut().zip(&self.groups) {
             put16(descriptor, 12, group.free_blocks);
             put16(descriptor, 14, group.free_inodes);
             put16(descriptor, 16, group.directories);
