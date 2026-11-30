@@ -26,7 +26,11 @@ pub enum ObjectKind {
     /// The kernel's audit log. Holding this with [`Rights::OBSERVE`] is what
     /// makes a task "the AI daemon"; nothing else is special about it.
     AuditStream = 3,
+    /// The kernel's debug console.
+    Console = 4,
 }
+
+pub mod syscall;
 
 /// What a capability lets its holder do.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -108,6 +112,24 @@ pub struct CapId {
     pub generation: u16,
 }
 
+impl CapId {
+    /// The handle as it travels in a system-call register.
+    pub const fn to_raw(self) -> u64 {
+        self.index as u64 | (self.generation as u64) << 16
+    }
+
+    /// `None` if `raw` is not a handle, which includes [`syscall::NO_CAP`].
+    pub const fn from_raw(raw: u64) -> Option<Self> {
+        if raw > u32::MAX as u64 {
+            return None;
+        }
+        Some(Self {
+            index: raw as u16,
+            generation: (raw >> 16) as u16,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum AuditKind {
@@ -119,6 +141,9 @@ pub enum AuditKind {
     CapRevoke = 5,
     /// A capability check failed. `detail` holds the rights that were asked for.
     CapDenied = 6,
+    /// The kernel stopped a task that misbehaved. `detail` is the
+    /// architecture's fault number.
+    TaskFault = 7,
 }
 
 /// One record in the kernel audit stream.
@@ -154,6 +179,17 @@ mod tests {
     #[test]
     fn unknown_bits_are_dropped() {
         assert_eq!(Rights::from_bits_truncate(u32::MAX), Rights::ALL);
+    }
+
+    #[test]
+    fn cap_id_round_trips_through_a_register() {
+        let id = CapId {
+            index: 0xbeef,
+            generation: 0x1234,
+        };
+        assert_eq!(CapId::from_raw(id.to_raw()), Some(id));
+        assert_eq!(CapId::from_raw(syscall::NO_CAP), None);
+        assert_eq!(CapId::from_raw(1 << 32), None);
     }
 
     #[test]
