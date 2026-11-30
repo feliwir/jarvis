@@ -34,6 +34,7 @@ impl System {
         image: &[u8],
         caps: &[InitialCap],
         budget: u64,
+        command_line: &str,
     ) -> Result<Pid, SysError> {
         let pid = self.create_process(Name::new("init"), None, budget)?;
         let result = (|| {
@@ -41,7 +42,15 @@ impl System {
             let mut table = BootTable {
                 count: 0,
                 entries: [BootEntry::EMPTY; boot::MAX_ENTRIES],
+                command_line: [0; boot::COMMAND_LINE_MAX],
+                command_line_len: 0,
             };
+            let mut len = command_line.len().min(boot::COMMAND_LINE_MAX);
+            while !command_line.is_char_boundary(len) {
+                len -= 1;
+            }
+            table.command_line[..len].copy_from_slice(&command_line.as_bytes()[..len]);
+            table.command_line_len = len as u64;
             for initial in caps.iter().take(boot::MAX_ENTRIES) {
                 let id = self.caps.insert_root(pid, initial.cap).map_err(cap_error)?;
                 table.entries[table.count as usize] =

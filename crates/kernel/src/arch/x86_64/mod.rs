@@ -270,9 +270,18 @@ extern "C" fn _start() -> ! {
         direct_map_offset,
         modules: [("", &[]); BootInfo::MAX_MODULES],
         module_count: 0,
+        command_line: limine::command_line(),
     };
-    for module in limine::modules().take(BootInfo::MAX_MODULES) {
-        boot.modules[boot.module_count] = module;
+    for module in limine::modules() {
+        let Some(slot) = boot.modules.get_mut(boot.module_count) else {
+            crate::kprintln!(
+                "boot: more than {} programs; {} left out",
+                BootInfo::MAX_MODULES,
+                module.0
+            );
+            continue;
+        };
+        *slot = module;
         boot.module_count += 1;
     }
     for region in regions.iter().filter(|r| r.kind == limine::MEMMAP_USABLE) {

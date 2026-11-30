@@ -58,11 +58,14 @@ pub struct BootInfo {
     /// File name and contents of each.
     pub modules: [(&'static str, &'static [u8]); BootInfo::MAX_MODULES],
     pub module_count: usize,
+    /// The kernel command line from the boot configuration.
+    pub command_line: &'static str,
 }
 
 impl BootInfo {
     pub const MAX_REGIONS: usize = 64;
-    pub const MAX_MODULES: usize = 8;
+    /// What the boot table has room for beside the kernel's own entries.
+    pub const MAX_MODULES: usize = 28;
 
     pub fn modules(&self) -> &[(&'static str, &'static [u8])] {
         &self.modules[..self.module_count]

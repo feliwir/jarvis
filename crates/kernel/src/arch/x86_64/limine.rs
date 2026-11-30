@@ -39,6 +39,14 @@ struct File {
     size: u64,
     /// Where the file was loaded from, as a C string.
     path: *const core::ffi::c_char,
+    /// The command line given for the file in the boot configuration.
+    string: *const core::ffi::c_char,
+}
+
+#[repr(C)]
+struct ExecutableFileResponse {
+    revision: u64,
+    file: *const File,
 }
 
 #[repr(C)]
@@ -91,6 +99,7 @@ struct Requests {
     /// module request. Unused: modules come from the boot configuration.
     internal_modules: [u64; 2],
     stack_size: StackSizeRequest,
+    executable_file: Request<ExecutableFileResponse>,
     end_marker: [u64; 2],
 }
 
@@ -126,6 +135,7 @@ static REQUESTS: BootloaderWritten = BootloaderWritten(UnsafeCell::new(Requests 
         response: null_mut(),
         size: BOOT_STACK_SIZE,
     },
+    executable_file: Request::new([0xad97e90e83f1ed67, 0x31eb5d1c5ff23b69]),
     end_marker: [0xadc0e0531bb10d03, 0x9572709f31764c62],
 }));
 
@@ -172,6 +182,23 @@ pub fn modules() -> impl Iterator<Item = (&'static str, &'static [u8])> {
                 core::slice::from_raw_parts(file.address, file.size as usize),
             )
         })
+    }
+}
+
+/// The kernel's command line from the boot configuration, or "".
+pub fn command_line() -> &'static str {
+    // SAFETY: as in `memory_map`; the string lives in bootloader memory the
+    // kernel does not reuse.
+    unsafe {
+        let response = (&raw const (*REQUESTS.0.get()).executable_file.response)
+            .read_volatile()
+            .as_ref();
+        match response.and_then(|r| r.file.as_ref()) {
+            Some(file) if !file.string.is_null() => core::ffi::CStr::from_ptr(file.string)
+                .to_str()
+                .unwrap_or(""),
+            _ => "",
+        }
     }
 }
 

@@ -61,13 +61,26 @@ impl BootEntry {
     }
 }
 
+/// Longest kernel command line passed on to init.
+pub const COMMAND_LINE_MAX: usize = 256;
+
 #[repr(C)]
 pub struct BootTable {
     pub count: u64,
     pub entries: [BootEntry; MAX_ENTRIES],
+    /// The kernel command line from the boot configuration, cut to
+    /// [`COMMAND_LINE_MAX`] bytes.
+    pub command_line: [u8; COMMAND_LINE_MAX],
+    pub command_line_len: u64,
 }
 
 impl BootTable {
+    /// The kernel command line, or "" if it is not text.
+    pub fn command_line(&self) -> &str {
+        let len = (self.command_line_len as usize).min(COMMAND_LINE_MAX);
+        core::str::from_utf8(&self.command_line[..len]).unwrap_or("")
+    }
+
     pub fn entries(&self) -> &[BootEntry] {
         &self.entries[..(self.count as usize).min(MAX_ENTRIES)]
     }
