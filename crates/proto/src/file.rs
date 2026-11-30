@@ -90,6 +90,9 @@ pub const PIPE_WRITER: u64 = 61;
 /// On the pipe server's factory capability: → capability: the null
 /// device, which reads as empty and takes any write.
 pub const NULL_OPEN: u64 = 62;
+/// On the pipe server's factory capability: → capability: a source of
+/// random bytes.
+pub const RANDOM_OPEN: u64 = 63;
 
 // ---- open flags ----
 

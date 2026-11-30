@@ -198,13 +198,11 @@ pub fn resolve(dirfd: c_int, path: &[u8]) -> Result<Resolved> {
 /// Opens `path` with file protocol flags.
 pub fn open_path(dirfd: c_int, path: &[u8], flags: u64, mode: u32) -> Result<(CapId, Option<String>)> {
     let resolved = resolve(dirfd, path)?;
-    // The null device and the terminal are not files in the tree.
-    if let Some(absolute) = resolved.absolute.as_deref() {
-        if absolute == "/dev/null" {
-            let pipes = STATE.lock().pipes.ok_or(Errno(ENOENT))?;
-            let reply = ipc::file_call(pipes, proto::NULL_OPEN, [0; 3], &[])?;
-            return Ok((reply.cap.ok_or(Errno(ENOMEM))?, resolved.absolute));
-        }
+    // Devices are not files in the tree; the pipe server provides them.
+    if let Some(op) = resolved.absolute.as_deref().and_then(device) {
+        let pipes = STATE.lock().pipes.ok_or(Errno(ENOENT))?;
+        let reply = ipc::file_call(pipes, op, [0; 3], &[])?;
+        return Ok((reply.cap.ok_or(Errno(ENOMEM))?, resolved.absolute));
     }
     let reply = ipc::file_call(
         resolved.dir,
@@ -221,9 +219,19 @@ pub fn stat(cap: CapId) -> Result<proto::Stat> {
     proto::Stat::from_bytes(reply.data()).ok_or(Errno(EIO))
 }
 
+/// The pipe server operation that opens the device at `path`, if it is
+/// one. `/scheme/rand` is where Rust's std for Redox looks for randomness.
+fn device(path: &str) -> Option<u64> {
+    match path {
+        "/dev/null" => Some(proto::NULL_OPEN),
+        "/dev/random" | "/dev/urandom" | "/scheme/rand" => Some(proto::RANDOM_OPEN),
+        _ => None,
+    }
+}
+
 pub fn stat_path(dirfd: c_int, path: &[u8]) -> Result<proto::Stat> {
     let resolved = resolve(dirfd, path)?;
-    if resolved.absolute.as_deref() == Some("/dev/null") {
+    if resolved.absolute.as_deref().and_then(device).is_some() {
         return Ok(proto::Stat {
             kind: proto::Kind::Terminal as u32,
             mode: 0o666,

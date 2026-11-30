@@ -16,7 +16,7 @@
 
 extern crate alloc;
 
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
 use jarvis_proto::file::{self as proto, Error, Kind, Stat};
@@ -60,8 +60,8 @@ struct Server {
     endpoint: CapId,
     pipes: BTreeMap<u64, Pipe>,
     ends: BTreeMap<u64, End>,
-    /// Badges of null devices.
-    nulls: BTreeSet<u64>,
+    /// Badges of devices, and whether each is the random one.
+    nulls: BTreeMap<u64, bool>,
     next_badge: u64,
     next_pipe: u64,
 }
@@ -80,11 +80,12 @@ impl Server {
         let result = if request.badge == FACTORY_BADGE {
             match request.words[0] {
                 proto::PIPE_CREATE => self.create(),
-                proto::NULL_OPEN => self.null(),
+                proto::NULL_OPEN => self.device(false),
+                proto::RANDOM_OPEN => self.device(true),
                 _ => Err(Error::NotSupported),
             }
-        } else if self.nulls.contains(&request.badge) {
-            self.null_request(buffer, &request)
+        } else if let Some(&random) = self.nulls.get(&request.badge) {
+            self.null_request(buffer, &request, random)
         } else {
             self.request(buffer, &request)
         };
@@ -124,8 +125,9 @@ impl Server {
         })
     }
 
-    /// A null device of its own: reads end at once, writes vanish.
-    fn null(&mut self) -> Result<Answer, Error> {
+    /// A device of its own: the null device (reads end at once, writes
+    /// vanish) or a source of random bytes.
+    fn device(&mut self, random: bool) -> Result<Answer, Error> {
         if self.nulls.len() >= MAX_ENDS {
             return Err(Error::NoSpace);
         }
@@ -133,7 +135,7 @@ impl Server {
         let cap = cap_derive(self.endpoint, Rights::SEND | Rights::GRANT, badge)
             .map_err(|_| Error::NoSpace)?;
         self.next_badge += 1;
-        self.nulls.insert(badge);
+        self.nulls.insert(badge, random);
         Ok(Answer::Reply {
             words: [proto::OK, 0, 0, 0],
             cap: Some(cap),
@@ -145,8 +147,18 @@ impl Server {
         &mut self,
         buffer: &mut MessageBuffer,
         request: &Received,
+        random: bool,
     ) -> Result<Answer, Error> {
         match request.words[0] {
+            proto::READ if random => {
+                let n = (request.words[1] as usize).min(proto::IO_MAX);
+                fill_random(&mut buffer.data_mut()[..n]);
+                Ok(Answer::Reply {
+                    words: [proto::OK, n as u64, 0, 0],
+                    cap: None,
+                    length: n,
+                })
+            }
             proto::READ => Ok(Answer::words([proto::OK, 0, 0, 0])),
             proto::WRITE => Ok(Answer::words([proto::OK, request.length as u64, 0, 0])),
             proto::STAT => {
@@ -349,6 +361,27 @@ impl Server {
     }
 }
 
+/// Fills `out` from the processor's random number generator, falling back
+/// to a generator seeded from the time stamp counter where it fails.
+fn fill_random(out: &mut [u8]) {
+    let mut state = 0u64;
+    for chunk in out.chunks_mut(8) {
+        let mut value: u64;
+        let ok: u8;
+        // SAFETY: `rdrand` only writes the given registers.
+        unsafe {
+            core::arch::asm!("rdrand {0}", "setc {1}", out(reg) value, out(reg_byte) ok);
+        }
+        if ok == 0 {
+            // SAFETY: reading the time stamp counter has no side effects.
+            state ^= unsafe { core::arch::x86_64::_rdtsc() };
+            state = state.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
+            value = state;
+        }
+        chunk.copy_from_slice(&value.to_ne_bytes()[..chunk.len()]);
+    }
+}
+
 /// Moves up to `out.len()` bytes out of the pipe. Returns how many.
 fn take(pipe: &mut Pipe, out: &mut [u8]) -> usize {
     let n = out.len().min(pipe.data.len());
@@ -371,7 +404,7 @@ extern "C" fn _start(_arg: u64, endpoint: u64) -> ! {
         endpoint,
         pipes: BTreeMap::new(),
         ends: BTreeMap::new(),
-        nulls: BTreeSet::new(),
+        nulls: BTreeMap::new(),
         next_badge: FACTORY_BADGE + 1,
         next_pipe: 1,
     };
