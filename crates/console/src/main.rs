@@ -1,48 +1,48 @@
 //! The terminal server.
 //!
-//! Owns the console and turns it into a terminal for its clients: typed
-//! input goes through the line discipline (editing, echo, end of input),
-//! output gets newlines translated. Protocol in `jarvis_proto::tty`.
+//! Owns the console and turns it into a terminal, spoken to through the
+//! file protocol (`jarvis_proto::file`). Typed input goes through the line
+//! discipline (editing, echo, end of input); output gets newlines
+//! translated. Badge 1 is the terminal; init holds it and hands copies to
+//! the programs that use the terminal.
 //!
-//! Two threads share the state: one waits for console input, the other
-//! answers calls. Started by init with its endpoint (all rights) and the
-//! console (read and write).
+//! A read with no input ready is saved and answered when input arrives.
+//! An input thread waits for console input and passes it to the serving
+//! thread as a message, so all state stays with one thread.
+//!
+//! Started by init with its endpoint (all rights) and the console (read
+//! and write).
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
-use jarvis_kcore::sync::SpinLock;
-use jarvis_proto::tty::{self as proto, Error};
+use jarvis_proto::file::{self as proto, Error, Kind, Stat};
 use jarvis_tty::{LineDiscipline, Mode};
+use jarvis_user::server::{Answer, serve};
 use jarvis_user::syscall::MAP_WRITE;
 use jarvis_user::{
-    CapId, Received, Rights, cap_delete, cap_derive, console_read, console_write, exit, futex_wake,
-    map, memory_create, memory_size, recv, reply_recv, set_name, thread_create, unmap,
+    CapId, MessageBuffer, Received, Rights, cap_derive, console_read, console_write, exit, map,
+    memory_create, set_name, thread_create,
 };
 
-const AREA_BASE: u64 = 0x0000_0020_0000_0000;
-const AREA_STRIDE: u64 = 64 * 1024;
+/// Badge of the messages the input thread sends.
+const INPUT_BADGE: u64 = 1 << 62;
+const MESSAGE_BUFFER: u64 = 0x0000_0020_0000_0000;
+const INPUT_MESSAGE_BUFFER: u64 = 0x0000_0020_0001_0000;
 const INPUT_STACK: u64 = 0x0000_0030_0000_0000;
 const INPUT_STACK_PAGES: u64 = 8;
-const MAX_SESSIONS: usize = 200;
+/// Reads that may wait at once.
+const MAX_WAITING: usize = 64;
+const ROWS: u64 = 24;
+const COLUMNS: u64 = 80;
 
-struct Session {
-    area: u64,
-    memory: CapId,
-}
-
-struct State {
-    tty: LineDiscipline,
-    sessions: BTreeMap<u64, Session>,
-}
-
-static STATE: SpinLock<Option<State>> = SpinLock::new(None);
 static CONSOLE: AtomicU64 = AtomicU64::new(u64::MAX);
+static INPUT_ENDPOINT: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn console() -> CapId {
     CapId::from_raw(CONSOLE.load(Ordering::Relaxed)).expect("set before the threads start")
@@ -63,147 +63,148 @@ fn output(bytes: &[u8]) {
     }
 }
 
-/// Tells every session that input is ready.
-fn announce_input(sessions: &BTreeMap<u64, Session>) {
-    for session in sessions.values() {
-        // SAFETY: the area is mapped for the session's lifetime, and the
-        // counter is an aligned `u32` at its start.
-        let counter =
-            unsafe { &*((session.area + proto::INPUT_COUNTER as u64) as *const AtomicU32) };
-        counter.fetch_add(1, Ordering::Release);
-        let _ = futex_wake(counter.as_ptr(), u64::MAX);
-    }
-}
-
-/// The input thread: waits for typed bytes and feeds the line discipline.
+/// The input thread: passes typed bytes to the serving thread.
 extern "C" fn input_main(_arg: u64) -> ! {
-    let mut buffer = [0u8; 256];
+    let endpoint =
+        CapId::from_raw(INPUT_ENDPOINT.load(Ordering::Relaxed)).expect("set before the thread");
+    let Ok(mut buffer) = MessageBuffer::install(INPUT_MESSAGE_BUFFER) else {
+        jarvis_user::thread_exit(core::ptr::null())
+    };
+    let mut bytes = [0u8; 256];
     loop {
-        let Ok(n) = console_read(console(), &mut buffer) else {
+        let Ok(n) = console_read(console(), &mut bytes) else {
             jarvis_user::thread_exit(core::ptr::null())
         };
+        if buffer.put(&bytes[..n]).is_ok() {
+            let _ = buffer.send(endpoint, [0; 4], None, n);
+        }
+    }
+}
+
+/// A read waiting for input.
+struct Waiting {
+    reply: CapId,
+    max: usize,
+}
+
+struct Terminal {
+    tty: LineDiscipline,
+    waiting: VecDeque<Waiting>,
+    nonblocking: bool,
+}
+
+impl Terminal {
+    fn handle(&mut self, buffer: &mut MessageBuffer, request: Received) -> Answer {
+        if request.closed {
+            return Answer::Later;
+        }
+        if request.badge == INPUT_BADGE {
+            self.input(buffer, request.length);
+            return Answer::Later;
+        }
+        match self.request(buffer, &request) {
+            Ok(answer) => answer,
+            Err(error) => Answer::status(error as u64),
+        }
+    }
+
+    fn input(&mut self, buffer: &mut MessageBuffer, length: usize) {
         let mut echo = Vec::new();
-        let mut guard = STATE.lock();
-        let state = guard.as_mut().expect("set before the threads start");
-        for &byte in &buffer[..n] {
-            state.tty.input(byte, &mut echo);
+        for &byte in &buffer.data()[..length] {
+            self.tty.input(byte, &mut echo);
         }
-        if state.tty.has_input() {
-            announce_input(&state.sessions);
-        }
-        drop(guard);
-        let _ = console_write(console(), &echo);
-    }
-}
-
-type Outcome = ([u64; 4], Option<CapId>);
-
-fn reply(status: u64, results: [u64; 3]) -> Outcome {
-    ([status, results[0], results[1], results[2]], None)
-}
-
-fn failure(error: Error) -> Outcome {
-    reply(error as u64, [0; 3])
-}
-
-struct Server {
-    endpoint: CapId,
-    next_session: u64,
-}
-
-impl Server {
-    fn handle(&mut self, request: Received) -> Outcome {
-        let [op, a, b, _] = request.words;
-        if request.badge == 0 {
-            return match (op, request.cap) {
-                (proto::CONNECT, Some(memory)) => self.connect(memory),
-                (_, cap) => {
-                    if let Some(cap) = cap {
-                        let _ = cap_delete(cap);
-                    }
-                    failure(Error::BadRequest)
-                }
+        output_raw(&echo);
+        while self.tty.has_input() {
+            let Some(waiting) = self.waiting.pop_front() else {
+                break;
             };
-        }
-        if let Some(cap) = request.cap {
-            let _ = cap_delete(cap);
-        }
-        let mut guard = STATE.lock();
-        let state = guard.as_mut().expect("set before serving");
-        let Some(session) = state.sessions.get(&request.badge) else {
-            return failure(Error::NoSession);
-        };
-        let data = (session.area + proto::DATA as u64) as *mut u8;
-        match op {
-            proto::WRITE => {
-                let len = (a as usize).min(proto::DATA_MAX);
-                let mut bytes = alloc::vec![0u8; len];
-                // SAFETY: the area is mapped for the session's lifetime;
-                // the range lies within it.
-                unsafe { core::ptr::copy_nonoverlapping(data, bytes.as_mut_ptr(), len) };
-                drop(guard);
-                output(&bytes);
-                reply(proto::OK, [len as u64, 0, 0])
-            }
-            proto::READ => {
-                let mut bytes = alloc::vec![0u8; (a as usize).min(proto::DATA_MAX)];
-                let (n, end) = state.tty.read(&mut bytes);
-                // SAFETY: as above.
-                unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), data, n) };
-                reply(proto::OK, [n as u64, end as u64, 0])
-            }
-            proto::SET_MODE => {
-                state.tty.set_mode(Mode {
-                    canonical: a != 0,
-                    echo: b != 0,
-                });
-                if state.tty.has_input() {
-                    announce_input(&state.sessions);
-                }
-                reply(proto::OK, [0; 3])
-            }
-            proto::GET_MODE => {
-                let mode = state.tty.mode();
-                reply(proto::OK, [mode.canonical as u64, mode.echo as u64, 0])
-            }
-            proto::DISCONNECT => {
-                let session = state
-                    .sessions
-                    .remove(&request.badge)
-                    .expect("looked up above");
-                let _ = unmap(session.area);
-                let _ = cap_delete(session.memory);
-                reply(proto::OK, [0; 3])
-            }
-            _ => failure(Error::BadRequest),
+            let (n, _) = self.tty.read(&mut buffer.data_mut()[..waiting.max]);
+            // The reader may be gone; its input is lost with it.
+            let _ = buffer.reply_to(waiting.reply, [proto::OK, n as u64, 0, 0], None, n);
         }
     }
 
-    fn connect(&mut self, memory: CapId) -> Outcome {
-        let refuse = |error| {
-            let _ = cap_delete(memory);
-            failure(error)
-        };
-        if memory_size(memory) != Ok(proto::AREA_PAGES) {
-            return refuse(Error::BadRequest);
+    fn request(&mut self, buffer: &mut MessageBuffer, request: &Received) -> Result<Answer, Error> {
+        let [op, a, _, _] = request.words;
+        match op {
+            proto::READ => {
+                let max = (a as usize).min(proto::IO_MAX);
+                if max == 0 || self.tty.has_input() {
+                    let (n, _) = self.tty.read(&mut buffer.data_mut()[..max]);
+                    return Ok(Answer::Reply {
+                        words: [proto::OK, n as u64, 0, 0],
+                        cap: None,
+                        length: n,
+                    });
+                }
+                if self.nonblocking {
+                    return Err(Error::WouldBlock);
+                }
+                if self.waiting.len() >= MAX_WAITING {
+                    return Err(Error::NoSpace);
+                }
+                let reply = jarvis_user::reply_save().map_err(|_| Error::NoSpace)?;
+                self.waiting.push_back(Waiting { reply, max });
+                Ok(Answer::Later)
+            }
+            proto::WRITE => {
+                output(&buffer.data()[..request.length]);
+                Ok(Answer::words([proto::OK, request.length as u64, 0, 0]))
+            }
+            proto::STAT => {
+                let stat = Stat {
+                    kind: Kind::Terminal as u32,
+                    mode: 0o620,
+                    inode: 1,
+                    links: 1,
+                    ..Stat::default()
+                };
+                buffer.data_mut()[..Stat::SIZE].copy_from_slice(&stat.to_bytes());
+                Ok(Answer::Reply {
+                    words: [proto::OK, 0, 0, 0],
+                    cap: None,
+                    length: Stat::SIZE,
+                })
+            }
+            proto::SEEK => Err(Error::NotSeekable),
+            proto::GET_FLAGS => {
+                let mut flags = proto::READ_ACCESS | proto::WRITE_ACCESS;
+                if self.nonblocking {
+                    flags |= proto::NONBLOCK;
+                }
+                Ok(Answer::words([proto::OK, flags, 0, 0]))
+            }
+            proto::SET_FLAGS => {
+                self.nonblocking = a & proto::NONBLOCK != 0;
+                Ok(Answer::status(proto::OK))
+            }
+            proto::TTY_GET => {
+                let mode = self.tty.mode();
+                let mut bits = 0;
+                if mode.canonical {
+                    bits |= proto::TTY_CANONICAL;
+                }
+                if mode.echo {
+                    bits |= proto::TTY_ECHO;
+                }
+                Ok(Answer::words([proto::OK, bits, ROWS, COLUMNS]))
+            }
+            proto::TTY_SET => {
+                self.tty.set_mode(Mode {
+                    canonical: a & proto::TTY_CANONICAL != 0,
+                    echo: a & proto::TTY_ECHO != 0,
+                });
+                Ok(Answer::status(proto::OK))
+            }
+            proto::TTY_SET_GROUP => Ok(Answer::status(proto::OK)),
+            _ => Err(Error::NotSupported),
         }
-        let mut guard = STATE.lock();
-        let state = guard.as_mut().expect("set before serving");
-        if state.sessions.len() >= MAX_SESSIONS {
-            return refuse(Error::NoSpace);
-        }
-        let id = self.next_session;
-        let area = AREA_BASE + id * AREA_STRIDE;
-        if map(memory, area, MAP_WRITE).is_err() {
-            return refuse(Error::BadRequest);
-        }
-        let Ok(session_cap) = cap_derive(self.endpoint, Rights::SEND | Rights::GRANT, id) else {
-            let _ = unmap(area);
-            return refuse(Error::NoSpace);
-        };
-        self.next_session += 1;
-        state.sessions.insert(id, Session { area, memory });
-        ([proto::OK, 0, 0, 0], Some(session_cap))
+    }
+}
+
+fn output_raw(bytes: &[u8]) {
+    for piece in bytes.chunks(jarvis_user::syscall::DEBUG_WRITE_MAX) {
+        let _ = console_write(console(), piece);
     }
 }
 
@@ -214,38 +215,31 @@ extern "C" fn _start(_arg: u64, endpoint: u64, console: u64) -> ! {
         exit(1)
     };
     CONSOLE.store(console, Ordering::Relaxed);
-    *STATE.lock() = Some(State {
-        tty: LineDiscipline::new(),
-        sessions: BTreeMap::new(),
-    });
-
-    let Ok(stack) = memory_create(INPUT_STACK_PAGES) else {
+    let Ok(input) = cap_derive(endpoint, Rights::SEND, INPUT_BADGE) else {
         exit(2)
     };
+    INPUT_ENDPOINT.store(input.to_raw(), Ordering::Relaxed);
+    let Ok(mut buffer) = MessageBuffer::install(MESSAGE_BUFFER) else {
+        exit(3)
+    };
+
+    let Ok(stack) = memory_create(INPUT_STACK_PAGES) else {
+        exit(4)
+    };
     if map(stack, INPUT_STACK, MAP_WRITE).is_err() {
-        exit(3);
+        exit(5);
     }
     let stack_top = INPUT_STACK + INPUT_STACK_PAGES * 4096;
     if thread_create(input_main, stack_top, 0).is_err() {
-        exit(4);
+        exit(6);
     }
 
-    let mut server = Server {
-        endpoint,
-        next_session: 1,
+    let mut terminal = Terminal {
+        tty: LineDiscipline::new(),
+        waiting: VecDeque::new(),
+        nonblocking: false,
     };
-    let mut request = recv(endpoint);
-    loop {
-        let (words, cap) = match request {
-            Ok(request) => server.handle(request),
-            Err(_) => {
-                request = recv(endpoint);
-                continue;
-            }
-        };
-        request = reply_recv(endpoint, words, cap.map(|cap| (cap, Rights::SEND)));
-        if let Some(cap) = cap {
-            let _ = cap_delete(cap);
-        }
-    }
+    serve(endpoint, &mut buffer, |buffer, request| {
+        terminal.handle(buffer, request)
+    })
 }

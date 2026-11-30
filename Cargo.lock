@@ -10,7 +10,6 @@ version = "0.0.1"
 name = "jarvis-console"
 version = "0.0.1"
 dependencies = [
- "jarvis-kcore",
  "jarvis-proto",
  "jarvis-tty",
  "jarvis-user",
@@ -56,6 +55,14 @@ version = "0.0.1"
 dependencies = [
  "jarvis-abi",
  "jarvis-kcore",
+]
+
+[[package]]
+name = "jarvis-pipe"
+version = "0.0.1"
+dependencies = [
+ "jarvis-proto",
+ "jarvis-user",
 ]
 
 [[package]]

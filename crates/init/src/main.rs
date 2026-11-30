@@ -9,11 +9,13 @@
 #![no_std]
 #![no_main]
 
+use jarvis_user::file::File;
 use jarvis_user::syscall::MAP_WRITE;
 use jarvis_user::{
-    AuditKind, BootTable, CapId, Exit, Futex, Rights, SysError, audit_read, boot, cap_delete,
-    cap_derive, endpoint_create, exit, ipc, irq_create, map, memory_create, notification_create,
-    notification_wait, ports_create, println, signal, spawn, system_info, unmap, wait,
+    AuditKind, BootTable, CapId, Exit, Futex, MessageBuffer, Rights, SysError, audit_read, boot,
+    cap_delete, cap_derive, endpoint_create, exit, ipc, irq_create, map, memory_create,
+    notification_create, notification_wait, ports_create, println, signal, spawn, system_info,
+    unmap, wait,
 };
 
 /// The test program among the boot programs.
@@ -22,6 +24,8 @@ const DEMO: &str = "jarvis-demo";
 const FS: &str = "jarvis-fs";
 /// The terminal server.
 const CONSOLE_SERVER: &str = "jarvis-console";
+/// The pipe server.
+const PIPE_SERVER: &str = "jarvis-pipe";
 const PAGE: u64 = 4096;
 
 /// Role numbers, as the test program knows them.
@@ -38,6 +42,7 @@ mod role {
     pub const FS_CLIENT: u64 = 11;
     pub const MESSENGER: u64 = 12;
     pub const BLOCKER: u64 = 13;
+    pub const PIPE_CLIENT: u64 = 14;
 }
 
 /// Badge on the client's endpoint capability; the server checks it.
@@ -268,11 +273,13 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
     let _ = println!(console, "memory: {leaked} frames not returned");
     checks.check(leaked == 0, "frames leaked");
 
-    check_messages(image, image_size, checks);
+    let mut buffer = require(MessageBuffer::install(MESSAGE_BUFFER), 109);
+    check_messages(&mut buffer, image, image_size, checks);
     check_notifications(image, image_size, checks);
     check_pipe(image, image_size, checks);
-    check_files(table, image, image_size, checks);
-    check_terminal(table, checks);
+    check_files(table, &mut buffer, image, image_size, checks);
+    check_terminal(table, &mut buffer, checks);
+    check_pipes(table, &mut buffer, image, image_size, checks);
 
     // A blocking audit read wakes up when an event arrives. Older events
     // are taken first, so only a new one can end the wait.
@@ -302,8 +309,7 @@ mod message_op {
 /// Serves two children over an endpoint that watches badges: echoes data,
 /// saves both their calls for later, answers one with a full page of data,
 /// kills the other, and expects to hear when each child's badge is gone.
-fn check_messages(image: CapId, image_size: u64, checks: &mut Checks) {
-    let mut buffer = require(jarvis_user::MessageBuffer::install(MESSAGE_BUFFER), 110);
+fn check_messages(buffer: &mut MessageBuffer, image: CapId, image_size: u64, checks: &mut Checks) {
     let endpoint = require(jarvis_user::endpoint_create_watching(), 111);
     let badged = |badge| {
         require(
@@ -542,126 +548,158 @@ fn check_pipe(image: CapId, image_size: u64, checks: &mut Checks) {
 }
 
 /// Where init maps the area it shares with the file system server.
-const FS_AREA: u64 = 0x5000_0000;
 const BIG_FILE: usize = 40_000;
 
-/// Starts the file system server and uses it: files and directories,
-/// reading and writing across many calls, and a child process confined to
-/// one directory.
-fn check_files(table: &BootTable, image: CapId, image_size: u64, checks: &mut Checks) {
-    use jarvis_user::fs::{CREATE, DIR, DIRECTORY, Error, FsError, Session};
+fn check_files(
+    table: &BootTable,
+    buffer: &mut MessageBuffer,
+    image: CapId,
+    image_size: u64,
+    checks: &mut Checks,
+) {
+    use jarvis_user::file::{CREATE, DIRECTORY, Error, FileError, Kind, READ_ACCESS, WRITE_ACCESS};
     let console = checks.console;
     let (fs_image, fs_size) = initial(table, FS);
-    let endpoint = require(endpoint_create(), 130);
+    let endpoint = require(jarvis_user::endpoint_create_watching(), 130);
+    let root_cap = require(cap_derive(endpoint, Rights::SEND | Rights::GRANT, 1), 131);
     let caps = [
         Some((endpoint, Rights::SEND | Rights::RECV | Rights::GRANT)),
         Some((console, Rights::WRITE)),
     ];
     // Room for copies of the boot programs, which are large in debug builds.
-    require(spawn(fs_image, fs_size, 16384, 0, caps), 131);
-    let Ok(session) = Session::connect(endpoint, FS_AREA) else {
-        exit(132)
-    };
-    let fs = |result: Result<(), Error>, what: &str, checks: &mut Checks| {
-        checks.check(result.is_ok(), what)
-    };
+    require(spawn(fs_image, fs_size, 16384, 0, caps), 132);
+    let _ = cap_delete(endpoint);
+    let root = File::from_cap(root_cap);
+    let rw = READ_ACCESS | WRITE_ACCESS;
 
-    fs(session.mkdir("etc"), "make a directory", checks);
-    fs(session.mkdir("home"), "make another", checks);
-    let motd = require_fs(session.open("etc/motd", CREATE), 133);
-    fs(
-        session.write(motd, 0, b"welcome to jarvis"),
+    checks.check(root.mkdir(buffer, "etc", 0o755).is_ok(), "make a directory");
+    checks.check(root.mkdir(buffer, "home", 0o755).is_ok(), "make another");
+    let motd = require_file(root.open(buffer, "etc/motd", CREATE | rw, 0o644), 133);
+    checks.check(
+        motd.write(buffer, b"welcome to jarvis").is_ok(),
         "write a file",
-        checks,
     );
     let mut text = [0u8; 32];
-    let n = session.read(motd, 0, &mut text).unwrap_or(0);
+    checks.check(motd.seek(buffer, 0, 0) == Ok(0), "seek back");
+    let n = motd.read(buffer, &mut text).unwrap_or(0);
     checks.check(&text[..n] == b"welcome to jarvis", "read it back");
-    fs(session.close(motd), "close it", checks);
+    motd.close();
 
-    // Bigger than the shared area, so it takes several calls each way.
-    let big = require_fs(session.open("big", CREATE), 134);
+    // Bigger than a message, so it takes several calls each way.
+    let big = require_file(root.open(buffer, "big", CREATE | rw, 0o600), 134);
     let mut data = [0u8; BIG_FILE];
     for (i, byte) in data.iter_mut().enumerate() {
         *byte = (i % 241) as u8;
     }
-    fs(session.write(big, 0, &data), "write a big file", checks);
+    checks.check(big.write(buffer, &data).is_ok(), "write a big file");
+    let stat = big.stat(buffer);
     checks.check(
-        session.stat(big).map(|s| s.1) == Ok(BIG_FILE as u64),
-        "its size",
+        stat.is_ok_and(|s| s.size == BIG_FILE as u64 && s.mode == 0o600),
+        "its size and mode",
     );
     let mut back = [0u8; BIG_FILE];
+    let _ = big.seek(buffer, 0, 0);
     checks.check(
-        session.read(big, 0, &mut back) == Ok(BIG_FILE) && back == data,
+        big.read_full(buffer, &mut back) == Ok(BIG_FILE) && back == data,
         "read it back whole",
     );
-    fs(session.close(big), "close it", checks);
+    big.close();
 
-    let root = require_fs(session.open("", DIRECTORY), 135);
     let mut names = [[0u8; 8]; 3];
     let mut found = 0;
-    for (index, name) in names.iter_mut().enumerate() {
-        if let Ok(Some((kind, _))) = session.read_dir(root, index as u64, name) {
-            found += 1;
-            checks.check(kind == DIR || index == 0, "entry kinds");
+    let listed = root.read_dir(buffer, 0, |entry, name| {
+        if let Some(slot) = names.get_mut(found) {
+            let n = name.len().min(8);
+            slot[..n].copy_from_slice(&name[..n]);
+            let directory = entry.kind == Kind::Directory as u8;
+            checks.check(directory == (found > 0), "entry kinds");
         }
-    }
+        found += 1;
+    });
     checks.check(
-        found == 3 && names[0].starts_with(b"big") && names[1].starts_with(b"etc"),
+        listed.is_ok_and(|next| next == Some(3))
+            && found == 3
+            && names[0].starts_with(b"big")
+            && names[1].starts_with(b"etc"),
         "list the root",
     );
-    fs(session.close(root), "close the root", checks);
+    checks.check(
+        root.read_dir(buffer, 3, |_, _| {}) == Ok(None),
+        "the listing ends",
+    );
 
-    fs(
-        session.rename("etc/motd", "etc/greeting"),
+    checks.check(
+        root.rename(buffer, "etc/motd", "etc/greeting").is_ok(),
         "rename a file",
-        checks,
     );
     checks.check(
-        session.open("etc/motd", 0) == Err(Error::Fs(FsError::NotFound)),
+        root.open(buffer, "etc/motd", READ_ACCESS, 0) == Err(Error::File(FileError::NotFound)),
         "the old name is gone",
     );
     checks.check(
-        session.unlink("etc") == Err(Error::Fs(FsError::NotEmpty)),
+        root.link(buffer, "etc/greeting", "etc/hello").is_ok()
+            && root
+                .stat_path(buffer, "etc/hello")
+                .is_ok_and(|s| s.links == 2),
+        "a second name for a file",
+    );
+    checks.check(
+        root.unlink(buffer, "etc", true) == Err(Error::File(FileError::NotEmpty)),
         "a full directory stays",
     );
     checks.check(
-        session.open("../x", 0) == Err(Error::Fs(FsError::InvalidPath)),
+        root.unlink(buffer, "etc/hello", true) == Err(Error::File(FileError::NotDirectory)),
+        "rmdir refuses a file",
+    );
+    checks.check(
+        root.open(buffer, "../x", READ_ACCESS, 0) == Err(Error::File(FileError::InvalidPath)),
         "no climbing out",
     );
+    checks.check(
+        root.open(buffer, "etc", WRITE_ACCESS, 0) == Err(Error::File(FileError::IsDirectory)),
+        "directories are not written to",
+    );
+    let readonly = require_file(root.open(buffer, "etc/hello", READ_ACCESS, 0), 135);
+    checks.check(
+        readonly.write(buffer, b"x") == Err(Error::File(FileError::NotPermitted)),
+        "a file opened for reading cannot be written",
+    );
+    readonly.close();
 
     // A child sees only /home.
-    let connect = require_fs(session.share("home"), 136);
+    let home = require_file(root.open(buffer, "home", DIRECTORY | READ_ACCESS, 0), 136);
     let caps = [
-        Some((connect, Rights::SEND | Rights::GRANT)),
+        Some((home.cap(), Rights::SEND | Rights::GRANT)),
         Some((console, Rights::WRITE)),
     ];
     let child = require(spawn(image, image_size, 64, role::FS_CLIENT, caps), 137);
+    home.close();
     checks.check(
         wait(child) == Ok(Exit::Code(0)),
         "the confined child succeeded",
     );
-    let note = require_fs(session.open("home/note", 0), 138);
-    let n = session.read(note, 0, &mut text).unwrap_or(0);
+    let note = require_file(root.open(buffer, "home/note", READ_ACCESS, 0), 138);
+    let n = note.read(buffer, &mut text).unwrap_or(0);
     checks.check(
         &text[..n] == b"written by a confined child",
         "its note landed in /home",
     );
-    fs(session.close(note), "close the note", checks);
+    note.close();
     checks.check(
-        session.open("home/docs", DIRECTORY).is_ok(),
+        root.stat_path(buffer, "home/docs")
+            .is_ok_and(|s| s.kind == Kind::Directory as u32),
         "its directory landed in /home",
     );
-    install_programs(table, &session, checks);
+    install_programs(table, buffer, root, checks);
     // Programs now start from the file system, not only from boot images.
-    let quick = jarvis_user::fs::spawn_file(
-        &session,
-        "bin/jarvis-demo",
-        SCRATCH,
-        64,
-        role::QUICK,
-        [None, None],
-    );
+    let quick = root
+        .open(buffer, "bin/jarvis-demo", READ_ACCESS, 0)
+        .and_then(|file| {
+            let started =
+                jarvis_user::file::spawn_file(buffer, file, SCRATCH, 64, role::QUICK, [None, None]);
+            file.close();
+            started
+        });
     match quick {
         Ok(process) => checks.check(
             wait(process) == Ok(Exit::Code(0)),
@@ -669,64 +707,158 @@ fn check_files(table: &BootTable, image: CapId, image_size: u64, checks: &mut Ch
         ),
         Err(_) => checks.check(false, "start a program from /bin"),
     }
-    let _ = println!(console, "files: server, sessions and a confined child work");
-    fs(session.disconnect(), "disconnect", checks);
+    let _ = println!(
+        console,
+        "files: server, open files and a confined child work"
+    );
+    root.close();
 }
 
-fn require_fs<T>(result: Result<T, jarvis_user::fs::Error>, code: u64) -> T {
+fn require_file<T>(result: Result<T, jarvis_user::file::Error>, code: u64) -> T {
     result.unwrap_or_else(|_| exit(code))
 }
 
-/// Where init maps the page it shares with the terminal server.
-const TTY_AREA: u64 = 0x6000_0000;
-
 /// Starts the terminal server and uses it for output and mode changes.
 /// Typed input needs a person, so it is not part of the boot checks.
-fn check_terminal(table: &BootTable, checks: &mut Checks) {
-    use jarvis_user::tty::Terminal;
+fn check_terminal(table: &BootTable, buffer: &mut MessageBuffer, checks: &mut Checks) {
+    use jarvis_user::file::{Error, FileError, Kind, NONBLOCK, TTY_CANONICAL, TTY_ECHO};
     let console = checks.console;
     let (server_image, server_size) = initial(table, CONSOLE_SERVER);
-    let endpoint = require(endpoint_create(), 140);
+    let endpoint = require(jarvis_user::endpoint_create_watching(), 140);
+    let terminal = File::from_cap(require(
+        cap_derive(endpoint, Rights::SEND | Rights::GRANT, 1),
+        141,
+    ));
     let caps = [
         Some((endpoint, Rights::SEND | Rights::RECV | Rights::GRANT)),
         Some((console, Rights::READ | Rights::WRITE)),
     ];
-    require(spawn(server_image, server_size, 256, 0, caps), 141);
-    let Ok(terminal) = Terminal::connect(endpoint, TTY_AREA) else {
-        exit(142)
-    };
+    require(spawn(server_image, server_size, 256, 0, caps), 142);
+    let _ = cap_delete(endpoint);
     checks.check(
         terminal
-            .write(b"terminal: output goes through the terminal server\n")
+            .write(
+                buffer,
+                b"terminal: output goes through the terminal server\n",
+            )
             .is_ok(),
         "write to the terminal",
     );
-    let mut buffer = [0u8; 16];
     checks.check(
-        terminal.try_read(&mut buffer) == Ok((0, false)),
+        terminal
+            .stat(buffer)
+            .is_ok_and(|s| s.kind == Kind::Terminal as u32),
+        "it is a terminal",
+    );
+    let mut bytes = [0u8; 16];
+    checks.check(
+        terminal.set_flags(buffer, NONBLOCK).is_ok()
+            && terminal.read(buffer, &mut bytes) == Err(Error::File(FileError::WouldBlock))
+            && terminal.set_flags(buffer, 0).is_ok(),
         "nothing typed yet",
     );
+    let canonical_echo = TTY_CANONICAL | TTY_ECHO;
     checks.check(
-        terminal.mode() == Ok((true, true)),
+        terminal
+            .tty_get(buffer)
+            .is_ok_and(|m| m[0] == canonical_echo),
         "starts line-edited with echo",
     );
-    checks.check(terminal.set_mode(false, false).is_ok(), "switch to raw");
-    checks.check(terminal.mode() == Ok((false, false)), "now raw");
-    checks.check(terminal.set_mode(true, true).is_ok(), "switch back");
+    checks.check(terminal.tty_set(buffer, 0).is_ok(), "switch to raw");
+    checks.check(terminal.tty_get(buffer).is_ok_and(|m| m[0] == 0), "now raw");
     checks.check(
-        terminal.disconnect().is_ok(),
-        "disconnect from the terminal",
+        terminal.tty_set(buffer, canonical_echo).is_ok(),
+        "switch back",
+    );
+    terminal.close();
+}
+
+/// Starts the pipe server, and has a child stream data into a pipe that
+/// init reads until the end: the end arrives once the child is gone.
+fn check_pipes(
+    table: &BootTable,
+    buffer: &mut MessageBuffer,
+    image: CapId,
+    image_size: u64,
+    checks: &mut Checks,
+) {
+    use jarvis_user::file::{Error, FileError};
+    let (server_image, server_size) = initial(table, PIPE_SERVER);
+    let endpoint = require(jarvis_user::endpoint_create_watching(), 150);
+    let factory = File::from_cap(require(
+        cap_derive(endpoint, Rights::SEND | Rights::GRANT, 1),
+        151,
+    ));
+    let caps = [
+        Some((endpoint, Rights::SEND | Rights::RECV | Rights::GRANT)),
+        None,
+    ];
+    require(spawn(server_image, server_size, 256, 0, caps), 152);
+    let _ = cap_delete(endpoint);
+
+    let (reader, writer) = require_file(factory.pipe(buffer), 153);
+    let caps = [Some((writer.cap(), Rights::SEND | Rights::GRANT)), None];
+    let child = require(
+        spawn(image, image_size, 64, role::PIPE_CLIENT | PIPED << 8, caps),
+        154,
+    );
+    // Init's own copy of the write end goes, so only the child holds one.
+    writer.close();
+    let mut total = 0u64;
+    let mut intact = true;
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(buffer, &mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                for (i, &byte) in chunk[..n].iter().enumerate() {
+                    intact &= byte == (((total + i as u64) * 13) % 256) as u8;
+                }
+                total += n as u64;
+            }
+            Err(_) => {
+                intact = false;
+                break;
+            }
+        }
+    }
+    checks.check(
+        total == PIPED && intact,
+        "a pipe carried everything, then reported its end",
+    );
+    checks.check(wait(child) == Ok(Exit::Code(0)), "the pipe writer finished");
+
+    // With no reader left, writing fails.
+    let (reader, writer) = require_file(factory.pipe(buffer), 155);
+    reader.close();
+    checks.check(
+        writer.write(buffer, b"x") == Err(Error::File(FileError::BrokenPipe)),
+        "writing to a pipe nobody reads fails",
+    );
+    writer.close();
+    factory.close();
+    let _ = println!(
+        checks.console,
+        "pipes: {total} bytes through the pipe server"
     );
 }
+
+/// Bytes the pipe client writes.
+const PIPED: u64 = 300_000;
 
 /// Free address range for mapping boot programs and images while copying.
 const SCRATCH: u64 = 0x7000_0000;
 
 /// Copies every boot program into /bin, so programs can be started by
 /// path.
-fn install_programs(table: &BootTable, session: &jarvis_user::fs::Session, checks: &mut Checks) {
-    use jarvis_user::fs::{CREATE, TRUNCATE_ON_OPEN};
-    checks.check(session.mkdir("bin").is_ok(), "make /bin");
+fn install_programs(
+    table: &BootTable,
+    buffer: &mut MessageBuffer,
+    root: File,
+    checks: &mut Checks,
+) {
+    use jarvis_user::file::{CREATE, TRUNCATE_ON_OPEN, WRITE_ACCESS};
+    checks.check(root.mkdir(buffer, "bin", 0o755).is_ok(), "make /bin");
     let mut installed = 0;
     for entry in table
         .entries()
@@ -747,9 +879,16 @@ fn install_programs(table: &BootTable, session: &jarvis_user::fs::Session, check
             // `size` bytes long.
             let bytes =
                 unsafe { core::slice::from_raw_parts(SCRATCH as *const u8, entry.size as usize) };
-            let file = session.open(path, CREATE | TRUNCATE_ON_OPEN).ok()?;
-            let written = session.write(file, 0, bytes);
-            let _ = session.close(file);
+            let file = root
+                .open(
+                    buffer,
+                    path,
+                    CREATE | TRUNCATE_ON_OPEN | WRITE_ACCESS,
+                    0o755,
+                )
+                .ok()?;
+            let written = file.write(buffer, bytes);
+            file.close();
             written.ok()
         })();
         let _ = unmap(SCRATCH);

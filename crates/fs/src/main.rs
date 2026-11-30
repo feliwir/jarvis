@@ -1,12 +1,14 @@
 //! The file system server.
 //!
-//! Keeps an in-memory tree and serves it over one endpoint, following the
-//! protocol in `jarvis_proto::fs`. The badge on each call says who is
-//! calling: a session, or someone holding a connect capability. A session
-//! reaches only the directory it was connected to and what lies below.
+//! Serves an in-memory tree through the file protocol
+//! (`jarvis_proto::file`): every open file or directory is a capability
+//! badged for it. Badge 1 is the root directory, which init holds from the
+//! start; everything else is opened from there. The endpoint watches
+//! badges, so when the last copy of a file's capability goes, the server
+//! hears of it and closes the file.
 //!
-//! Started by init with the endpoint (all rights) and, optionally, a
-//! console to report on.
+//! Started by init with its endpoint (all rights) and, optionally, the
+//! console for a start-up message.
 #![no_std]
 #![no_main]
 
@@ -14,54 +16,49 @@ extern crate alloc;
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
-use alloc::vec;
-use alloc::vec::Vec;
 
-use jarvis_proto::fs::{self as proto, Error};
-use jarvis_tmpfs::{Kind, NodeId, OpenFlags, Tmpfs};
-use jarvis_user::syscall::MAP_WRITE;
-use jarvis_user::{
-    CapId, Received, Rights, cap_delete, cap_derive, exit, map, memory_size, println, recv,
-    reply_recv, set_name, unmap,
-};
+use jarvis_proto::file::{self as proto, DirEntry, Error, Kind, Stat};
+use jarvis_tmpfs::{Kind as NodeKind, NodeId, OpenFlags, Tmpfs};
+use jarvis_user::server::{Answer, serve};
+use jarvis_user::{CapId, MessageBuffer, Received, Rights, cap_derive, exit, println, set_name};
 
-/// Where the shared areas of sessions are mapped, one per stride.
-const AREA_BASE: u64 = 0x0000_0020_0000_0000;
-const AREA_STRIDE: u64 = 64 * 1024;
-const HANDLES_PER_SESSION: usize = 1024;
-const MAX_SESSIONS: usize = 200;
+/// The root directory's badge.
+const ROOT_BADGE: u64 = 1;
+const MESSAGE_BUFFER: u64 = 0x0000_0020_0000_0000;
+/// Open files at once, to bound the server's memory.
+const MAX_OPEN: usize = 8192;
 
-struct Session {
-    /// The directory the session is confined to.
-    root: NodeId,
-    /// Where its shared area is mapped here.
-    area: u64,
-    /// The memory object behind the area; deleting it unmaps the area.
-    memory: CapId,
-    /// Open nodes, by handle.
-    handles: Vec<Option<NodeId>>,
+struct Open {
+    node: NodeId,
+    position: u64,
+    /// Access and status flags (`proto::READ_ACCESS`, `APPEND`, ...).
+    flags: u64,
 }
 
 struct Server {
     fs: Tmpfs,
     endpoint: CapId,
-    sessions: BTreeMap<u64, Session>,
-    /// Directories connect capabilities name, by index. Index 0, the root,
-    /// is what an unbadged capability connects to.
-    grants: Vec<NodeId>,
-    next_session: u64,
+    open: BTreeMap<u64, Open>,
+    next_badge: u64,
 }
 
-/// What a request produces: the reply words, and a capability to pass
-/// with the reply, which the server deletes once it is sent.
-type Outcome = ([u64; 4], Option<CapId>);
+type Outcome = Result<Answer, Error>;
 
-fn failure(error: Error) -> Outcome {
-    ([error as u64, 0, 0, 0], None)
+fn done(results: [u64; 3]) -> Outcome {
+    Ok(Answer::words([
+        proto::OK,
+        results[0],
+        results[1],
+        results[2],
+    ]))
 }
 
-fn success(results: [u64; 3]) -> Outcome {
-    ([proto::OK, results[0], results[1], results[2]], None)
+fn with_data(length: usize) -> Outcome {
+    Ok(Answer::Reply {
+        words: [proto::OK, length as u64, 0, 0],
+        cap: None,
+        length,
+    })
 }
 
 fn fs_error(error: jarvis_tmpfs::Error) -> Error {
@@ -78,238 +75,237 @@ fn fs_error(error: jarvis_tmpfs::Error) -> Error {
     }
 }
 
-/// A zeroed buffer, or [`Error::NoSpace`] if memory runs out: the server
-/// must keep serving others when one request is too big.
-fn buffer(len: usize) -> Result<Vec<u8>, Error> {
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(len).map_err(|_| Error::NoSpace)?;
-    bytes.resize(len, 0);
-    Ok(bytes)
+/// Seconds since 1970, from the information page.
+fn now() -> u64 {
+    let info = jarvis_user::system_info();
+    info.boot_time + info.ticks / info.tick_hz.max(1) as u64
 }
 
-impl Session {
-    /// Copies `len` bytes from the shared area. The client may change the
-    /// area at any moment, so the server only ever works on copies.
-    fn take(&self, offset: usize, len: usize) -> Result<Vec<u8>, Error> {
-        let end = offset
-            .checked_add(len)
-            .filter(|&end| end <= proto::AREA_SIZE)
-            .ok_or(Error::BadRequest)?;
-        let mut bytes = buffer(end - offset)?;
-        // SAFETY: the area is mapped here for the session's lifetime, and
-        // the range lies within it.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                (self.area as *const u8).add(offset),
-                bytes.as_mut_ptr(),
-                len,
-            )
-        };
-        Ok(bytes)
+fn text(bytes: &[u8]) -> Result<String, Error> {
+    if bytes.len() > proto::PATH_MAX {
+        return Err(Error::InvalidPath);
     }
-
-    fn put(&self, bytes: &[u8]) {
-        let len = bytes.len().min(proto::AREA_SIZE);
-        // SAFETY: as in `take`.
-        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.area as *mut u8, len) };
-    }
-
-    fn path(&self, offset: usize, len: u64) -> Result<String, Error> {
-        let len = usize::try_from(len)
-            .ok()
-            .filter(|&len| len <= proto::PATH_MAX)
-            .ok_or(Error::BadRequest)?;
-        String::from_utf8(self.take(offset, len)?).map_err(|_| Error::InvalidPath)
-    }
-
-    fn node(&self, handle: u64) -> Result<NodeId, Error> {
-        self.handles
-            .get(handle as usize)
-            .copied()
-            .flatten()
-            .ok_or(Error::BadHandle)
-    }
+    core::str::from_utf8(bytes)
+        .map(String::from)
+        .map_err(|_| Error::InvalidPath)
 }
 
 impl Server {
-    fn handle(&mut self, request: Received) -> Outcome {
-        let [op, a, b, c] = request.words;
-        let badge = request.badge;
-        let connect = badge == 0 || badge & proto::CONNECT_BADGE != 0;
-        if connect && op == proto::CONNECT {
-            let grant = (badge & !proto::CONNECT_BADGE) as usize;
-            return self.connect(grant, request.cap);
-        }
-        // Only a connect takes a capability; anything else sent along is
-        // dropped rather than kept.
-        if let Some(cap) = request.cap {
-            let _ = cap_delete(cap);
-        }
-        if connect {
-            return failure(Error::BadRequest);
-        }
-        match self.session_request(badge, op, [a, b, c]) {
-            Ok(outcome) => outcome,
-            Err(error) => failure(error),
+    fn stat(&self, node: NodeId) -> Stat {
+        let stat = self.fs.stat(node);
+        Stat {
+            kind: match stat.kind {
+                NodeKind::File => Kind::File,
+                NodeKind::Directory => Kind::Directory,
+            } as u32,
+            mode: stat.mode,
+            size: stat.size,
+            inode: node as u64 + 1,
+            links: stat.links as u64,
+            modified: stat.modified,
         }
     }
 
-    fn connect(&mut self, grant: usize, area: Option<CapId>) -> Outcome {
-        let Some(memory) = area else {
-            return failure(Error::NoSession);
-        };
-        let refuse = |error| {
-            let _ = cap_delete(memory);
-            failure(error)
-        };
-        let Some(&root) = self.grants.get(grant) else {
-            return refuse(Error::NoSession);
-        };
-        if memory_size(memory) != Ok(proto::AREA_PAGES) {
-            return refuse(Error::NoSession);
+    fn handle(&mut self, buffer: &mut MessageBuffer, request: Received) -> Answer {
+        if request.closed {
+            if let Some(open) = self.open.remove(&request.badge) {
+                self.fs.close(open.node);
+            }
+            return Answer::Later;
         }
-        if self.sessions.len() >= MAX_SESSIONS {
-            return refuse(Error::NoSpace);
+        self.fs.now = now();
+        match self.request(buffer, &request) {
+            Ok(answer) => answer,
+            Err(error) => Answer::status(error as u64),
         }
-        let id = self.next_session;
-        let address = AREA_BASE + id * AREA_STRIDE;
-        if map(memory, address, MAP_WRITE).is_err() {
-            return refuse(Error::NoSession);
-        }
-        let Ok(session_cap) = cap_derive(self.endpoint, Rights::SEND | Rights::GRANT, id) else {
-            let _ = cap_delete(memory);
-            return failure(Error::NoSpace);
-        };
-        self.next_session += 1;
-        self.fs.reopen(root);
-        let session = Session {
-            root,
-            area: address,
-            memory,
-            handles: Vec::new(),
-        };
-        self.sessions.insert(id, session);
-        ([proto::OK, 0, 0, 0], Some(session_cap))
     }
 
-    fn session_request(&mut self, id: u64, op: u64, [a, b, c]: [u64; 3]) -> Result<Outcome, Error> {
-        let session = self.sessions.get_mut(&id).ok_or(Error::NoSession)?;
-        let fs = &mut self.fs;
-        let root = session.root;
-        Ok(match op {
-            proto::OPEN => {
-                let path = session.path(0, a)?;
-                let flags = OpenFlags {
-                    create: b & proto::CREATE != 0,
-                    exclusive: b & proto::EXCLUSIVE != 0,
-                    truncate: b & proto::TRUNCATE_ON_OPEN != 0,
-                    directory: b & proto::DIRECTORY != 0,
-                };
-                let slot = match session.handles.iter().position(Option::is_none) {
-                    Some(slot) => slot,
-                    None if session.handles.len() < HANDLES_PER_SESSION => {
-                        session.handles.push(None);
-                        session.handles.len() - 1
-                    }
-                    None => return Err(Error::NoSpace),
-                };
-                session.handles[slot] = Some(fs.open(root, &path, flags).map_err(fs_error)?);
-                success([slot as u64, 0, 0])
-            }
-            proto::CLOSE => {
-                let node = session.node(a)?;
-                session.handles[a as usize] = None;
-                fs.close(node);
-                success([0; 3])
-            }
+    fn request(&mut self, buffer: &mut MessageBuffer, request: &Received) -> Outcome {
+        let [op, a, b, _] = request.words;
+        let open = self.open.get_mut(&request.badge).ok_or(Error::BadRequest)?;
+        let node = open.node;
+        let data = &buffer.data()[..request.length];
+        match op {
             proto::READ => {
-                let node = session.node(a)?;
-                let len = usize::try_from(c)
-                    .ok()
-                    .filter(|&len| len <= proto::AREA_SIZE)
-                    .ok_or(Error::BadRequest)?;
-                let mut bytes = buffer(len)?;
-                let n = fs.read(node, b, &mut bytes).map_err(fs_error)?;
-                session.put(&bytes[..n]);
-                success([n as u64, 0, 0])
+                if open.flags & proto::READ_ACCESS == 0 {
+                    return Err(Error::NotPermitted);
+                }
+                let want = (a as usize).min(proto::IO_MAX);
+                let n = self
+                    .fs
+                    .read(node, open.position, &mut buffer.data_mut()[..want])
+                    .map_err(fs_error)?;
+                open.position += n as u64;
+                with_data(n)
             }
             proto::WRITE => {
-                let node = session.node(a)?;
-                let bytes = session.take(0, usize::try_from(c).map_err(|_| Error::BadRequest)?)?;
-                success([fs.write(node, b, &bytes).map_err(fs_error)? as u64, 0, 0])
+                if open.flags & proto::WRITE_ACCESS == 0 {
+                    return Err(Error::NotPermitted);
+                }
+                if open.flags & proto::APPEND != 0 {
+                    open.position = self.fs.stat(node).size;
+                }
+                let n = self.fs.write(node, open.position, data).map_err(fs_error)?;
+                open.position += n as u64;
+                done([n as u64, 0, 0])
+            }
+            proto::SEEK => {
+                let base = match b {
+                    proto::SEEK_SET => 0,
+                    proto::SEEK_CUR => open.position as i64,
+                    proto::SEEK_END => self.fs.stat(node).size as i64,
+                    _ => return Err(Error::BadRequest),
+                };
+                let position = base
+                    .checked_add(a as i64)
+                    .filter(|&p| p >= 0)
+                    .ok_or(Error::BadRequest)?;
+                open.position = position as u64;
+                done([position as u64, 0, 0])
             }
             proto::STAT => {
-                let stat = fs.stat(session.node(a)?);
-                let kind = match stat.kind {
-                    Kind::File => proto::FILE,
-                    Kind::Directory => proto::DIR,
-                };
-                success([kind, stat.size, 0])
-            }
-            proto::READ_DIR => {
-                let index = usize::try_from(b).map_err(|_| Error::BadRequest)?;
-                match fs.read_dir(session.node(a)?, index).map_err(fs_error)? {
-                    Some((name, kind)) => {
-                        session.put(name.as_bytes());
-                        let kind = if kind == Kind::File {
-                            proto::FILE
-                        } else {
-                            proto::DIR
-                        };
-                        success([1, kind, name.len() as u64])
-                    }
-                    None => success([0, 0, 0]),
-                }
-            }
-            proto::MKDIR => {
-                fs.mkdir(root, &session.path(0, a)?).map_err(fs_error)?;
-                success([0; 3])
-            }
-            proto::UNLINK => {
-                fs.unlink(root, &session.path(0, a)?).map_err(fs_error)?;
-                success([0; 3])
-            }
-            proto::RENAME => {
-                let from = session.path(0, a)?;
-                let to = session.path(from.len(), b)?;
-                fs.rename(root, &from, &to).map_err(fs_error)?;
-                success([0; 3])
+                let stat = self.stat(node).to_bytes();
+                buffer.data_mut()[..Stat::SIZE].copy_from_slice(&stat);
+                with_data(Stat::SIZE)
             }
             proto::TRUNCATE => {
-                fs.truncate(session.node(a)?, b).map_err(fs_error)?;
-                success([0; 3])
-            }
-            proto::SHARE => {
-                let directory = OpenFlags {
-                    directory: true,
-                    ..OpenFlags::default()
-                };
-                let node = fs
-                    .open(root, &session.path(0, a)?, directory)
-                    .map_err(fs_error)?;
-                let index = self.grants.len() as u64;
-                let badge = proto::CONNECT_BADGE | index;
-                let Ok(connect) = cap_derive(self.endpoint, Rights::SEND | Rights::GRANT, badge)
-                else {
-                    fs.close(node);
-                    return Err(Error::NoSpace);
-                };
-                // The grant keeps the directory open for as long as the
-                // server runs.
-                self.grants.push(node);
-                ([proto::OK, 0, 0, 0], Some(connect))
-            }
-            proto::DISCONNECT => {
-                let session = self.sessions.remove(&id).expect("looked up above");
-                for node in session.handles.into_iter().flatten() {
-                    self.fs.close(node);
+                if open.flags & proto::WRITE_ACCESS == 0 {
+                    return Err(Error::NotPermitted);
                 }
-                self.fs.close(session.root);
-                let _ = unmap(session.area);
-                let _ = cap_delete(session.memory);
-                success([0; 3])
+                self.fs.truncate(node, a).map_err(fs_error)?;
+                done([0; 3])
             }
-            _ => return Err(Error::BadRequest),
+            proto::GET_FLAGS => done([open.flags, 0, 0]),
+            proto::SET_FLAGS => {
+                let changeable = proto::APPEND | proto::NONBLOCK;
+                open.flags = (open.flags & !changeable) | (a & changeable);
+                done([0; 3])
+            }
+            proto::CHMOD => {
+                self.fs.set_mode(node, a as u32);
+                done([0; 3])
+            }
+            proto::SET_TIME => {
+                self.fs.set_modified(node, a);
+                done([0; 3])
+            }
+            proto::READ_DIR => self.read_dir(buffer, node, a),
+            proto::OPEN => {
+                let path = text(data)?;
+                self.open_file(node, &path, a, b as u32)
+            }
+            proto::MKDIR => {
+                let path = text(data)?;
+                let dir = self.fs.mkdir(node, &path).map_err(fs_error)?;
+                self.fs.set_mode(dir, a as u32);
+                done([0; 3])
+            }
+            proto::UNLINK => {
+                let path = text(data)?;
+                let target = self.fs.lookup(node, &path).map_err(fs_error)?;
+                match (self.fs.stat(target).kind, a != 0) {
+                    (NodeKind::Directory, false) => return Err(Error::IsDirectory),
+                    (NodeKind::File, true) => return Err(Error::NotDirectory),
+                    _ => {}
+                }
+                self.fs.unlink(node, &path).map_err(fs_error)?;
+                done([0; 3])
+            }
+            proto::RENAME | proto::LINK => {
+                let (from, to) = proto::split_paths(data).ok_or(Error::BadRequest)?;
+                let (from, to) = (text(from)?, text(to)?);
+                if op == proto::RENAME {
+                    self.fs.rename(node, &from, &to)
+                } else {
+                    self.fs.link(node, &from, &to)
+                }
+                .map_err(fs_error)?;
+                done([0; 3])
+            }
+            proto::STAT_PATH => {
+                let path = text(data)?;
+                let target = self.fs.lookup(node, &path).map_err(fs_error)?;
+                let stat = self.stat(target).to_bytes();
+                buffer.data_mut()[..Stat::SIZE].copy_from_slice(&stat);
+                with_data(Stat::SIZE)
+            }
+            _ => Err(Error::NotSupported),
+        }
+    }
+
+    /// Packs as many entries from `index` on as fit one message.
+    fn read_dir(&mut self, buffer: &mut MessageBuffer, node: NodeId, index: u64) -> Outcome {
+        if self.fs.stat(node).kind != NodeKind::Directory {
+            return Err(Error::NotDirectory);
+        }
+        let mut length = 0;
+        let mut index = index as usize;
+        while let Some((name, _)) = self.fs.read_dir(node, index).map_err(fs_error)? {
+            let child = self.fs.lookup(node, name).map_err(fs_error)?;
+            let stat = self.stat(child);
+            let entry = DirEntry {
+                inode: stat.inode,
+                kind: stat.kind as u8,
+                name_len: name.len().min(255) as u8,
+            };
+            let size = DirEntry::SIZE + entry.name_len as usize;
+            if length + size > proto::IO_MAX {
+                break;
+            }
+            let out = &mut buffer.data_mut()[length..length + size];
+            out[..DirEntry::SIZE].copy_from_slice(&entry.to_bytes());
+            out[DirEntry::SIZE..].copy_from_slice(&name.as_bytes()[..entry.name_len as usize]);
+            length += size;
+            index += 1;
+        }
+        Ok(Answer::Reply {
+            words: [proto::OK, index as u64, 0, 0],
+            cap: None,
+            length,
+        })
+    }
+
+    fn open_file(&mut self, base: NodeId, path: &str, flags: u64, mode: u32) -> Outcome {
+        if self.open.len() >= MAX_OPEN {
+            return Err(Error::NoSpace);
+        }
+        let node = self
+            .fs
+            .open(
+                base,
+                path,
+                OpenFlags {
+                    create: flags & proto::CREATE != 0,
+                    exclusive: flags & proto::EXCLUSIVE != 0,
+                    truncate: flags & proto::TRUNCATE_ON_OPEN != 0,
+                    directory: flags & proto::DIRECTORY != 0,
+                    mode,
+                },
+            )
+            .map_err(fs_error)?;
+        if self.fs.stat(node).kind == NodeKind::Directory && flags & proto::WRITE_ACCESS != 0 {
+            self.fs.close(node);
+            return Err(Error::IsDirectory);
+        }
+        let badge = self.next_badge;
+        let Ok(cap) = cap_derive(self.endpoint, Rights::SEND | Rights::GRANT, badge) else {
+            self.fs.close(node);
+            return Err(Error::NoSpace);
+        };
+        self.next_badge += 1;
+        let keep = proto::READ_ACCESS | proto::WRITE_ACCESS | proto::APPEND | proto::NONBLOCK;
+        self.open.insert(
+            badge,
+            Open {
+                node,
+                position: 0,
+                flags: flags & keep,
+            },
+        );
+        Ok(Answer::Reply {
+            words: [proto::OK, 0, 0, 0],
+            cap: Some(cap),
+            length: 0,
         })
     }
 }
@@ -320,36 +316,40 @@ extern "C" fn _start(_arg: u64, endpoint: u64, console: u64) -> ! {
     let Some(endpoint) = CapId::from_raw(endpoint) else {
         exit(1)
     };
-    let console = CapId::from_raw(console);
-    let mut server = Server {
-        fs: Tmpfs::new(),
-        endpoint,
-        sessions: BTreeMap::new(),
-        grants: vec![Tmpfs::ROOT],
-        next_session: 1,
+    let Ok(mut buffer) = MessageBuffer::install(MESSAGE_BUFFER) else {
+        exit(2)
     };
-    if let Some(console) = console {
+    let mut fs = Tmpfs::new();
+    fs.now = now();
+    // The root directory is open under badge 1 from the start.
+    let root = fs
+        .open(
+            Tmpfs::ROOT,
+            "",
+            OpenFlags {
+                directory: true,
+                ..OpenFlags::default()
+            },
+        )
+        .unwrap_or_else(|_| exit(3));
+    let mut server = Server {
+        fs,
+        endpoint,
+        open: BTreeMap::new(),
+        next_badge: ROOT_BADGE + 1,
+    };
+    server.open.insert(
+        ROOT_BADGE,
+        Open {
+            node: root,
+            position: 0,
+            flags: proto::READ_ACCESS,
+        },
+    );
+    if let Some(console) = CapId::from_raw(console) {
         let _ = println!(console, "serving an empty file system");
     }
-    let mut request = recv(endpoint);
-    loop {
-        let (words, cap) = match request {
-            Ok(request) => server.handle(request),
-            Err(_) => {
-                // The caller is gone or the endpoint went away; wait for
-                // the next one.
-                request = recv(endpoint);
-                continue;
-            }
-        };
-        request = reply_recv(
-            endpoint,
-            words,
-            cap.map(|cap| (cap, Rights::SEND | Rights::GRANT)),
-        );
-        // The copy sent with the reply belongs to the client now.
-        if let Some(cap) = cap {
-            let _ = cap_delete(cap);
-        }
-    }
+    serve(endpoint, &mut buffer, |buffer, request| {
+        server.handle(buffer, request)
+    })
 }

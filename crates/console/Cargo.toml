@@ -14,4 +14,3 @@ bench = false
 jarvis-user = { path = "../user", features = ["heap"] }
 jarvis-proto = { path = "../proto" }
 jarvis-tty = { path = "../tty" }
-jarvis-kcore.workspace = true

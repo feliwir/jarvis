@@ -5,10 +5,10 @@
 //! the kernel. See [`jarvis_abi::syscall`] for what each call does.
 #![no_std]
 
-pub mod fs;
+pub mod file;
 #[cfg(all(feature = "heap", target_os = "none"))]
 pub mod heap;
-pub mod tty;
+pub mod server;
 
 use core::fmt;
 

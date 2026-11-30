@@ -43,6 +43,12 @@ pub enum Error {
 pub struct Stat {
     pub kind: Kind,
     pub size: u64,
+    /// Permission bits.
+    pub mode: u32,
+    /// Names leading to the node (for a directory, 1).
+    pub links: u32,
+    /// [`Tmpfs::now`] at the last change of content.
+    pub modified: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -55,7 +61,13 @@ pub struct OpenFlags {
     pub truncate: bool,
     /// Fail unless it is a directory.
     pub directory: bool,
+    /// Permission bits of a file this creates.
+    pub mode: u32,
 }
+
+/// Permission bits of new files and directories unless said otherwise.
+pub const DEFAULT_FILE_MODE: u32 = 0o644;
+pub const DEFAULT_DIR_MODE: u32 = 0o755;
 
 enum Content {
     File(Vec<u8>),
@@ -71,11 +83,16 @@ struct Node {
     links: u32,
     /// Handles open on it. A node with no links stays while it is open.
     opens: u32,
+    mode: u32,
+    modified: u64,
 }
 
 pub struct Tmpfs {
     nodes: Vec<Option<Node>>,
     free: Vec<NodeId>,
+    /// The time to record for changes, in seconds; the owner keeps it
+    /// current.
+    pub now: u64,
 }
 
 impl Default for Tmpfs {
@@ -110,10 +127,13 @@ impl Tmpfs {
             // Nothing can unlink the root; it counts as linked once.
             links: 1,
             opens: 0,
+            mode: DEFAULT_DIR_MODE,
+            modified: 0,
         };
         Self {
             nodes: alloc::vec![Some(root)],
             free: Vec::new(),
+            now: 0,
         }
     }
 
@@ -139,11 +159,13 @@ impl Tmpfs {
         }
     }
 
-    fn add(&mut self, content: Content) -> NodeId {
+    fn add(&mut self, content: Content, mode: u32) -> NodeId {
         let node = Node {
             content,
             links: 1,
             opens: 0,
+            mode,
+            modified: self.now,
         };
         match self.free.pop() {
             Some(id) => {
@@ -198,17 +220,21 @@ impl Tmpfs {
             Ok(id) => id,
             Err(Error::NotFound) if flags.create && !flags.directory => {
                 let (parent, name) = self.parent(base, path)?;
-                let id = self.add(Content::File(Vec::new()));
+                let id = self.add(Content::File(Vec::new()), flags.mode & 0o7777);
                 self.entries_mut(parent)?.insert(name.to_string(), id);
                 id
             }
             Err(error) => return Err(error),
         };
+        let now = self.now;
         let node = self.node_mut(id);
         match &mut node.content {
             Content::Directory { .. } if flags.truncate => return Err(Error::IsDirectory),
             Content::File(_) if flags.directory => return Err(Error::NotDirectory),
-            Content::File(data) if flags.truncate => data.clear(),
+            Content::File(data) if flags.truncate => {
+                data.clear();
+                node.modified = now;
+            }
             _ => {}
         }
         node.opens += 1;
@@ -227,16 +253,26 @@ impl Tmpfs {
     }
 
     pub fn stat(&self, id: NodeId) -> Stat {
-        match &self.node(id).content {
-            Content::File(data) => Stat {
-                kind: Kind::File,
-                size: data.len() as u64,
-            },
-            Content::Directory { entries, .. } => Stat {
-                kind: Kind::Directory,
-                size: entries.len() as u64,
-            },
+        let node = self.node(id);
+        let (kind, size) = match &node.content {
+            Content::File(data) => (Kind::File, data.len() as u64),
+            Content::Directory { entries, .. } => (Kind::Directory, entries.len() as u64),
+        };
+        Stat {
+            kind,
+            size,
+            mode: node.mode,
+            links: node.links,
+            modified: node.modified,
         }
+    }
+
+    pub fn set_mode(&mut self, id: NodeId, mode: u32) {
+        self.node_mut(id).mode = mode & 0o7777;
+    }
+
+    pub fn set_modified(&mut self, id: NodeId, seconds: u64) {
+        self.node_mut(id).modified = seconds;
     }
 
     /// Copies from `offset` into `buffer`. Returns how much; 0 at the end.
@@ -254,7 +290,9 @@ impl Tmpfs {
 
     /// Writes `bytes` at `offset`, filling any gap with zeros.
     pub fn write(&mut self, id: NodeId, offset: u64, bytes: &[u8]) -> Result<usize, Error> {
-        let Content::File(data) = &mut self.node_mut(id).content else {
+        let now = self.now;
+        let node = self.node_mut(id);
+        let Content::File(data) = &mut node.content else {
             return Err(Error::IsDirectory);
         };
         let start = usize::try_from(offset).map_err(|_| Error::TooLarge)?;
@@ -268,11 +306,15 @@ impl Tmpfs {
             data.resize(end, 0);
         }
         data[start..end].copy_from_slice(bytes);
+        node.modified = now;
         Ok(bytes.len())
     }
 
     pub fn truncate(&mut self, id: NodeId, size: u64) -> Result<(), Error> {
-        let Content::File(data) = &mut self.node_mut(id).content else {
+        let now = self.now;
+        let node = self.node_mut(id);
+        node.modified = now;
+        let Content::File(data) = &mut node.content else {
             return Err(Error::IsDirectory);
         };
         let size = usize::try_from(size)
@@ -298,10 +340,13 @@ impl Tmpfs {
         if self.entries(parent)?.contains_key(name) {
             return Err(Error::Exists);
         }
-        let id = self.add(Content::Directory {
-            entries: BTreeMap::new(),
-            parent,
-        });
+        let id = self.add(
+            Content::Directory {
+                entries: BTreeMap::new(),
+                parent,
+            },
+            DEFAULT_DIR_MODE,
+        );
         self.entries_mut(parent)?.insert(name.to_string(), id);
         Ok(id)
     }
@@ -318,6 +363,21 @@ impl Tmpfs {
         self.entries_mut(parent)?.remove(name);
         self.node_mut(id).links -= 1;
         self.release_if_unused(id);
+        Ok(())
+    }
+
+    /// Makes `to` a second name for the file at `from`.
+    pub fn link(&mut self, base: NodeId, from: &str, to: &str) -> Result<(), Error> {
+        let id = self.lookup(base, from)?;
+        if self.stat(id).kind == Kind::Directory {
+            return Err(Error::IsDirectory);
+        }
+        let (parent, name) = self.parent(base, to)?;
+        if self.entries(parent)?.contains_key(name) {
+            return Err(Error::Exists);
+        }
+        self.entries_mut(parent)?.insert(name.to_string(), id);
+        self.node_mut(id).links += 1;
         Ok(())
     }
 
@@ -381,6 +441,7 @@ mod tests {
         exclusive: false,
         truncate: false,
         directory: false,
+        mode: DEFAULT_FILE_MODE,
     };
 
     fn read_all(fs: &Tmpfs, id: NodeId) -> Vec<u8> {
@@ -388,6 +449,28 @@ mod tests {
         let n = fs.read(id, 0, &mut buffer).unwrap();
         buffer.truncate(n);
         buffer
+    }
+
+    #[test]
+    fn links_modes_and_times() {
+        let mut fs = Tmpfs::new();
+        fs.now = 100;
+        let id = fs.open(ROOT, "a", CREATE).unwrap();
+        fs.close(id);
+        fs.link(ROOT, "a", "b").unwrap();
+        assert_eq!(fs.lookup(ROOT, "b"), Ok(id));
+        assert_eq!(fs.stat(id).links, 2);
+        assert_eq!(fs.stat(id).mode, DEFAULT_FILE_MODE);
+        assert_eq!(fs.link(ROOT, "a", "b"), Err(Error::Exists));
+        fs.unlink(ROOT, "a").unwrap();
+        assert_eq!(fs.stat(id).links, 1);
+        fs.now = 200;
+        fs.write(id, 0, b"x").unwrap();
+        assert_eq!(fs.stat(id).modified, 200);
+        fs.set_mode(id, 0o100755);
+        assert_eq!(fs.stat(id).mode, 0o755);
+        fs.mkdir(ROOT, "d").unwrap();
+        assert_eq!(fs.link(ROOT, "d", "e"), Err(Error::IsDirectory));
     }
 
     #[test]

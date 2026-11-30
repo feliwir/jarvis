@@ -13,7 +13,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 
 # The programs loaded alongside the kernel, built with the kernel's
 # profile. The kernel starts jarvis-init; the rest are for init to use.
-programs="jarvis-init jarvis-fs jarvis-console jarvis-demo"
+programs="jarvis-init jarvis-fs jarvis-console jarvis-pipe jarvis-demo"
 profile=$(basename "$(dirname "$kernel")")
 profile_flag=
 if [ "$profile" = release ]; then profile_flag=--release; fi

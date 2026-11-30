@@ -1,0 +1,336 @@
+//! The file protocol, spoken by every server that hands out files: the
+//! file system, the terminal and pipes.
+//!
+//! **Files are capabilities.** An open file is an endpoint capability
+//! badged by the server for that one open file. Whoever holds a copy can
+//! use it; copies share the file position and flags, like a Unix file
+//! descriptor shared after `fork`. Passing a file to another process means
+//! passing the capability. There is no close request: when the last copy
+//! is deleted, or its holders exit, the kernel tells the server (the
+//! endpoint watches badges) and the server forgets the file.
+//!
+//! **Calls.** The first word of a call is an operation, the next three are
+//! its arguments. Paths and file contents travel as message data. The
+//! reply's first word is [`OK`] or an [`Error`], the next three are
+//! results, and data comes back as message data.
+//!
+//! **Directories.** An open directory can open files below it ([`OPEN`])
+//! and change entries below it. Paths are relative to that directory and
+//! may not contain `..`, so a process given a directory cannot reach
+//! anything outside it. The C library resolves `..` itself before asking.
+
+/// Longest path, in bytes.
+pub const PATH_MAX: usize = 1024;
+/// Largest data a single read or write moves; a message's data limit.
+pub const IO_MAX: usize = 4096;
+
+// ---- operations on every file ----
+
+/// `[max length]` → `[bytes]`, data. 0 bytes means end of file (or of
+/// input). Blocks until data is there, unless the file is non-blocking
+/// ([`NONBLOCK`]); then fails with [`Error::WouldBlock`].
+pub const READ: u64 = 1;
+/// Data → `[bytes written]`. Writes everything unless the call fails.
+/// With [`APPEND`], writes at the end.
+pub const WRITE: u64 = 2;
+/// `[offset, whence]` → `[new position]`. Whence: [`SEEK_SET`],
+/// [`SEEK_CUR`], [`SEEK_END`]. Fails with [`Error::NotSeekable`] on pipes
+/// and terminals.
+pub const SEEK: u64 = 3;
+/// → data: a [`Stat`].
+pub const STAT: u64 = 4;
+/// `[size]`. Regular files only.
+pub const TRUNCATE: u64 = 5;
+/// → `[status flags]`: [`APPEND`] and [`NONBLOCK`], plus the access mode
+/// ([`READ_ACCESS`], [`WRITE_ACCESS`]).
+pub const GET_FLAGS: u64 = 6;
+/// `[status flags]`: only [`APPEND`] and [`NONBLOCK`] change.
+pub const SET_FLAGS: u64 = 7;
+/// `[mode]`: permission bits.
+pub const CHMOD: u64 = 8;
+/// `[modification time, seconds]`.
+pub const SET_TIME: u64 = 9;
+
+// ---- operations on directories ----
+
+/// `[index]` → `[next index]`, data: entries, each a [`DirEntry`] header
+/// followed by the name. No data means no more entries.
+pub const READ_DIR: u64 = 20;
+/// `[flags, mode]`, data: path → `[]`, capability: the open file.
+pub const OPEN: u64 = 21;
+/// `[mode]`, data: path.
+pub const MKDIR: u64 = 22;
+/// `[1 to remove a directory, 0 for anything else]`, data: path.
+pub const UNLINK: u64 = 23;
+/// Data: old path, NUL, new path. Replaces a file at the new path.
+pub const RENAME: u64 = 24;
+/// Data: existing path, NUL, new path. A second name for a file.
+pub const LINK: u64 = 25;
+/// Data: path → data: a [`Stat`], without opening.
+pub const STAT_PATH: u64 = 26;
+
+// ---- operations on terminals ----
+
+/// → `[mode bits]` ([`TTY_CANONICAL`], [`TTY_ECHO`]), `[rows]`,
+/// `[columns]`. Only terminals answer it, so it also tells whether a file
+/// is one.
+pub const TTY_GET: u64 = 40;
+/// `[mode bits]`.
+pub const TTY_SET: u64 = 41;
+/// `[process group]`: the group that Ctrl-C ends.
+pub const TTY_SET_GROUP: u64 = 42;
+
+// ---- operations on pipes ----
+
+/// On the pipe server's factory capability: → capability: the read end of
+/// a new pipe.
+pub const PIPE_CREATE: u64 = 60;
+/// On a pipe's read end: → capability: a write end for the same pipe.
+pub const PIPE_WRITER: u64 = 61;
+
+// ---- open flags ----
+
+pub const READ_ACCESS: u64 = 1 << 0;
+pub const WRITE_ACCESS: u64 = 1 << 1;
+/// Create a regular file if nothing is there.
+pub const CREATE: u64 = 1 << 2;
+/// With [`CREATE`]: fail if something is there.
+pub const EXCLUSIVE: u64 = 1 << 3;
+/// Cut a regular file to length 0.
+pub const TRUNCATE_ON_OPEN: u64 = 1 << 4;
+/// Fail unless it is a directory.
+pub const DIRECTORY: u64 = 1 << 5;
+/// Every write goes to the end.
+pub const APPEND: u64 = 1 << 6;
+/// Reads and writes fail with [`Error::WouldBlock`] instead of waiting.
+pub const NONBLOCK: u64 = 1 << 7;
+
+pub const SEEK_SET: u64 = 0;
+pub const SEEK_CUR: u64 = 1;
+pub const SEEK_END: u64 = 2;
+
+pub const TTY_CANONICAL: u64 = 1 << 0;
+pub const TTY_ECHO: u64 = 1 << 1;
+/// Ctrl-C ends the terminal's foreground process group.
+pub const TTY_SIGNALS: u64 = 1 << 2;
+
+/// What a file is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Kind {
+    File = 1,
+    Directory = 2,
+    Pipe = 3,
+    Terminal = 4,
+}
+
+impl Kind {
+    pub fn from_raw(raw: u32) -> Option<Self> {
+        [Self::File, Self::Directory, Self::Pipe, Self::Terminal]
+            .into_iter()
+            .find(|kind| *kind as u32 == raw)
+    }
+}
+
+/// What [`STAT`] answers, as message data.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct Stat {
+    /// A [`Kind`].
+    pub kind: u32,
+    /// Permission bits.
+    pub mode: u32,
+    pub size: u64,
+    /// Identifies the file within its server.
+    pub inode: u64,
+    /// Names leading to the file.
+    pub links: u64,
+    /// Seconds since 1970.
+    pub modified: u64,
+}
+
+impl Stat {
+    pub const SIZE: usize = size_of::<Self>();
+
+    pub fn to_bytes(self) -> [u8; Self::SIZE] {
+        let mut bytes = [0; Self::SIZE];
+        let fields = [
+            self.kind as u64 | (self.mode as u64) << 32,
+            self.size,
+            self.inode,
+            self.links,
+            self.modified,
+        ];
+        for (chunk, field) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(fields) {
+            chunk.copy_from_slice(&field.to_le_bytes());
+        }
+        bytes
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let bytes = bytes.get(..Self::SIZE)?;
+        let field = |i: usize| u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap());
+        Some(Self {
+            kind: field(0) as u32,
+            mode: (field(0) >> 32) as u32,
+            size: field(1),
+            inode: field(2),
+            links: field(3),
+            modified: field(4),
+        })
+    }
+}
+
+/// The header of one [`READ_DIR`] entry; the name follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirEntry {
+    pub inode: u64,
+    /// A [`Kind`].
+    pub kind: u8,
+    pub name_len: u8,
+}
+
+impl DirEntry {
+    pub const SIZE: usize = 10;
+
+    pub fn to_bytes(self) -> [u8; Self::SIZE] {
+        let mut bytes = [0; Self::SIZE];
+        bytes[..8].copy_from_slice(&self.inode.to_le_bytes());
+        bytes[8] = self.kind;
+        bytes[9] = self.name_len;
+        bytes
+    }
+
+    /// Splits the first entry off `data`: header, name, rest.
+    pub fn parse(data: &[u8]) -> Option<(Self, &[u8], &[u8])> {
+        let header = data.get(..Self::SIZE)?;
+        let entry = Self {
+            inode: u64::from_le_bytes(header[..8].try_into().unwrap()),
+            kind: header[8],
+            name_len: header[9],
+        };
+        let rest = &data[Self::SIZE..];
+        let len = entry.name_len as usize;
+        Some((entry, rest.get(..len)?, &rest[len..]))
+    }
+}
+
+/// Reply status of a successful call.
+pub const OK: u64 = 0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u64)]
+pub enum Error {
+    /// Unknown operation, or arguments that make no sense.
+    BadRequest = 1,
+    NotFound = 2,
+    Exists = 3,
+    NotDirectory = 4,
+    IsDirectory = 5,
+    NotEmpty = 6,
+    /// Empty, too long, or with `..`.
+    InvalidPath = 7,
+    TooLarge = 8,
+    /// Would move a directory into itself, or remove the root.
+    Busy = 9,
+    /// The server is out of memory or room for more open files.
+    NoSpace = 10,
+    /// The file was not opened for this kind of access.
+    NotPermitted = 11,
+    /// The file is a pipe or terminal.
+    NotSeekable = 12,
+    /// The operation does not apply to this kind of file.
+    NotSupported = 13,
+    /// Non-blocking, and the call would have to wait.
+    WouldBlock = 14,
+    /// Writing to a pipe nobody can read any more.
+    BrokenPipe = 15,
+    /// Rename or link between different directories' servers.
+    CrossDevice = 16,
+}
+
+impl Error {
+    const ALL: [Self; 16] = [
+        Self::BadRequest,
+        Self::NotFound,
+        Self::Exists,
+        Self::NotDirectory,
+        Self::IsDirectory,
+        Self::NotEmpty,
+        Self::InvalidPath,
+        Self::TooLarge,
+        Self::Busy,
+        Self::NoSpace,
+        Self::NotPermitted,
+        Self::NotSeekable,
+        Self::NotSupported,
+        Self::WouldBlock,
+        Self::BrokenPipe,
+        Self::CrossDevice,
+    ];
+
+    /// Interprets a reply's status word. Unknown codes read as
+    /// [`BadRequest`](Self::BadRequest).
+    pub fn check(status: u64) -> Result<(), Self> {
+        if status == OK {
+            return Ok(());
+        }
+        Err(Self::ALL
+            .into_iter()
+            .find(|error| *error as u64 == status)
+            .unwrap_or(Self::BadRequest))
+    }
+}
+
+/// Splits `old NUL new`, as [`RENAME`] and [`LINK`] carry them.
+pub fn split_paths(data: &[u8]) -> Option<(&[u8], &[u8])> {
+    let nul = data.iter().position(|&b| b == 0)?;
+    Some((&data[..nul], &data[nul + 1..]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stat_round_trips() {
+        let stat = Stat {
+            kind: Kind::Directory as u32,
+            mode: 0o755,
+            size: 3,
+            inode: 9,
+            links: 2,
+            modified: 1_700_000_000,
+        };
+        assert_eq!(Stat::from_bytes(&stat.to_bytes()), Some(stat));
+        assert_eq!(Stat::from_bytes(&[0; 8]), None);
+    }
+
+    #[test]
+    fn dir_entries_parse() {
+        let mut data = alloc_free_buffer();
+        let header = DirEntry {
+            inode: 5,
+            kind: Kind::File as u8,
+            name_len: 3,
+        };
+        data[..DirEntry::SIZE].copy_from_slice(&header.to_bytes());
+        data[DirEntry::SIZE..DirEntry::SIZE + 3].copy_from_slice(b"abc");
+        let (entry, name, rest) = DirEntry::parse(&data[..DirEntry::SIZE + 4]).unwrap();
+        assert_eq!((entry, name, rest.len()), (header, &b"abc"[..], 1));
+        assert!(DirEntry::parse(&data[..DirEntry::SIZE + 2]).is_none());
+    }
+
+    fn alloc_free_buffer() -> [u8; 32] {
+        [0; 32]
+    }
+
+    #[test]
+    fn errors_and_paths() {
+        assert_eq!(Error::check(OK), Ok(()));
+        assert_eq!(Error::check(15), Err(Error::BrokenPipe));
+        assert_eq!(Error::check(999), Err(Error::BadRequest));
+        assert_eq!(split_paths(b"a/b\0c"), Some((&b"a/b"[..], &b"c"[..])));
+        assert_eq!(split_paths(b"ab"), None);
+    }
+}

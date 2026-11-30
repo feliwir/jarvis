@@ -33,6 +33,7 @@ mod role {
     pub const FS_CLIENT: u64 = 11;
     pub const MESSENGER: u64 = 12;
     pub const BLOCKER: u64 = 13;
+    pub const PIPE_CLIENT: u64 = 14;
 }
 
 const PAGE: u64 = 4096;
@@ -71,6 +72,7 @@ extern "C" fn _start(arg: u64, first: u64, second: u64) -> ! {
         role::FS_CLIENT => "fs-client",
         role::MESSENGER => "messenger",
         role::BLOCKER => "blocker",
+        role::PIPE_CLIENT => "pipe-client",
         _ => "intruder",
     };
     check(set_name(name).is_ok(), 99);
@@ -86,6 +88,7 @@ extern "C" fn _start(arg: u64, first: u64, second: u64) -> ! {
         role::FS_CLIENT => fs_client(first, second),
         role::MESSENGER => messenger(first),
         role::BLOCKER => blocker(first),
+        role::PIPE_CLIENT => pipe_client(first, detail),
         role::SIGNALLER => {
             let Some(notification) = first else { exit(1) };
             check(jarvis_user::signal(notification).is_ok(), 2);
@@ -538,40 +541,65 @@ fn pipe_pattern(position: u64) -> u8 {
 
 /// Holds a connect capability for one directory and a console. Works in
 /// that directory and checks it can reach nothing outside it.
-fn fs_client(connect: Option<CapId>, console: Option<CapId>) {
-    use jarvis_user::fs::{CREATE, Error, FsError, Session, TRUNCATE_ON_OPEN};
-    let (Some(connect), Some(console)) = (connect, console) else {
+fn fs_client(home: Option<CapId>, console: Option<CapId>) {
+    use jarvis_user::file::{
+        CREATE, Error, File, FileError, READ_ACCESS, TRUNCATE_ON_OPEN, WRITE_ACCESS,
+    };
+    let (Some(home), Some(console)) = (home, console) else {
         exit(1)
     };
-    let Ok(session) = Session::connect(connect, 0x5000_0000) else {
-        exit(2)
-    };
-    let note = expect_fs(session.open("note", CREATE | TRUNCATE_ON_OPEN), 3);
+    let home = File::from_cap(home);
+    let mut buffer = expect(jarvis_user::MessageBuffer::install(MESSAGE_BUFFER), 2);
+    let flags = CREATE | TRUNCATE_ON_OPEN | WRITE_ACCESS;
+    let note = expect_file(home.open(&mut buffer, "note", flags, 0o644), 3);
     check(
-        session
-            .write(note, 0, b"written by a confined child")
+        note.write(&mut buffer, b"written by a confined child")
             .is_ok(),
         4,
     );
-    check(session.close(note).is_ok(), 5);
-    check(session.mkdir("docs").is_ok(), 6);
+    note.close();
+    check(home.mkdir(&mut buffer, "docs", 0o755).is_ok(), 6);
     // What lies outside the shared directory cannot be named.
-    let not_found = Err(Error::Fs(FsError::NotFound));
-    check(session.open("etc/greeting", 0) == not_found, 7);
-    check(session.open("/etc/greeting", 0) == not_found, 8);
+    let not_found = Err(Error::File(FileError::NotFound));
     check(
-        session.open("../etc/greeting", 0) == Err(Error::Fs(FsError::InvalidPath)),
+        home.open(&mut buffer, "etc/greeting", READ_ACCESS, 0) == not_found,
+        7,
+    );
+    check(
+        home.open(&mut buffer, "/etc/greeting", READ_ACCESS, 0) == not_found,
+        8,
+    );
+    check(
+        home.open(&mut buffer, "../etc/greeting", READ_ACCESS, 0)
+            == Err(Error::File(FileError::InvalidPath)),
         9,
     );
     check(
         println!(console, "wrote a note in the only directory it can see").is_ok(),
         10,
     );
-    check(session.disconnect().is_ok(), 11);
 }
 
-fn expect_fs<T>(result: Result<T, jarvis_user::fs::Error>, code: u64) -> T {
+fn expect_file<T>(result: Result<T, jarvis_user::file::Error>, code: u64) -> T {
     result.unwrap_or_else(|_| exit(code))
+}
+
+/// Writes `total` bytes of a pattern into a pipe, then exits; the reader
+/// sees the end of the data once this process is gone.
+fn pipe_client(writer: Option<CapId>, total: u64) {
+    let Some(writer) = writer else { exit(1) };
+    let writer = jarvis_user::file::File::from_cap(writer);
+    let mut buffer = expect(jarvis_user::MessageBuffer::install(MESSAGE_BUFFER), 2);
+    let mut chunk = [0u8; 3000];
+    let mut written = 0u64;
+    while written < total {
+        let n = (total - written).min(chunk.len() as u64) as usize;
+        for (i, byte) in chunk[..n].iter_mut().enumerate() {
+            *byte = (((written + i as u64) * 13) % 256) as u8;
+        }
+        check(writer.write(&mut buffer, &chunk[..n]).is_ok(), 3);
+        written += n as u64;
+    }
 }
 
 // ---- messenger and blocker: data in messages, saved replies, kill ----
