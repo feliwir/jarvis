@@ -510,6 +510,11 @@ fn wait_with(process: CapId, poll: bool) -> Result<Exit, SysError> {
     })
 }
 
+/// Gives `frames` of this process's memory budget to `process`.
+pub fn budget_give(process: CapId, frames: u64) -> Result<(), SysError> {
+    call(syscall::BUDGET_GIVE, [process.to_raw(), frames, 0, 0, 0, 0]).map(drop)
+}
+
 /// Ends a process; whoever waits for it sees [`Exit::Killed`] with `code`.
 pub fn kill(process: CapId, code: u64) -> Result<(), SysError> {
     call(syscall::KILL, [process.to_raw(), code, 0, 0, 0, 0]).map(drop)

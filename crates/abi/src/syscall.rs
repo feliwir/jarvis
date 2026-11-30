@@ -225,6 +225,11 @@ pub const DEVICE_MEMORY: u64 = 40;
 /// long as the memory object lives.
 pub const MEMORY_PHYSICAL: u64 = 41;
 
+/// Move part of the caller's memory budget to another process. Arguments:
+/// process ([`Rights::WRITE`]), frames. Fails with
+/// [`SysError::OutOfMemory`] if the caller has fewer to spare.
+pub const BUDGET_GIVE: u64 = 42;
+
 /// End another process. Arguments: process ([`Rights::WRITE`]), a code
 /// that [`WAIT`] reports with [`KILLED`].
 pub const KILL: u64 = 38;

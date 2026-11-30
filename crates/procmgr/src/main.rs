@@ -12,7 +12,8 @@
 //! 1 from the start and has no process capability here.
 //!
 //! Started by init with its endpoint (all rights) and a large memory
-//! budget, from which every process it starts gets [`CHILD_BUDGET`].
+//! budget, from which every process it starts gets [`CHILD_BUDGET`] or the
+//! amount its parent asked for.
 #![no_std]
 #![no_main]
 
@@ -39,6 +40,9 @@ const MESSAGE_BUFFER: u64 = 0x0000_0020_0000_0000;
 const SCRATCH: u64 = 0x0000_0040_0000_0000;
 /// Frames each process gets.
 const CHILD_BUDGET: u64 = 16384;
+/// Most pages one `GROW` gives, and in all to one process: 4 GiB.
+const MAX_GROW: u64 = 262_144;
+const MAX_GROWN: u64 = 1 << 20;
 /// Unix signal numbers the manager reports.
 const SIGKILL: u64 = 9;
 const SIGSEGV: u64 = 11;
@@ -80,6 +84,8 @@ struct Process {
     building: Option<Startup>,
     /// A saved `WAIT`: the reply and which child it waits for.
     waiting: Option<(CapId, i64)>,
+    /// Pages given beyond its start, through `GROW`.
+    grown: u64,
 }
 
 impl Process {
@@ -93,6 +99,7 @@ impl Process {
             startup: None,
             building: None,
             waiting: None,
+            grown: 0,
         }
     }
 }
@@ -202,7 +209,8 @@ impl Manager {
             }
             proto::SPAWN_START => {
                 let program = request.cap.ok_or(Error::BadRequest)?;
-                self.start(buffer, pid, program, a & proto::REPLACE != 0)
+                let budget = if b == 0 { CHILD_BUDGET } else { b };
+                self.start(buffer, pid, program, a & proto::REPLACE != 0, budget)
             }
             proto::SPAWN_EXITED => {
                 let pid = self.next_pid;
@@ -249,6 +257,17 @@ impl Manager {
             }
             proto::WAIT => self.wait(pid, a as i64, b),
             proto::KILL => self.kill(pid, a as i64, b),
+            proto::GROW => {
+                let process = self.process(pid);
+                let task = process.task.ok_or(Error::NotPermitted)?;
+                let pages = a.min(MAX_GROW);
+                if process.grown + pages > MAX_GROWN {
+                    return Err(Error::NoSpace);
+                }
+                jarvis_user::budget_give(task, pages).map_err(|_| Error::NoSpace)?;
+                self.process(pid).grown += pages;
+                done([pages, 0, 0])
+            }
             proto::PARENT => done([self.process(pid).parent, 0, 0]),
             proto::SET_GROUP => {
                 let target = if a == 0 { pid } else { a };
@@ -284,6 +303,7 @@ impl Manager {
         parent: Pid,
         program: CapId,
         replace: bool,
+        budget: u64,
     ) -> Outcome {
         let startup = self
             .process(parent)
@@ -304,7 +324,7 @@ impl Manager {
             buffer,
             File::from_cap(program),
             SCRATCH,
-            CHILD_BUDGET,
+            budget,
             pid | proto::STARTED,
             caps,
         );

@@ -129,6 +129,7 @@ pub fn startup() -> (Vec<*mut c_char>, Vec<*mut c_char>) {
         }
     }
     let _ = call(proto::STARTUP_DONE, [0; 3], &[], None);
+    STARTED_UP.store(true, Ordering::Relaxed);
     (argv, envp)
 }
 
@@ -186,8 +187,17 @@ fn start(
         call(proto::SPAWN_FILE, [file.slot, 0, 0], &[], Some(file.cap))?;
     }
     let flags = if replace { proto::REPLACE } else { 0 };
-    let reply = call(proto::SPAWN_START, [flags, 0, 0], &[], Some(program))?;
+    let reply = call(proto::SPAWN_START, [flags, memory_pages(env), 0], &[], Some(program))?;
     Ok(reply.words[1] as pid_t)
+}
+
+/// The memory the child asks for: `JARVIS_MEMORY_MB` in its environment,
+/// in pages; 0 for the process manager's default.
+fn memory_pages(env: &[&[u8]]) -> u64 {
+    env.iter()
+        .find_map(|entry| entry.strip_prefix(b"JARVIS_MEMORY_MB="))
+        .and_then(|value| core::str::from_utf8(value).ok()?.parse::<u64>().ok())
+        .map_or(0, |megabytes| megabytes.saturating_mul(256))
 }
 
 /// The files a child inherits: every descriptor not marked close-on-exec,
@@ -359,6 +369,19 @@ pub fn wait(pid: pid_t, no_hang: bool) -> Result<(pid_t, c_int)> {
         ((value & 0xff) << 8) as c_int
     };
     Ok((child as pid_t, status))
+}
+
+/// Whether the process manager can be asked for memory: only once the
+/// thread can send messages, after start-up.
+pub fn can_grow() -> bool {
+    STARTED_UP.load(Ordering::Relaxed)
+}
+
+static STARTED_UP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Asks the process manager for `pages` more pages of budget.
+pub fn grow(pages: u64) -> Result<()> {
+    call(proto::GROW, [pages, 0, 0], &[], None).map(drop)
 }
 
 /// A child that has already exited with `status`.

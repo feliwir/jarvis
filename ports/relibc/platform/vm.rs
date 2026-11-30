@@ -16,6 +16,8 @@ pub const PAGE: usize = 4096;
 /// native programs.
 const BASE: u64 = 0x0000_2000_0000_0000;
 const END: u64 = 0x0000_6000_0000_0000;
+/// Pages to ask for at least when the budget runs out: 64 MiB.
+const GROW_STEP: u64 = 16384;
 /// The kernel allows this many mappings per process.
 const SLOTS: usize = 1000;
 
@@ -102,7 +104,16 @@ pub fn map_anonymous(len: usize, fixed: Option<u64>) -> Result<u64> {
             .iter()
             .position(Option::is_none)
             .ok_or(Errno(ENOMEM))?;
-        let memory = match kernel::memory_create(pages) {
+        let created = kernel::memory_create(pages).or_else(|error| {
+            // Out of budget: ask the process manager for more, with room
+            // to spare so that it is not asked for every allocation.
+            if error.0 != ENOMEM || !super::process::can_grow() {
+                return Err(error);
+            }
+            super::process::grow(pages.max(GROW_STEP))?;
+            kernel::memory_create(pages)
+        });
+        let memory = match created {
             Ok(memory) => memory,
             Err(error) => {
                 if fixed.is_none() {

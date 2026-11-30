@@ -1371,6 +1371,7 @@ fn check_processes(
     }
 
     check_shell(buffer, manager, root, pipes, terminal, checks);
+    check_inference(buffer, manager, root, pipes, terminal, checks);
     if INTERACTIVE.load(core::sync::atomic::Ordering::Relaxed) {
         interactive_shell(buffer, manager, root, pipes, terminal, checks);
     }
@@ -1378,6 +1379,60 @@ fn check_processes(
 
 /// Set when the kernel command line asks for a shell after the checks.
 static INTERACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The model the inference check uses, on the data disk.
+const MODEL: &str = "mnt/data/models/smollm2-135m-instruct-q8_0.gguf";
+
+/// If the model is on the data disk, has it answer a short prompt: the
+/// program must print something and exit with 0. Its memory grows from the
+/// process manager as it loads the model.
+fn check_inference(
+    buffer: &mut MessageBuffer,
+    manager: jarvis_user::process::Manager,
+    root: File,
+    pipes: File,
+    terminal: File,
+    checks: &mut Checks,
+) {
+    use jarvis_user::file::READ_ACCESS;
+    use jarvis_user::process::{EXITED, SLOT_PIPES, SLOT_ROOT};
+    if root.stat_path(buffer, MODEL).is_err() {
+        let _ = println!(
+            checks.console,
+            "inference: no model on the data disk; tools/fetch-model.sh fetches one"
+        );
+        return;
+    }
+    let program = require_file(root.open(buffer, "bin/infer", READ_ACCESS, 0), 200);
+    let (reader, writer) = require_file(pipes.pipe(buffer), 201);
+    let files = [
+        (0, terminal.cap()),
+        (1, writer.cap()),
+        (2, terminal.cap()),
+        (SLOT_ROOT, root.cap()),
+        (SLOT_PIPES, pipes.cap()),
+    ];
+    let started = manager.spawn(
+        buffer,
+        program,
+        &["infer", "--tokens", "16", "What is an operating system?"],
+        &[],
+        "/",
+        &files,
+    );
+    program.close();
+    writer.close();
+    let mut output = [0u8; 512];
+    let n = reader.read_full(buffer, &mut output).unwrap_or(0);
+    reader.close();
+    let status = started.and_then(|pid| manager.wait(buffer, pid as i64, 0));
+    let answer = core::str::from_utf8(&output[..n]).unwrap_or("").trim();
+    let _ = println!(checks.console, "inference: \"{answer}\"");
+    checks.check(
+        status.is_ok_and(|s| s.how == EXITED && s.value == 0) && !answer.is_empty(),
+        "a local model answered",
+    );
+}
 
 /// Runs the shell on the terminal until it exits.
 fn interactive_shell(

@@ -52,6 +52,15 @@ for app in $apps; do
     fi
 done
 (cd "$root/apps" && cargo build --quiet --release)
+# Inference is built for CPUs with AVX2 and FMA, which its numeric kernels
+# only use when compiled for them; Jarvis enables AVX for programs, and
+# KVM passes the host CPU's features through.
+infer_dir=$root/apps/target/avx2/x86_64-unknown-redox/release
+if [ "$root/target/sysroot/lib/libc.a" -nt "$infer_dir/infer" ]; then
+    (cd "$root/apps" && cargo clean --quiet --release -p infer --target-dir target/avx2 2>/dev/null || true)
+fi
+(cd "$root/apps" && RUSTFLAGS="-C relocation-model=static -C target-feature=+crt-static,+avx,+avx2,+fma,+f16c" \
+    cargo build --quiet --release -p infer --target-dir target/avx2)
 coreutils_dir=$root/target/ports/coreutils/target/x86_64-unknown-redox/release
 "$root/tools/build-coreutils.sh"
 
@@ -112,6 +121,8 @@ cp "$kernel" "$esp/boot/jarvis-kernel"
         printf '    module_path: boot():/boot/%s\n' "$app"
     done
     cp "$coreutils_dir/coreutils" "$esp/boot/coreutils"
+    cp "$infer_dir/infer" "$esp/boot/infer"
+    printf '    module_path: boot():/boot/infer\n'
     printf '    module_path: boot():/boot/coreutils\n'
     for extra in ${JARVIS_EXTRA:-}; do
         cp "$extra" "$esp/boot/$(basename "$extra")"
@@ -126,7 +137,7 @@ status=0
 # mounted at /mnt/data. Delete the image to make it again. The scratch
 # disk has no file system; the boot checks write to it.
 disk=$root/target/disk-x86.img
-magic=$(od -An -tx2 -j1080 -N2 "$disk" 2>/dev/null | tr -d ' ')
+magic=$( (od -An -tx2 -j1080 -N2 "$disk" 2>/dev/null || true) | tr -d ' ')
 if [ "$magic" != "ef53" ]; then
     rm -f "$disk"
     mkdir -p "$root/disk"

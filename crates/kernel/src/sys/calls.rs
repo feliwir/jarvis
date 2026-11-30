@@ -69,6 +69,7 @@ impl System {
             sc::REPLY_SAVE => self.reply_save(tid, pid),
             sc::REPLY_TO => self.reply_to(tid, pid, args[0], words(&args[1..5]), args[5]),
             sc::KILL => self.kill(pid, args[0], args[1]),
+            sc::BUDGET_GIVE => self.budget_give(pid, args[0], args[1]),
             sc::DEVICE_MEMORY => self.device_memory(pid, args[0], args[1], args[2]),
             sc::MEMORY_PHYSICAL => self.memory_physical(pid, args[0], args[1], args[2]),
             sc::CAP_DERIVE => self.cap_derive(pid, args[0], args[1], args[2]),
@@ -384,6 +385,26 @@ impl System {
         } else {
             Err(SysError::PeerGone)
         }
+    }
+
+    fn budget_give(&mut self, pid: Pid, handle: u64, frames: u64) -> Result<Flow, SysError> {
+        let cap = self.lookup(pid, handle, ObjectKind::Task, Rights::WRITE)?;
+        let Some(&Object::Process(target)) = self.objects.get(&cap.object.0) else {
+            unreachable!("capability kind was checked against the object");
+        };
+        if self.processes[&target].exit.is_some() {
+            return Err(SysError::PeerGone);
+        }
+        let giver = self.processes.get_mut(&pid).expect("live process");
+        if giver.budget < frames {
+            return Err(SysError::OutOfMemory);
+        }
+        giver.budget -= frames;
+        self.processes
+            .get_mut(&target)
+            .expect("checked above")
+            .budget += frames;
+        DONE
     }
 
     fn kill(&mut self, pid: Pid, handle: u64, code: u64) -> Result<Flow, SysError> {

@@ -27,8 +27,8 @@ pub const SPAWN_BLOCK: u64 = 2;
 /// `[slot]`, capability: a file the child gets in that slot (a file
 /// descriptor number, or one of the `SLOT_` values).
 pub const SPAWN_FILE: u64 = 3;
-/// `[flags]` ([`REPLACE`]), capability: the program file (read access) →
-/// `[process id]`.
+/// `[flags, memory]` ([`REPLACE`]; memory in pages, 0 for the default),
+/// capability: the program file (read access) → `[process id]`.
 pub const SPAWN_START: u64 = 4;
 /// `[exit code]` → `[process id]`: a child that has already exited with
 /// that code. Stands in for a child whose start failed before it could
@@ -60,6 +60,10 @@ pub const SIGNALED: u64 = 1;
 /// `[process id, signal]`; a negative id names a process group. Signal 0
 /// only checks that the target exists. Any other signal ends the target.
 pub const KILL: u64 = 21;
+/// `[pages]`: more memory for the caller, which ran out. The manager gives
+/// it from its own, up to a limit per process. Fails with
+/// [`Error::NoSpace`] beyond that.
+pub const GROW: u64 = 26;
 /// → `[parent's process id]`.
 pub const PARENT: u64 = 22;
 /// `[process id or 0 for the caller, group or 0 for its own id]`.
