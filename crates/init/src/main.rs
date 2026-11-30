@@ -26,6 +26,8 @@ const FS: &str = "jarvis-fs";
 const CONSOLE_SERVER: &str = "jarvis-console";
 /// The pipe server.
 const PIPE_SERVER: &str = "jarvis-pipe";
+/// The process manager.
+const PROCESS_MANAGER: &str = "jarvis-procmgr";
 const PAGE: u64 = 4096;
 
 /// Role numbers, as the test program knows them.
@@ -277,9 +279,12 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
     check_messages(&mut buffer, image, image_size, checks);
     check_notifications(image, image_size, checks);
     check_pipe(image, image_size, checks);
-    check_files(table, &mut buffer, image, image_size, checks);
+    let root = check_files(table, &mut buffer, image, image_size, checks);
     check_terminal(table, &mut buffer, checks);
-    check_pipes(table, &mut buffer, image, image_size, checks);
+    let pipes = check_pipes(table, &mut buffer, image, image_size, checks);
+    check_processes(table, &mut buffer, root, pipes, checks);
+    root.close();
+    pipes.close();
 
     // A blocking audit read wakes up when an event arrives. Older events
     // are taken first, so only a new one can end the wait.
@@ -556,7 +561,7 @@ fn check_files(
     image: CapId,
     image_size: u64,
     checks: &mut Checks,
-) {
+) -> File {
     use jarvis_user::file::{CREATE, DIRECTORY, Error, FileError, Kind, READ_ACCESS, WRITE_ACCESS};
     let console = checks.console;
     let (fs_image, fs_size) = initial(table, FS);
@@ -711,7 +716,7 @@ fn check_files(
         console,
         "files: server, open files and a confined child work"
     );
-    root.close();
+    root
 }
 
 fn require_file<T>(result: Result<T, jarvis_user::file::Error>, code: u64) -> T {
@@ -781,7 +786,7 @@ fn check_pipes(
     image: CapId,
     image_size: u64,
     checks: &mut Checks,
-) {
+) -> File {
     use jarvis_user::file::{Error, FileError};
     let (server_image, server_size) = initial(table, PIPE_SERVER);
     let endpoint = require(jarvis_user::endpoint_create_watching(), 150);
@@ -836,10 +841,99 @@ fn check_pipes(
         "writing to a pipe nobody reads fails",
     );
     writer.close();
-    factory.close();
     let _ = println!(
         checks.console,
         "pipes: {total} bytes through the pipe server"
+    );
+    factory
+}
+
+/// Starts the process manager and runs Unix processes through it: exit
+/// codes, exec, inherited files, kill, and waiting.
+fn check_processes(
+    table: &BootTable,
+    buffer: &mut MessageBuffer,
+    root: File,
+    pipes: File,
+    checks: &mut Checks,
+) {
+    use jarvis_user::file::READ_ACCESS;
+    use jarvis_user::process::{
+        EXITED, Error, Manager, NO_HANG, ProcessError, SIGNALED, SLOT_ROOT, Status,
+    };
+    let (server_image, server_size) = initial(table, PROCESS_MANAGER);
+    let endpoint = require(jarvis_user::endpoint_create_watching(), 160);
+    let manager = Manager::from_cap(require(cap_derive(endpoint, Rights::SEND, 1), 161));
+    let caps = [
+        Some((endpoint, Rights::SEND | Rights::RECV | Rights::GRANT)),
+        Some((checks.console, Rights::WRITE)),
+    ];
+    let budget = system_info().free_frames / 2;
+    require(spawn(server_image, server_size, budget, 0, caps), 162);
+    let _ = cap_delete(endpoint);
+
+    let program = require_file(root.open(buffer, "bin/jarvis-demo", READ_ACCESS, 0), 163);
+    let run = |buffer: &mut MessageBuffer, args: &[&str], files: &[(u64, CapId)]| {
+        manager.spawn(buffer, program, args, &["HOME=/"], "/", files)
+    };
+    let ended = |pid, how, value| Ok(Status { pid, how, value });
+
+    let pid = run(buffer, &["demo", "exit", "3"], &[]);
+    if let Err(error) = pid {
+        let _ = println!(checks.console, "starting a Unix process: {error:?}");
+    }
+    checks.check(pid.is_ok(), "start a Unix process");
+    let pid = pid.unwrap_or(0);
+    checks.check(
+        manager.wait(buffer, pid as i64, 0) == ended(pid, EXITED, 3),
+        "its exit code reaches the parent",
+    );
+
+    let root_slot = [(SLOT_ROOT, root.cap())];
+    let pid = run(buffer, &["demo", "exec"], &root_slot).unwrap_or(0);
+    checks.check(
+        manager.wait(buffer, -1, 0) == ended(pid, EXITED, 5),
+        "exec keeps the process id",
+    );
+
+    let (reader, writer) = require_file(pipes.pipe(buffer), 164);
+    let pid = run(buffer, &["demo", "write"], &[(1, writer.cap())]).unwrap_or(0);
+    writer.close();
+    let mut text = [0u8; 64];
+    let n = reader.read_full(buffer, &mut text).unwrap_or(0);
+    checks.check(
+        &text[..n] == b"hello through an inherited pipe",
+        "a child writes to a file it inherited",
+    );
+    reader.close();
+    checks.check(
+        manager.wait(buffer, pid as i64, 0) == ended(pid, EXITED, 0),
+        "the writer exited",
+    );
+
+    let pid = run(buffer, &["demo", "sleep"], &[]).unwrap_or(0);
+    checks.check(
+        manager.wait(buffer, pid as i64, NO_HANG) == ended(0, 0, 0),
+        "a running child is not reported",
+    );
+    checks.check(manager.kill(buffer, pid as i64, 15).is_ok(), "kill a child");
+    checks.check(
+        manager.wait(buffer, pid as i64, 0) == ended(pid, SIGNALED, 15),
+        "it ended by the signal",
+    );
+    checks.check(
+        manager.wait(buffer, -1, 0) == Err(Error::Process(ProcessError::NoChildren)),
+        "no children left to wait for",
+    );
+    let pid = run(buffer, &["demo"], &[]).unwrap_or(0);
+    checks.check(
+        manager.wait(buffer, -1, 0) == ended(pid, EXITED, 91),
+        "an unknown request ends with an error code",
+    );
+    program.close();
+    let _ = println!(
+        checks.console,
+        "processes: exit codes, exec, inherited files and kill work"
     );
 }
 

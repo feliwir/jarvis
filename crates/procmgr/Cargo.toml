@@ -1,0 +1,15 @@
+[package]
+name = "jarvis-procmgr"
+description = "The process manager: Unix processes, their files and their exits"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "jarvis-procmgr"
+test = false
+bench = false
+
+[dependencies]
+jarvis-user = { path = "../user", features = ["heap"] }
+jarvis-proto = { path = "../proto" }

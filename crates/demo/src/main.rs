@@ -56,6 +56,9 @@ fn expect<T>(result: Result<T, SysError>, code: u64) -> T {
 #[unsafe(no_mangle)]
 extern "C" fn _start(arg: u64, first: u64, second: u64) -> ! {
     let (first, second) = (CapId::from_raw(first), CapId::from_raw(second));
+    if arg & jarvis_user::process::STARTED != 0 {
+        unix_process(first)
+    }
     let detail = arg >> 8;
     let name = match arg & 0xff {
         role::CLIENT => "client",
@@ -653,4 +656,77 @@ fn blocker(endpoint: Option<CapId>) {
     let Some(endpoint) = endpoint else { exit(1) };
     let _ = call_endpoint(endpoint, [message_op::LATER, 0, 0, 0], None);
     exit(2)
+}
+
+// ---- started by the process manager ----
+
+/// Runs as a Unix process: fetches arguments and files from the process
+/// manager, then does what the first argument says.
+fn unix_process(manager: Option<CapId>) -> ! {
+    use jarvis_user::file::{File, READ_ACCESS};
+    use jarvis_user::process::{Manager, SLOT_ROOT};
+    let Some(manager) = manager else { exit(80) };
+    let manager = Manager::from_cap(manager);
+    let mut buffer = expect(jarvis_user::MessageBuffer::install(MESSAGE_BUFFER), 81);
+    let mut block = [0u8; 4096];
+    let length = manager
+        .startup_block(&mut buffer, &mut block)
+        .unwrap_or_else(|_| exit(82));
+    let Some(parsed) = jarvis_proto::process::Block::parse(&block[..length]) else {
+        exit(83)
+    };
+    let mut args: [&[u8]; 4] = [b""; 4];
+    for (slot, arg) in args.iter_mut().zip(parsed.arguments()) {
+        *slot = arg;
+    }
+    let mut files = [(0u64, None); 8];
+    for (index, slot) in files.iter_mut().enumerate() {
+        match manager.startup_file(&mut buffer, index as u64) {
+            Ok(Some((number, cap))) => *slot = (number, Some(cap)),
+            Ok(None) => break,
+            Err(_) => exit(84),
+        }
+    }
+    check(manager.startup_done(&mut buffer).is_ok(), 85);
+    let _ = set_name("unix-demo");
+    let file = |wanted: u64| {
+        files
+            .iter()
+            .find(|(number, cap)| *number == wanted && cap.is_some())
+            .and_then(|(_, cap)| *cap)
+            .map(File::from_cap)
+    };
+    let number = |text: &[u8]| {
+        text.iter()
+            .fold(0u64, |n, &digit| n * 10 + (digit - b'0') as u64)
+    };
+    match args[1] {
+        b"exit" => exit(number(args[2])),
+        b"exec" => {
+            let Some(root) = file(SLOT_ROOT) else {
+                exit(86)
+            };
+            let program = root
+                .open(&mut buffer, "bin/jarvis-demo", READ_ACCESS, 0)
+                .unwrap_or_else(|_| exit(87));
+            manager.exec(&mut buffer, program, &["demo", "exit", "5"], &[], "/", &[]);
+            exit(88)
+        }
+        b"write" => {
+            let Some(out) = file(1) else { exit(89) };
+            check(
+                out.write(&mut buffer, b"hello through an inherited pipe")
+                    .is_ok(),
+                90,
+            );
+            exit(0)
+        }
+        b"sleep" => {
+            let never = AtomicU32::new(0);
+            loop {
+                let _ = futex_wait(never.as_ptr(), 0);
+            }
+        }
+        _ => exit(91),
+    }
 }

@@ -118,7 +118,8 @@ pub const FUTEX_WAKE: u64 = 19;
 /// point receives the argument and the handles of the transferred
 /// capabilities. Value: process handle with read and grant rights.
 pub const SPAWN: u64 = 20;
-/// Wait for a process to end. Argument: process ([`Rights::READ`]).
+/// Wait for a process to end. Arguments: process ([`Rights::READ`]), and
+/// 1 to fail with [`SysError::TryAgain`] instead of waiting (else 0).
 /// Values: [`EXITED`] and the exit code, [`FAULTED`] and the fault
 /// number, or [`KILLED`] and the code given to [`KILL`].
 pub const WAIT: u64 = 21;

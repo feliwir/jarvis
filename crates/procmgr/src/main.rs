@@ -1,0 +1,480 @@
+//! The process manager.
+//!
+//! Starts and tracks Unix processes (protocol in
+//! `jarvis_proto::process`). It is the kernel-level parent of every Unix
+//! process, so it holds their process capabilities and learns how they
+//! ended; it keeps the Unix parent relation, process groups and exit
+//! statuses on top.
+//!
+//! Each process holds a capability to the manager badged with its process
+//! id and without the grant right, so it cannot hand it on. When the badge
+//! is released, the process is gone. Process 1 is init, which holds badge
+//! 1 from the start and has no process capability here.
+//!
+//! Started by init with its endpoint (all rights) and a large memory
+//! budget, from which every process it starts gets [`CHILD_BUDGET`].
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+
+use jarvis_proto::process::{self as proto, Error};
+use jarvis_user::file::File;
+use jarvis_user::server::{Answer, serve};
+use jarvis_user::{
+    CapId, Exit, MessageBuffer, Received, Rights, SysError, cap_delete, cap_derive, exit, kill,
+    set_name, try_wait,
+};
+
+type Pid = u64;
+
+const INIT: Pid = 1;
+/// Init's parent: no process.
+const NO_PARENT: Pid = 0;
+const MESSAGE_BUFFER: u64 = 0x0000_0020_0000_0000;
+/// Where program images are mapped while being read.
+const SCRATCH: u64 = 0x0000_0040_0000_0000;
+/// Frames each process gets.
+const CHILD_BUDGET: u64 = 16384;
+/// Unix signal numbers the manager reports.
+const SIGKILL: u64 = 9;
+const SIGSEGV: u64 = 11;
+const SIGILL: u64 = 4;
+const SIGFPE: u64 = 8;
+
+/// What a parent prepares for a child, and the child later fetches.
+#[derive(Default)]
+struct Startup {
+    block: Vec<u8>,
+    /// Slot and file; `None` once the child has fetched it.
+    files: Vec<(u64, Option<CapId>)>,
+}
+
+impl Startup {
+    fn release(self) {
+        for cap in self.files.into_iter().filter_map(|(_, cap)| cap) {
+            let _ = cap_delete(cap);
+        }
+    }
+}
+
+enum State {
+    Running,
+    /// Ended and not yet waited for: how and the value.
+    Ended(u64, u64),
+}
+
+struct Process {
+    parent: Pid,
+    group: Pid,
+    session: Pid,
+    /// The kernel's process capability; none for init.
+    task: Option<CapId>,
+    state: State,
+    /// What its parent prepared, until it says it has everything.
+    startup: Option<Startup>,
+    /// A start it is preparing.
+    building: Option<Startup>,
+    /// A saved `WAIT`: the reply and which child it waits for.
+    waiting: Option<(CapId, i64)>,
+}
+
+impl Process {
+    fn new(parent: Pid, group: Pid, session: Pid) -> Self {
+        Self {
+            parent,
+            group,
+            session,
+            task: None,
+            state: State::Running,
+            startup: None,
+            building: None,
+            waiting: None,
+        }
+    }
+}
+
+struct Manager {
+    endpoint: CapId,
+    processes: BTreeMap<Pid, Process>,
+    next_pid: Pid,
+}
+
+type Outcome = Result<Answer, Error>;
+
+fn done(results: [u64; 3]) -> Outcome {
+    Ok(Answer::words([0, results[0], results[1], results[2]]))
+}
+
+/// How the kernel's report of an ending reads in Unix terms.
+fn status(exit: Exit) -> (u64, u64) {
+    match exit {
+        Exit::Code(code) => (proto::EXITED, code & 0xff),
+        Exit::Killed(signal) => (proto::SIGNALED, signal),
+        Exit::Fault(number) => (
+            proto::SIGNALED,
+            match number {
+                0 => SIGFPE,
+                6 => SIGILL,
+                _ => SIGSEGV,
+            },
+        ),
+    }
+}
+
+fn matches(child: Pid, wanted: i64) -> bool {
+    wanted < 0 || wanted as u64 == child
+}
+
+impl Manager {
+    fn handle(&mut self, buffer: &mut MessageBuffer, request: Received) -> Answer {
+        let pid = request.badge;
+        if request.closed {
+            self.ended(pid);
+            return Answer::Later;
+        }
+        if !self.processes.contains_key(&pid) {
+            if let Some(cap) = request.cap {
+                let _ = cap_delete(cap);
+            }
+            return Answer::status(Error::NotFound as u64);
+        }
+        match self.request(buffer, pid, &request) {
+            Ok(answer) => answer,
+            Err(error) => {
+                if let Some(cap) = request.cap {
+                    let _ = cap_delete(cap);
+                }
+                Answer::status(error as u64)
+            }
+        }
+    }
+
+    fn process(&mut self, pid: Pid) -> &mut Process {
+        self.processes.get_mut(&pid).expect("checked by the caller")
+    }
+
+    fn request(&mut self, buffer: &mut MessageBuffer, pid: Pid, request: &Received) -> Outcome {
+        let [op, a, b, _] = request.words;
+        match op {
+            proto::SPAWN_BEGIN => {
+                if let Some(old) = self.process(pid).building.replace(Startup::default()) {
+                    old.release();
+                }
+                done([0; 3])
+            }
+            proto::SPAWN_BLOCK => {
+                let building = self
+                    .process(pid)
+                    .building
+                    .as_mut()
+                    .ok_or(Error::BadRequest)?;
+                let data = &buffer.data()[..request.length];
+                if building.block.len() + data.len() > proto::BLOCK_MAX {
+                    return Err(Error::NoSpace);
+                }
+                building
+                    .block
+                    .try_reserve(data.len())
+                    .map_err(|_| Error::NoSpace)?;
+                building.block.extend_from_slice(data);
+                done([0; 3])
+            }
+            proto::SPAWN_FILE => {
+                let cap = request.cap.ok_or(Error::BadRequest)?;
+                let building = self
+                    .process(pid)
+                    .building
+                    .as_mut()
+                    .ok_or(Error::BadRequest)?;
+                if building.files.len() >= proto::FILES_MAX {
+                    return Err(Error::NoSpace);
+                }
+                building.files.push((a, Some(cap)));
+                done([0; 3])
+            }
+            proto::SPAWN_START => {
+                let program = request.cap.ok_or(Error::BadRequest)?;
+                self.start(buffer, pid, program, a & proto::REPLACE != 0)
+            }
+            proto::STARTUP_BLOCK => {
+                let startup = self.process(pid).startup.as_ref().ok_or(Error::NotFound)?;
+                let total = startup.block.len();
+                let offset = (a as usize).min(total);
+                let n = (total - offset).min(jarvis_user::syscall::MESSAGE_DATA_MAX);
+                buffer.data_mut()[..n].copy_from_slice(&startup.block[offset..offset + n]);
+                Ok(Answer::Reply {
+                    words: [0, total as u64, 0, 0],
+                    cap: None,
+                    length: n,
+                })
+            }
+            proto::STARTUP_FILE => {
+                let startup = self.process(pid).startup.as_mut().ok_or(Error::NotFound)?;
+                let (slot, cap) = startup.files.get_mut(a as usize).ok_or(Error::NotFound)?;
+                // The reply moves the capability: it is deleted here once
+                // sent. Its place stays, so indexes do not shift.
+                let cap = cap.take().ok_or(Error::BadRequest)?;
+                let slot = *slot;
+                Ok(Answer::Reply {
+                    words: [0, slot, 0, 0],
+                    cap: Some(cap),
+                    length: 0,
+                })
+            }
+            proto::STARTUP_DONE => {
+                if let Some(startup) = self.process(pid).startup.take() {
+                    startup.release();
+                }
+                done([0; 3])
+            }
+            proto::WAIT => self.wait(pid, a as i64, b),
+            proto::KILL => self.kill(pid, a as i64, b),
+            proto::PARENT => done([self.process(pid).parent, 0, 0]),
+            proto::SET_GROUP => {
+                let target = if a == 0 { pid } else { a };
+                let group = if b == 0 { target } else { b };
+                let allowed =
+                    target == pid || self.processes.get(&target).is_some_and(|p| p.parent == pid);
+                if !allowed {
+                    return Err(Error::NotPermitted);
+                }
+                let process = self.processes.get_mut(&target).ok_or(Error::NotFound)?;
+                process.group = group;
+                done([0; 3])
+            }
+            proto::GROUP => {
+                let target = if a == 0 { pid } else { a };
+                let process = self.processes.get(&target).ok_or(Error::NotFound)?;
+                done([process.group, 0, 0])
+            }
+            proto::NEW_SESSION => {
+                let process = self.process(pid);
+                process.session = pid;
+                process.group = pid;
+                done([pid, 0, 0])
+            }
+            _ => Err(Error::BadRequest),
+        }
+    }
+
+    /// Starts `program` with what `parent` prepared.
+    fn start(
+        &mut self,
+        buffer: &mut MessageBuffer,
+        parent: Pid,
+        program: CapId,
+        replace: bool,
+    ) -> Outcome {
+        let startup = self
+            .process(parent)
+            .building
+            .take()
+            .ok_or(Error::BadRequest)?;
+        let pid = if replace { parent } else { self.next_pid };
+        let release = |startup: Startup| {
+            startup.release();
+            let _ = cap_delete(program);
+        };
+        let Ok(manager) = cap_derive(self.endpoint, Rights::SEND | Rights::GRANT, pid) else {
+            release(startup);
+            return Err(Error::NoSpace);
+        };
+        let caps = [Some((manager, Rights::SEND)), None];
+        let started = jarvis_user::file::spawn_file(
+            buffer,
+            File::from_cap(program),
+            SCRATCH,
+            CHILD_BUDGET,
+            pid | proto::STARTED,
+            caps,
+        );
+        let _ = cap_delete(program);
+        // The child holds its own copy now; this one would keep the badge
+        // alive after the child is gone. If the start failed, the release
+        // arrives for a process id nobody has and is ignored.
+        let _ = cap_delete(manager);
+        let task = match started {
+            Ok(task) => task,
+            Err(jarvis_user::file::Error::Sys(SysError::OutOfMemory)) => {
+                startup.release();
+                return Err(Error::NoSpace);
+            }
+            Err(_) => {
+                startup.release();
+                return Err(Error::BadProgram);
+            }
+        };
+        if replace {
+            // The old program ends; the process lives on in the new one.
+            let process = self.process(parent);
+            let old = process.task.replace(task);
+            if let Some(old_startup) = process.startup.replace(startup) {
+                old_startup.release();
+            }
+            if let Some(old) = old {
+                let _ = kill(old, 0);
+                let _ = cap_delete(old);
+            }
+            // The caller is gone; there is nobody to answer.
+            return Ok(Answer::Later);
+        }
+        self.next_pid += 1;
+        let (group, session) = {
+            let parent = self.process(parent);
+            (parent.group, parent.session)
+        };
+        let mut process = Process::new(parent, group, session);
+        process.task = Some(task);
+        process.startup = Some(startup);
+        self.processes.insert(pid, process);
+        done([pid, 0, 0])
+    }
+
+    /// The badge of `pid` is released: the process is gone.
+    fn ended(&mut self, pid: Pid) {
+        let Some(process) = self.processes.get_mut(&pid) else {
+            return;
+        };
+        let Some(task) = process.task.take() else {
+            return;
+        };
+        let exit = match try_wait(task) {
+            Ok(exit) => exit,
+            // It let go of its manager capability but runs on; without it,
+            // it is no longer a process here.
+            Err(_) => {
+                let _ = kill(task, SIGKILL);
+                Exit::Killed(SIGKILL)
+            }
+        };
+        let _ = cap_delete(task);
+        let (how, value) = status(exit);
+        process.state = State::Ended(how, value);
+        for startup in [process.startup.take(), process.building.take()]
+            .into_iter()
+            .flatten()
+        {
+            startup.release();
+        }
+        if let Some((reply, _)) = process.waiting.take() {
+            let _ = cap_delete(reply);
+        }
+        let parent = process.parent;
+        // Its children go to init; those already ended are let go, as
+        // nobody will wait for them.
+        let children: Vec<Pid> = self
+            .processes
+            .iter()
+            .filter(|(_, p)| p.parent == pid)
+            .map(|(&child, _)| child)
+            .collect();
+        for child in children {
+            if matches!(self.processes[&child].state, State::Ended(..)) {
+                self.processes.remove(&child);
+            } else {
+                self.process(child).parent = INIT;
+            }
+        }
+        // Tell a parent that waits.
+        let waits_for = self
+            .processes
+            .get(&parent)
+            .and_then(|p| p.waiting.as_ref())
+            .is_some_and(|&(_, wanted)| matches(pid, wanted));
+        if waits_for {
+            let (reply, _) = self.process(parent).waiting.take().expect("checked above");
+            self.processes.remove(&pid);
+            let _ = jarvis_user::reply_to(reply, [0, pid, how, value], None);
+        } else if !self.processes.contains_key(&parent) {
+            self.processes.remove(&pid);
+        }
+    }
+
+    fn wait(&mut self, pid: Pid, wanted: i64, flags: u64) -> Outcome {
+        let children: Vec<Pid> = self
+            .processes
+            .iter()
+            .filter(|&(&child, p)| p.parent == pid && matches(child, wanted))
+            .map(|(&child, _)| child)
+            .collect();
+        if children.is_empty() {
+            return Err(Error::NoChildren);
+        }
+        for child in children {
+            if let State::Ended(how, value) = self.processes[&child].state {
+                self.processes.remove(&child);
+                return done([child, how, value]);
+            }
+        }
+        if flags & proto::NO_HANG != 0 {
+            return done([0; 3]);
+        }
+        let reply = jarvis_user::reply_save().map_err(|_| Error::NoSpace)?;
+        if let Some((old, _)) = self.process(pid).waiting.replace((reply, wanted)) {
+            let _ = cap_delete(old);
+        }
+        Ok(Answer::Later)
+    }
+
+    fn kill(&mut self, pid: Pid, target: i64, signal: u64) -> Outcome {
+        let targets: Vec<Pid> = self
+            .processes
+            .iter()
+            .filter(|&(&id, p)| {
+                matches!(p.state, State::Running)
+                    && match target {
+                        0 => p.group == self.processes[&pid].group,
+                        -1 => id != INIT,
+                        t if t < 0 => p.group == (-t) as u64,
+                        t => id == t as u64,
+                    }
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        if targets.is_empty() {
+            return Err(Error::NotFound);
+        }
+        if signal == 0 {
+            return done([0; 3]);
+        }
+        for id in targets {
+            match self.processes[&id].task {
+                Some(task) => {
+                    let _ = kill(task, signal);
+                }
+                None if target > 0 => return Err(Error::NotPermitted),
+                None => {}
+            }
+        }
+        done([0; 3])
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn _start(_arg: u64, endpoint: u64, console: u64) -> ! {
+    let _ = set_name("procmgr");
+    let Some(endpoint) = CapId::from_raw(endpoint) else {
+        exit(1)
+    };
+    let Ok(mut buffer) = MessageBuffer::install(MESSAGE_BUFFER) else {
+        exit(2)
+    };
+    let mut manager = Manager {
+        endpoint,
+        processes: BTreeMap::new(),
+        next_pid: INIT + 1,
+    };
+    manager
+        .processes
+        .insert(INIT, Process::new(NO_PARENT, INIT, INIT));
+    if let Some(console) = CapId::from_raw(console) {
+        let _ = jarvis_user::println!(console, "managing processes");
+    }
+    serve(endpoint, &mut buffer, |buffer, request| {
+        manager.handle(buffer, request)
+    })
+}

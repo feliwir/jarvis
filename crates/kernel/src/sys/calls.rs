@@ -79,7 +79,7 @@ impl System {
             sc::FUTEX_WAIT => self.futex_wait(tid, pid, args[0], args[1]),
             sc::FUTEX_WAKE => self.futex_wake_call(pid, args[0], args[1]),
             sc::SPAWN => self.spawn_call(pid, args),
-            sc::WAIT => self.wait(tid, pid, args[0]),
+            sc::WAIT => self.wait(tid, pid, args[0], args[1] != 0),
             sc::SET_NAME => self.set_name(pid, args[0], args[1]),
             sc::AUDIT_READ => self.audit_read(tid, pid, args[0], args[1] != 0),
             sc::IRQ_CREATE => self.irq_create(pid, args[0], args[1]),
@@ -610,7 +610,7 @@ impl System {
         done(handle.to_raw())
     }
 
-    fn wait(&mut self, tid: Tid, pid: Pid, handle: u64) -> Result<Flow, SysError> {
+    fn wait(&mut self, tid: Tid, pid: Pid, handle: u64, poll: bool) -> Result<Flow, SysError> {
         let cap = self.lookup(pid, handle, ObjectKind::Task, Rights::READ)?;
         let Some(Object::Process(target)) = self.objects.get(&cap.object.0) else {
             unreachable!("capability kind was checked against the object");
@@ -621,6 +621,7 @@ impl System {
             .expect("a process lives while capabilities name it");
         match process.exit {
             Some(exit) => Ok(Flow::Done(exit.wait_result())),
+            None if poll => Err(SysError::TryAgain),
             None => {
                 process.waiters.push(tid);
                 self.thread(tid).state = State::WaitProcess;

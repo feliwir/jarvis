@@ -12,3 +12,4 @@ bench = false
 
 [dependencies]
 jarvis-user = { path = "../user" }
+jarvis-proto = { path = "../proto" }

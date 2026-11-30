@@ -8,6 +8,7 @@
 pub mod file;
 #[cfg(all(feature = "heap", target_os = "none"))]
 pub mod heap;
+pub mod process;
 pub mod server;
 
 use core::fmt;
@@ -487,7 +488,16 @@ pub fn spawn(
 
 /// Waits for a process to end.
 pub fn wait(process: CapId) -> Result<Exit, SysError> {
-    let values = call(syscall::WAIT, [process.to_raw(), 0, 0, 0, 0, 0])?;
+    wait_with(process, false)
+}
+
+/// How a process ended, or [`SysError::TryAgain`] while it runs.
+pub fn try_wait(process: CapId) -> Result<Exit, SysError> {
+    wait_with(process, true)
+}
+
+fn wait_with(process: CapId, poll: bool) -> Result<Exit, SysError> {
+    let values = call(syscall::WAIT, [process.to_raw(), poll as u64, 0, 0, 0, 0])?;
     Ok(match values[0] {
         syscall::FAULTED => Exit::Fault(values[1]),
         syscall::KILLED => Exit::Killed(values[1]),
