@@ -69,7 +69,6 @@ unsafe fn write<T: Copy>(address: u64, value: T) {
 }
 
 struct Device {
-    common: u64,
     notify: u64,
     /// Sectors on the disk.
     capacity: u64,
@@ -139,7 +138,6 @@ impl Device {
             );
             let capacity = read::<u64>(config);
             Some(Self {
-                common,
                 notify: notify_base + notify_offset * multiplier,
                 capacity,
                 request_phys: pages_phys[2],
