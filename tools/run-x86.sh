@@ -37,6 +37,7 @@ for program in $programs; do packages="$packages -p $program"; done
 # Unix programs: Rust `std` programs linked against relibc for Jarvis. They
 # are always release builds, which are far smaller.
 apps="hello jsh"
+echo "run-x86: building the C library and Unix programs" >&2
 "$root/tools/build-relibc.sh" >/dev/null
 apps_dir=$root/apps/target/x86_64-unknown-redox/release
 # Cargo does not see the C library change; a program older than it is
@@ -48,10 +49,6 @@ for app in $apps; do
 done
 (cd "$root/apps" && cargo build --quiet --release)
 coreutils_dir=$root/target/ports/coreutils/target/x86_64-unknown-redox/release
-if [ "$root/target/sysroot/lib/libc.a" -nt "$coreutils_dir/coreutils" ]; then
-    rm -f "$coreutils_dir/coreutils"
-    touch "$root/target/ports/coreutils/src/bin/coreutils.rs" 2>/dev/null || true
-fi
 "$root/tools/build-coreutils.sh"
 
 # Limine binary release, pinned to a commit so a moved tag cannot swap the
@@ -116,6 +113,7 @@ cp "$kernel" "$esp/boot/jarvis-kernel"
 
 status=0
 # shellcheck disable=SC2086
+echo "run-x86: booting; the checks take a little while before the shell appears" >&2
 "$qemu" \
     -machine q35 -cpu max -m 1G \
     -drive if=pflash,format=raw,readonly=on,file="$ovmf" \

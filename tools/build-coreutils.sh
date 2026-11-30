@@ -12,6 +12,15 @@ src="$root/target/ports/coreutils"
 tag=0.13.0
 commit=07b76df463390fd56856725201ae52df5df0a063
 
+# uutils' build script asks to rerun for a file its release lacks, so cargo
+# would rebuild every time; skip it when the binary is newer than what it
+# depends on.
+binary="$src/target/x86_64-unknown-redox/release/coreutils"
+if [ -f "$binary" ] && [ -z "$(find "$root/target/sysroot/lib/libc.a" \
+        "$root/tools/coreutils.txt" "$0" -newer "$binary" -print -quit)" ]; then
+    exit 0
+fi
+
 # The utilities to build, as listed in tools/coreutils.txt.
 utils="$(grep -v '^#' "$root/tools/coreutils.txt" | tr '\n' ' ')"
 

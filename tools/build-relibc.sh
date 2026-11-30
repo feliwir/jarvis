@@ -22,6 +22,13 @@ repo="https://gitlab.redox-os.org/redox-os/relibc.git"
 commit="fb9c8eb0a7d1cccffa6ba0e541f08e0113091e3a"
 spec="$port/x86_64-unknown-jarvis.json"
 
+# Nothing to do if the installed library is newer than everything it is
+# built from: the port, and the Jarvis crates it uses.
+if [ -f "$lib/libc.a" ] && [ -z "$(find "$port" "$root/crates/abi" "$root/crates/proto" \
+        "$0" -newer "$lib/libc.a" -type f -print -quit)" ]; then
+    exit 0
+fi
+
 if [ ! -d "$src/.git" ]; then
     mkdir -p "$(dirname "$src")"
     git clone --quiet "$repo" "$src"
