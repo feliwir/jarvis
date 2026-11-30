@@ -640,8 +640,8 @@ fn mount_ext2(
         Some((endpoint, Rights::SEND | Rights::RECV | Rights::GRANT)),
         Some((disk.cap(), Rights::SEND | Rights::GRANT)),
     ];
-    // Room for the disk cache and the open files.
-    require(spawn(image, size, 4096, 0, caps), 197);
+    // Room for the disk cache (16 MiB) and the open files.
+    require(spawn(image, size, 8192, 0, caps), 197);
     let _ = cap_delete(endpoint);
     let ok = root.mkdir(buffer, path, 0o755).is_ok() && root.mount(buffer, path, ext2_root).is_ok();
     checks.check(ok, "mount a disk");
@@ -1281,7 +1281,8 @@ fn check_processes(
         Some((endpoint, Rights::SEND | Rights::RECV | Rights::GRANT)),
         Some((checks.console, Rights::WRITE)),
     ];
-    let budget = system_info().free_frames / 2;
+    // Unix programs, the assistant and its model included, live on this.
+    let budget = system_info().free_frames / 4 * 3;
     require(spawn(server_image, server_size, budget, 0, caps), 162);
     let _ = cap_delete(endpoint);
 

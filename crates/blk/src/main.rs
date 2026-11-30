@@ -19,6 +19,7 @@ extern crate alloc;
 
 use core::sync::atomic::{Ordering, fence};
 
+use jarvis_proto::block;
 use jarvis_proto::file::{self as proto, Error, Kind, Stat};
 use jarvis_user::server::{Answer, serve};
 use jarvis_user::syscall::MAP_WRITE;
@@ -41,7 +42,9 @@ const REQUEST_PAGE: u64 = 0x0000_0030_1000_2000;
 const DATA_PAGE: u64 = 0x0000_0030_1000_3000;
 
 const SECTOR: u64 = 512;
-const QUEUE_SIZE: u16 = 16;
+/// Entries in the request queue: room for a request with a header, the
+/// most data pages one can carry, and a status byte.
+const QUEUE_SIZE: u16 = 128;
 
 // Device status bits.
 const ACKNOWLEDGE: u8 = 1;
@@ -75,6 +78,8 @@ struct Device {
     /// Physical addresses of the DMA pages.
     request_phys: u64,
     data_phys: u64,
+    /// Entries in the queue, as agreed with the device.
+    queue_size: u16,
     /// Next index in the available ring, and the last used entry seen.
     avail_index: u16,
     used_seen: u16,
@@ -142,6 +147,7 @@ impl Device {
                 capacity,
                 request_phys: pages_phys[2],
                 data_phys: pages_phys[3],
+                queue_size,
                 avail_index: 0,
                 used_seen: 0,
             })
@@ -151,10 +157,34 @@ impl Device {
     /// Moves `count` sectors (at most a page) between the data page and
     /// the disk, from `sector` on.
     fn transfer(&mut self, kind: u32, sector: u64, count: u64) -> Result<(), Error> {
-        if count == 0 || count * SECTOR > 4096 || sector + count > self.capacity {
+        if count * SECTOR > 4096 {
             return Err(Error::BadRequest);
         }
-        let queue_size = QUEUE_SIZE as u64;
+        let page = [self.data_phys];
+        self.transfer_pages(kind, sector, count, &page)
+    }
+
+    /// Moves `count` sectors between the disk, from `sector` on, and the
+    /// pages at the physical addresses in `pages`, in order.
+    fn transfer_pages(
+        &mut self,
+        kind: u32,
+        sector: u64,
+        count: u64,
+        pages: &[u64],
+    ) -> Result<(), Error> {
+        let bytes = count * SECTOR;
+        let needed = bytes.div_ceil(4096) as usize;
+        if count == 0
+            || sector
+                .checked_add(count)
+                .is_none_or(|end| end > self.capacity)
+            || needed > pages.len()
+            || needed + 2 > self.queue_size as usize
+        {
+            return Err(Error::BadRequest);
+        }
+        let queue_size = self.queue_size as u64;
         // SAFETY: the pages are mapped and shared only with the device,
         // which reads them after the notification and writes the used ring
         // and status only for this one request.
@@ -165,18 +195,20 @@ impl Device {
             write::<u64>(REQUEST_PAGE + 8, sector);
             write::<u8>(REQUEST_PAGE + 16, 0xff);
             let data_flags = if kind == IN { NEXT | WRITE } else { NEXT };
-            let descriptors = [
-                (self.request_phys, 16u32, NEXT, 1u16),
-                (self.data_phys, (count * SECTOR) as u32, data_flags, 2),
-                (self.request_phys + 16, 1, WRITE, 0),
-            ];
-            for (index, (address, length, flags, next)) in descriptors.into_iter().enumerate() {
+            let describe = |index: usize, address: u64, length: u32, flags: u16| {
                 let at = QUEUE_PAGE + index as u64 * 16;
                 write::<u64>(at, address);
                 write::<u32>(at + 8, length);
                 write::<u16>(at + 12, flags);
-                write::<u16>(at + 14, next);
+                write::<u16>(at + 14, (index + 1) as u16);
+            };
+            describe(0, self.request_phys, 16, NEXT);
+            // One descriptor per page: the pages need not be contiguous.
+            for (index, &page) in pages[..needed].iter().enumerate() {
+                let length = (bytes - index as u64 * 4096).min(4096) as u32;
+                describe(index + 1, page, length, data_flags);
             }
+            describe(needed + 1, self.request_phys + 16, 1, WRITE);
             let avail = QUEUE_PAGE + 16 * queue_size;
             let slot = (self.avail_index as u64) % queue_size;
             write::<u16>(avail + 4 + slot * 2, 0);
@@ -213,6 +245,10 @@ struct Driver {
     device: Device,
     /// The disk file's position.
     position: u64,
+    /// The device authority, for the physical addresses of shared memory.
+    authority: CapId,
+    /// Physical addresses of the client's shared pages, once attached.
+    shared: alloc::vec::Vec<u64>,
 }
 
 impl Driver {
@@ -229,6 +265,36 @@ impl Driver {
     fn request(&mut self, buffer: &mut MessageBuffer, request: &Received) -> Result<Answer, Error> {
         let [op, a, b, _] = request.words;
         match op {
+            block::ATTACH => {
+                let memory = request.cap.ok_or(Error::BadRequest)?;
+                let pages = jarvis_user::memory_size(memory).map_err(|_| Error::BadRequest)?;
+                if pages == 0 || pages > block::SHARED_PAGES || !self.shared.is_empty() {
+                    let _ = jarvis_user::cap_delete(memory);
+                    return Err(Error::BadRequest);
+                }
+                // The memory stays the client's; the driver only keeps its
+                // capability so the pages stay where the device expects
+                // them, and their addresses.
+                let mut shared = alloc::vec::Vec::new();
+                for page in 0..pages {
+                    let address = memory_physical(self.authority, memory, page)
+                        .map_err(|_| Error::NotPermitted)?;
+                    shared.push(address);
+                }
+                self.shared = shared;
+                Ok(Answer::status(proto::OK))
+            }
+            block::READ_BLOCKS | block::WRITE_BLOCKS => {
+                if self.shared.is_empty() {
+                    return Err(Error::BadRequest);
+                }
+                let kind = if op == block::READ_BLOCKS { IN } else { OUT };
+                let shared = core::mem::take(&mut self.shared);
+                let result = self.device.transfer_pages(kind, a, b, &shared);
+                self.shared = shared;
+                result?;
+                Ok(Answer::status(proto::OK))
+            }
             proto::READ => {
                 let want = (a as usize).min(proto::IO_MAX);
                 let end = (self.position + want as u64).min(self.device.size());
@@ -350,6 +416,8 @@ extern "C" fn _start(_arg: u64, endpoint: u64, authority: u64) -> ! {
     let mut driver = Driver {
         device,
         position: 0,
+        authority,
+        shared: alloc::vec::Vec::new(),
     };
     serve(endpoint, &mut buffer, |buffer, request| {
         driver.handle(buffer, request)

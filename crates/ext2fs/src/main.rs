@@ -17,6 +17,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use jarvis_ext2::{Error as FsError, Ext2, Inode, Kind as NodeKind, ROOT};
+use jarvis_proto::block;
 use jarvis_proto::file::{self as proto, DirEntry, Error, Kind, Stat};
 use jarvis_user::file::File;
 use jarvis_user::server::{Answer, serve};
@@ -25,8 +26,10 @@ use jarvis_user::{CapId, MessageBuffer, Received, Rights, cap_derive, exit, set_
 const ROOT_BADGE: u64 = 1;
 const MESSAGE_BUFFER: u64 = 0x0000_0020_0000_0000;
 const MAX_OPEN: usize = 4096;
-/// Disk chunks kept in memory.
-const CACHE_CHUNKS: usize = 1024;
+/// Disk chunks kept in memory: 16 MiB.
+const CACHE_CHUNKS: usize = 4096;
+/// Where the memory shared with the disk driver is mapped.
+const SHARED: u64 = 0x0000_0030_0000_0000;
 const CHUNK: u64 = 4096;
 
 /// The disk, through the block driver, with a write-through cache of
@@ -40,6 +43,11 @@ struct Disk {
     cache: BTreeMap<u64, Vec<u8>>,
     /// Chunks in the order they were cached, oldest first.
     order: alloc::collections::VecDeque<u64>,
+    /// Chunks on the disk.
+    chunks: u64,
+    /// Whether the driver took shared memory, for reading many chunks at
+    /// once.
+    shared: bool,
 }
 
 impl Disk {
@@ -49,7 +57,85 @@ impl Disk {
         unsafe { &mut *self.buffer }
     }
 
+    /// Shares memory with the driver, if it takes it: reads then fill
+    /// many chunks at once.
+    fn attach(&mut self) {
+        let Ok(memory) = jarvis_user::memory_create(block::SHARED_PAGES) else {
+            return;
+        };
+        if jarvis_user::map(memory, SHARED, jarvis_user::syscall::MAP_WRITE).is_err() {
+            return;
+        }
+        let pass = Some((memory, Rights::READ | Rights::WRITE | Rights::GRANT));
+        let file = self.file;
+        let attached = self
+            .buffer()
+            .call(file.cap(), [block::ATTACH, 0, 0, 0], pass, 0)
+            .is_ok_and(|reply| reply.words[0] == proto::OK);
+        self.shared = attached;
+        if let Ok(stat) = file.stat(self.buffer()) {
+            self.chunks = stat.size / CHUNK;
+        }
+    }
+
+    fn insert(&mut self, index: u64, data: Vec<u8>) {
+        if self.cache.len() >= CACHE_CHUNKS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.cache.remove(&oldest);
+        }
+        if self.cache.insert(index, data).is_none() {
+            self.order.push_back(index);
+        }
+    }
+
+    /// Reads the window of chunks around `index` in one transfer into the
+    /// shared memory, and caches the ones not cached yet.
+    fn read_ahead(&mut self, index: u64) -> Result<(), FsError> {
+        let window = block::SHARED_PAGES;
+        let first = index - index % window;
+        let count = window.min(self.chunks.saturating_sub(first));
+        if count == 0 {
+            return Err(FsError::Io);
+        }
+        let sectors_per_chunk = CHUNK / block::SECTOR;
+        let file = self.file;
+        let reply = self
+            .buffer()
+            .call(
+                file.cap(),
+                [
+                    block::READ_BLOCKS,
+                    first * sectors_per_chunk,
+                    count * sectors_per_chunk,
+                    0,
+                ],
+                None,
+                0,
+            )
+            .map_err(|_| FsError::Io)?;
+        if reply.words[0] != proto::OK {
+            return Err(FsError::Io);
+        }
+        for offset in 0..count {
+            let chunk = first + offset;
+            if self.cache.contains_key(&chunk) {
+                continue;
+            }
+            // SAFETY: the shared memory is mapped here for the server's
+            // life, and the driver's transfer into it has finished.
+            let data = unsafe {
+                core::slice::from_raw_parts((SHARED + offset * CHUNK) as *const u8, CHUNK as usize)
+            };
+            self.insert(chunk, data.to_vec());
+        }
+        Ok(())
+    }
+
     fn chunk(&mut self, index: u64) -> Result<&mut Vec<u8>, FsError> {
+        if !self.cache.contains_key(&index) && self.shared {
+            self.read_ahead(index)?;
+        }
         if !self.cache.contains_key(&index) {
             let mut data = vec![0u8; CHUNK as usize];
             let file = self.file;
@@ -60,13 +146,7 @@ impl Disk {
             if n != CHUNK as usize {
                 return Err(FsError::Io);
             }
-            if self.cache.len() >= CACHE_CHUNKS
-                && let Some(oldest) = self.order.pop_front()
-            {
-                self.cache.remove(&oldest);
-            }
-            self.cache.insert(index, data);
-            self.order.push_back(index);
+            self.insert(index, data);
         }
         Ok(self.cache.get_mut(&index).expect("just cached"))
     }
@@ -457,12 +537,15 @@ extern "C" fn _start(_arg: u64, endpoint: u64, disk: u64) -> ! {
     let Ok(mut buffer) = MessageBuffer::install(MESSAGE_BUFFER) else {
         exit(2)
     };
-    let device = Disk {
+    let mut device = Disk {
         file: File::from_cap(disk),
         buffer: &mut buffer,
         cache: BTreeMap::new(),
         order: Default::default(),
+        chunks: 0,
+        shared: false,
     };
+    device.attach();
     let Ok(fs) = Ext2::open(device) else { exit(3) };
     let mut server = Server {
         fs,
