@@ -3,12 +3,13 @@
 An operating system in Rust: a capability-based microkernel with an AI daemon
 as a first-class part of the system.
 
-Status: milestone 4. The kernel boots on x86_64 and starts one process,
-init, which brings up the first system servers: a file system and a
-terminal. Programs run as isolated processes with threads, shared memory and
-pipes, talk to servers through capability-checked messages, and can be
-started from files. Every boot runs a set of checks from init and powers off
-with the result. There is no POSIX layer and no AI code yet.
+Status: milestone 5. The kernel boots on x86_64 and starts one process,
+init, which brings up the system servers: a file system, a terminal, pipes
+and a process manager. On top of them runs a Unix layer: relibc, the C
+library of Redox OS, ported to Jarvis, so Rust programs using `std` run
+unchanged, among them a shell and a set of the uutils coreutils. Every boot
+runs a set of checks and powers off with the result; `cargo run-x86 --
+shell` then leaves you at a shell prompt. There is no AI code yet.
 
 ## Design in brief
 
@@ -31,18 +32,29 @@ with the result. There is no POSIX layer and no AI code yet.
   itself, so processes cannot opt out or forge records. The AI daemon will be
   the process holding the capability to read that stream; it observes and
   proposes, and acts only through capabilities the user granted it.
-- **Talking to servers.** Requests are synchronous calls on an endpoint,
-  with a page of memory shared per session for paths and data. Streams use
-  queues in shared memory instead, so data flows without entering the kernel
-  until one side has to wait. Pipes work this way already; device queues
-  will too.
-- **Confined file system views.** A file system session sees only the
-  directory it was connected to. A process can hand a child a connect
-  capability for a subdirectory, and the child cannot name anything outside
-  it.
-- **Unix compatibility** is source-level: programs are recompiled for Jarvis
-  against a POSIX layer (a port of relibc plus userspace servers) that maps
-  files, pipes and processes onto capabilities. Linux binaries are not
+- **Talking to servers.** Requests are synchronous calls on an endpoint;
+  a message carries four words, optionally a capability, and up to a page
+  of data that the kernel copies between the threads' message buffers. A
+  server can keep a call and answer it later, which is how reads wait for
+  input. Bulk streams between two processes can use queues in shared
+  memory instead.
+- **Files are capabilities.** Every open file, directory, pipe end and
+  terminal is a capability badged for that one open file, and all servers
+  speak the same file protocol. A file descriptor is such a capability;
+  inheriting it means passing the capability. When the last copy is gone,
+  the kernel tells the server, which closes the file: a pipe's reader sees
+  the end once every writer has exited, crashed or not.
+- **Confined file system views.** An open directory reaches only what is
+  below it, so a process given a directory cannot name anything outside it.
+  The C library resolves `..` itself before asking.
+- **Unix compatibility** is source-level. relibc, the C library of Redox
+  OS, has a Jarvis platform layer (`ports/relibc`): descriptors are file
+  capabilities, processes are started through the process manager, memory
+  comes from memory objects. It keeps Redox's C ABI, so Rust's prebuilt
+  `std` for `x86_64-unknown-redox` links against it as it is, and Rust
+  programs build for Jarvis with stable Rust. There is no real `fork`; it
+  works for the pattern programs use it for, fork then exec, by running the
+  child's branch in the parent until the exec. Linux binaries are not
   supported.
 - **Apps** come in two forms. Native processes run system services and Unix
   programs such as the uutils coreutils. WebAssembly components run untrusted
@@ -65,14 +77,22 @@ with the result. There is no POSIX layer and no AI code yet.
 | `crates/tty` | The terminal line discipline |
 | `crates/proto` | Protocols of the system servers |
 | `crates/user` | Runtime for userspace programs: system calls, heap, server clients |
-| `crates/init` | The first process; for now it runs the boot checks |
+| `crates/init` | The first process: starts the servers and runs the boot checks |
 | `crates/fs` | The file system server |
 | `crates/console` | The terminal server |
+| `crates/pipe` | Pipes, the null device and random bytes |
+| `crates/procmgr` | The process manager: Unix processes, exits and signals |
 | `crates/demo` | Test program init starts in many roles |
-| `tools/run-x86.sh` | Builds the programs and boots everything in QEMU via Limine and UEFI |
+| `ports/relibc` | The Jarvis port of relibc: a patch and the platform layer |
+| `apps` | Unix programs in Rust: `jsh`, the shell, and `hello`, a test of `std` |
+| `tools/run-x86.sh` | Builds everything and boots it in QEMU via Limine and UEFI |
+| `tools/build-relibc.sh` | Fetches relibc at a pinned commit and builds it for Jarvis |
+| `tools/build-coreutils.sh` | Builds the uutils programs listed in `tools/coreutils.txt` |
+| `tools/jarvis-ld.sh` | Links a program against relibc for Jarvis |
 
 The libraries without hardware or system-call dependencies (`abi`, `kcore`,
-`ipc`, `tmpfs`, `tty`, `proto`) are tested on the host.
+`ipc`, `tmpfs`, `tty`, `proto`) are tested on the host, and so is the
+shell's parser (`cd apps && cargo test --target x86_64-unknown-linux-gnu`).
 
 ## Build and run
 
@@ -89,8 +109,12 @@ sudo apt install qemu-system-x86 ovmf
 | `cargo build-x86` | Builds the kernel and all programs for `x86_64-unknown-none` |
 | `cargo lint-x86` | Runs clippy on them |
 | `cargo run-x86` | Boots them in QEMU; exits 0 if every check passes |
+| `cargo run-x86 -- shell` | The same, then a shell on the terminal; Ctrl-D powers off |
 
-The first run downloads a pinned Limine bootloader release into `target/`.
+The first run downloads pinned releases of Limine, relibc and the uutils
+coreutils into `target/`, and rustup fetches the nightly toolchain relibc
+is pinned to. Everything else, Unix programs included, builds with stable
+Rust.
 
 ## What a boot checks
 
@@ -127,6 +151,17 @@ capabilities it needs, and verifies the outcome:
   `/home` only; the child must not reach anything else. Init then copies the
   boot programs into `/bin` and starts one from there.
 - Init starts the **terminal server** and writes through it.
+- Init starts the **pipe server**; a child streams 300 KB through a pipe,
+  and the reader sees the end once the child is gone. Writing to a pipe
+  with no reader fails.
+- Init starts the **process manager** and runs Unix processes through it:
+  exit codes reach the parent, exec keeps the process id, a child writes to
+  a file it inherited, kill ends a process and wait reports the signal.
+- **hello**, a Rust `std` program, checks arguments, environment, files and
+  directories, threads and a mutex, sleep, the clock, `fork`, and starting
+  a child with `std::process::Command` and reading its output.
+- **jsh** runs a script of coreutils commands with pipes, redirections,
+  `/dev/null` and `$?`, and its output must match exactly.
 
 Typed input needs a person, so it is not part of the boot checks; the line
 editing itself is tested on the host.
@@ -140,10 +175,22 @@ editing itself is tested on the host.
   per process is capped instead.
 - Drivers reach device registers only through I/O-port system calls; mapping
   device memory and DMA are not possible yet.
-- Servers are not told when a client process ends, so its session stays
-  until the client disconnects.
 - The file system server keeps serving when a request needs more memory than
-  it has left, but its tree itself can still run out of memory.
+  it has left, but its tree itself can still run out of memory. Nothing is
+  stored on disk.
+- Signals are not delivered asynchronously: `kill` ends the target, and
+  handlers only run for signals a process raises itself. Ctrl-C does not
+  interrupt a program yet.
+- `fork` only supports fork-then-exec. While a child's branch runs, other
+  threads of the parent see its file descriptor table.
+- `poll` reports every descriptor as ready; programs that wait on several
+  files at once block in the first read instead.
+- Each process gets a fixed 64 MiB budget from the process manager, and
+  every exec reads the whole program file into memory first.
+- No C headers yet: C programs cannot be compiled for Jarvis until relibc's
+  headers are generated (they need `cbindgen`).
+- There are no users or permissions; every process runs as root (uid 0)
+  and sees the root it was given.
 - The kernel ends the run when no thread can continue and nothing is waiting
   for an interrupt or input, which suits the boot checks but not a real
   system.
@@ -157,18 +204,16 @@ editing itself is tested on the host.
 | 2 | Tasks and IPC: userspace, scheduler, syscalls, capability transfer (done) |
 | 3 | Kernel for real userspace: system-wide revocation, call/reply IPC, memory objects, threads, floating-point state, interrupts to userspace, spawn (done) |
 | 4 | Core servers: init, syscall entry, information page, notifications, shared-memory queues and pipes, file system, terminal, programs from files (done) |
-| 5 | POSIX layer: process manager, relibc port, Rust `std` target, a shell, a first subset of uutils coreutils |
+| 5 | POSIX layer: data in messages, files as capabilities, pipe server, process manager, relibc port, Rust `std` programs, a shell, a first subset of uutils coreutils (done) |
 | 6 | Devices and networking: PCI, DMA, virtio block and network, a WebAssembly runtime with WASI |
 | 7 | AI daemon with a text frontend: audit consumer, model providers, data policy |
 | 8 | Just-in-time apps: generate, review, approve, launch |
 | 9 | Graphics: display server, input, UI toolkit, graphical AI frontend |
 | 10 | aarch64 and riscv64, real hardware |
 
-The process manager moved to milestone 5 because its interface follows from
-what the POSIX layer needs. Virtio block moved to milestone 6, next to
-virtio networking, since both need DMA and PCI and nothing before then needs
-a disk.
+Virtio block is in milestone 6, next to virtio networking, since both need
+DMA and PCI and nothing before then needs a disk. Sockets in the C library
+come with the network server there.
 
-The kernel builds on stable Rust. From milestone 5, userspace programs that
-use `std` need a nightly toolchain, because `std` has to be built for the
-Jarvis target.
+The kernel and all programs build on stable Rust; only relibc itself needs
+the nightly toolchain it is pinned to.
