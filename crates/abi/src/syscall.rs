@@ -66,8 +66,9 @@ pub const REPLY_RECV: u64 = 7;
 // ---- capabilities ----
 
 /// Copy a capability within the caller's process, with equal or fewer
-/// rights. Needs [`Rights::GRANT`]. Arguments: handle, rights, badge (only
-/// settable on an unbadged capability). Value: new handle.
+/// rights. Needs [`Rights::GRANT`]. Arguments: handle, rights, badge. A
+/// badge can only be set on an unbadged capability; a copy of a badged one
+/// keeps its badge (pass 0 or the same badge). Value: new handle.
 pub const CAP_DERIVE: u64 = 8;
 /// Remove every capability derived from this one, in every process, and
 /// the mappings made with them. Argument: handle. Value: number removed.
@@ -103,8 +104,9 @@ pub const THREAD_EXIT: u64 = 16;
 /// Set the calling thread's thread pointer (on x86_64, the `fs` base).
 pub const SET_TLS: u64 = 17;
 /// Wait if the `u32` at the address still holds the expected value.
-/// Arguments: address (4-aligned), expected value. Fails with
-/// [`SysError::TryAgain`] if the value differs.
+/// Arguments: address (4-aligned), expected value, and a deadline in timer
+/// ticks (or 0 for none). Fails with [`SysError::TryAgain`] if the value
+/// differs, and with [`SysError::TimedOut`] once the deadline passes.
 pub const FUTEX_WAIT: u64 = 18;
 /// Wake threads waiting on an address. Arguments: address, how many at
 /// most. Value: number woken. Shared memory works across processes.
@@ -205,6 +207,10 @@ pub const REPLY_SAVE: u64 = 36;
 /// [`SysError::PeerGone`] if the caller is gone.
 pub const REPLY_TO: u64 = 37;
 
+/// Wait until the tick count (see the information page) reaches the
+/// argument.
+pub const SLEEP: u64 = 39;
+
 /// End another process. Arguments: process ([`Rights::WRITE`]), a code
 /// that [`WAIT`] reports with [`KILLED`].
 pub const KILL: u64 = 38;
@@ -262,10 +268,12 @@ pub enum SysError {
     LimitReached = 10,
     /// The condition the call checks no longer holds; try again.
     TryAgain = 11,
+    /// A deadline passed.
+    TimedOut = 12,
 }
 
 impl SysError {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::InvalidSyscall,
         Self::InvalidCap,
         Self::Denied,
@@ -277,6 +285,7 @@ impl SysError {
         Self::PeerGone,
         Self::LimitReached,
         Self::TryAgain,
+        Self::TimedOut,
     ];
 
     /// Interprets a status register. Unknown codes read as

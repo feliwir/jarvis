@@ -428,6 +428,11 @@ pub fn set_thread_pointer(address: u64) -> Result<(), SysError> {
 
 /// Waits while the `u32` at `address` holds `expected`. Wakeups can be
 /// spurious; callers recheck their condition.
+/// Sleeps until the tick count reaches `deadline`.
+pub fn sleep_until(deadline: u64) {
+    let _ = call(syscall::SLEEP, [deadline, 0, 0, 0, 0, 0]);
+}
+
 pub fn futex_wait(address: *const u32, expected: u32) -> Result<(), SysError> {
     call(
         syscall::FUTEX_WAIT,

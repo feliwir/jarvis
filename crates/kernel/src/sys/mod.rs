@@ -133,6 +133,8 @@ struct Thread {
     reply_to: Option<Tid>,
     /// Page-aligned address of the thread's message buffer, or 0.
     ipc_buffer: u64,
+    /// When a timed wait ends, in ticks.
+    deadline: Option<u64>,
 }
 
 enum State {
@@ -160,6 +162,8 @@ enum State {
     WaitNotification,
     /// Waiting for console input.
     WaitConsole,
+    /// Waiting for its deadline.
+    Sleep,
 }
 
 /// A message on its way from a sender to a receiver.
@@ -846,6 +850,7 @@ impl System {
             state: State::Ready,
             reply_to: None,
             ipc_buffer: 0,
+            deadline: None,
         };
         self.threads.insert(tid, thread);
         Ok(tid)
@@ -861,6 +866,27 @@ impl System {
         let thread = self.thread(tid);
         thread.context.set_result(status, values);
         thread.state = State::Ready;
+        thread.deadline = None;
+    }
+
+    /// Ends the timed waits whose deadline has come.
+    fn expire(&mut self, now: u64) {
+        let due: Vec<Tid> = self
+            .threads
+            .iter()
+            .filter(|(_, t)| t.deadline.is_some_and(|d| d <= now))
+            .map(|(&tid, _)| tid)
+            .collect();
+        for tid in due {
+            match self.threads[&tid].state {
+                State::Sleep => self.wake(tid, OK, [0; 6]),
+                State::Futex => {
+                    self.futexes.retain(|&(_, t)| t != tid);
+                    self.wake(tid, SysError::TimedOut as u64, [0; 6]);
+                }
+                _ => self.thread(tid).deadline = None,
+            }
+        }
     }
 
     /// A thread is about to receive another message, so the call it has
@@ -905,6 +931,7 @@ impl System {
                 }
             }
             State::WaitAudit => self.audit_reader = None,
+            State::Sleep => {}
             State::WaitConsole => self.console_reader = None,
             State::WaitNotification => {
                 for object in self.objects.values_mut() {
@@ -1056,10 +1083,9 @@ impl System {
             });
 
         let Some(tid) = next else {
-            let interrupt_may_help = self
-                .threads
-                .values()
-                .any(|t| matches!(t.state, State::WaitIrq | State::WaitConsole));
+            let interrupt_may_help = self.threads.values().any(|t| {
+                matches!(t.state, State::WaitIrq | State::WaitConsole) || t.deadline.is_some()
+            });
             if !interrupt_may_help {
                 // Nothing can run, and nothing but a thread could change
                 // that: the remaining threads wait on each other.
@@ -1163,6 +1189,7 @@ pub fn on_timer(context: &mut Context) {
     let Some(system) = guard.as_mut() else { return };
     let interrupted = system.current;
     system.save(context);
+    system.expire(crate::time::ticks());
     system.resume(context, true);
     if interrupted.is_some() && system.current != interrupted {
         system.stats.preemptions += 1;

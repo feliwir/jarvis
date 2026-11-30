@@ -32,6 +32,10 @@ type Outgoing = (Option<(CapId, Rights)>, Vec<u8>);
 
 const DONE: Result<Flow, SysError> = Ok(Flow::Done([0; 6]));
 
+fn return_done() -> Result<Flow, SysError> {
+    DONE
+}
+
 fn done(value: u64) -> Result<Flow, SysError> {
     Ok(Flow::Done([value, 0, 0, 0, 0, 0]))
 }
@@ -76,7 +80,17 @@ impl System {
             sc::THREAD_CREATE => self.thread_create(pid, args[0], args[1], args[2]),
             sc::THREAD_EXIT => self.thread_exit(tid, pid, args[0]),
             sc::SET_TLS => self.set_tls(tid, args[0]),
-            sc::FUTEX_WAIT => self.futex_wait(tid, pid, args[0], args[1]),
+            sc::FUTEX_WAIT => self.futex_wait(tid, pid, args[0], args[1], args[2]),
+            sc::SLEEP => {
+                if args[0] <= crate::time::ticks() {
+                    return_done()
+                } else {
+                    let thread = self.thread(tid);
+                    thread.deadline = Some(args[0]);
+                    thread.state = State::Sleep;
+                    Ok(Flow::Handled)
+                }
+            }
             sc::FUTEX_WAKE => self.futex_wake_call(pid, args[0], args[1]),
             sc::SPAWN => self.spawn_call(pid, args),
             sc::WAIT => self.wait(tid, pid, args[0], args[1] != 0),
@@ -546,14 +560,20 @@ impl System {
         pid: Pid,
         address: u64,
         expected: u64,
+        deadline: u64,
     ) -> Result<Flow, SysError> {
         let expected = u32::try_from(expected).map_err(|_| SysError::InvalidArgument)?;
         let (value, key) = self.user_u32(pid, address, None)?;
         if value != expected {
             return Err(SysError::TryAgain);
         }
+        if deadline != 0 && deadline <= crate::time::ticks() {
+            return Err(SysError::TimedOut);
+        }
         self.futexes.push((key, tid));
-        self.thread(tid).state = State::Futex;
+        let thread = self.thread(tid);
+        thread.state = State::Futex;
+        thread.deadline = (deadline != 0).then_some(deadline);
         Ok(Flow::Handled)
     }
 

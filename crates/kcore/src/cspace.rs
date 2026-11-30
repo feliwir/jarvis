@@ -136,9 +136,14 @@ impl CapStore {
         badge: u64,
     ) -> Result<CapId, CapError> {
         let cap = self.derivable(space, source, rights)?;
-        if cap.badge != 0 && badge != cap.badge {
-            return Err(CapError::BadgeLocked);
-        }
+        // A badged capability keeps its badge: 0 asks for that, anything
+        // else must match it.
+        let badge = match (cap.badge, badge) {
+            (0, badge) => badge,
+            (kept, 0) => kept,
+            (kept, asked) if asked == kept => kept,
+            _ => return Err(CapError::BadgeLocked),
+        };
         self.insert(Entry {
             cap: Capability {
                 rights,
@@ -527,10 +532,9 @@ mod tests {
             caps.derive(A, badged, Rights::SEND, 6),
             Err(CapError::BadgeLocked)
         );
-        assert_eq!(
-            caps.derive(A, badged, Rights::SEND, 0),
-            Err(CapError::BadgeLocked)
-        );
+        // Asking for no badge keeps the one there.
+        let copy = caps.derive(A, badged, Rights::SEND, 0).unwrap();
+        assert_eq!(caps.get(A, copy).unwrap().badge, 5);
         assert!(caps.derive(A, badged, Rights::SEND, 5).is_ok());
     }
 
