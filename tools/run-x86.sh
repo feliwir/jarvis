@@ -156,13 +156,7 @@ fi
 # it open: it grows to the configured size, and files in disk/ that it
 # lacks are copied onto it. Nothing on it is overwritten or removed.
 tool() { command -v "$1" || echo "/usr/sbin/$1"; }
-in_use=
-for fd in /proc/[0-9]*/fd/*; do
-    if [ "$(readlink "$fd" 2>/dev/null)" = "$(realpath "$disk")" ]; then
-        in_use=1
-        break
-    fi
-done
+in_use=$(find /proc/[0-9]*/fd -lname "$(realpath "$disk")" -print -quit 2>/dev/null || true)
 if [ -n "$in_use" ]; then
     echo "run-x86: the data disk is in use by another machine; not updating it" >&2
 else
