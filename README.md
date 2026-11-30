@@ -3,9 +3,10 @@
 An operating system in Rust: a capability-based microkernel with an AI daemon
 as a first-class part of the system.
 
-Status: milestone 0. The kernel boots on x86_64, prints to the serial console,
-runs a self-check of its capability and audit code, and powers off. There is
-no userspace and no AI code yet.
+Status: milestone 1. The kernel boots on x86_64, manages physical memory and
+its own heap, handles CPU exceptions, and runs a periodic timer interrupt. On
+every boot it runs a self-check of all of that and powers off. There is no
+userspace and no AI code yet.
 
 ## Design in brief
 
@@ -52,7 +53,7 @@ The first run downloads a pinned Limine bootloader release into `target/`.
 | # | Milestone |
 |---|-----------|
 | 0 | Kernel foundation: boot, console, capabilities, audit ring (done) |
-| 1 | Memory and traps: frame allocator, paging, heap, exceptions, timer |
+| 1 | Memory and traps: frame allocator, paging, heap, exceptions, timer (done) |
 | 2 | Tasks and IPC: userspace, scheduler, syscalls, capability transfer |
 | 3 | Core servers: init, process manager, virtio drivers, filesystem |
 | 4 | WebAssembly runtime with capability-mapped imports |
