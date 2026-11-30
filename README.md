@@ -70,6 +70,15 @@ shell prompt. There is no AI code yet.
   programs such as the uutils coreutils. WebAssembly components run untrusted
   apps, including ones the AI daemon generates on the device, each started
   with exactly the capabilities the user approved.
+- **The AI daemon** (`jarvisd`) keeps a local model loaded, reads the audit
+  stream, and answers questions over IPC; `jarvis QUESTION` asks it from
+  the shell. Each answer starts from instructions (replaceable through
+  `/mnt/data/jarvis/instructions.txt`) and facts gathered right then from
+  separate sources: running programs (from the process manager), what the
+  kernel recorded, mounted disks, time and memory. Those sources are to
+  become skills: services of their own, each holding only the
+  capabilities it needs, which the daemon calls as tools. For now the
+  daemon only reads: nothing is stored, and nothing leaves the machine.
 - **Graphics are optional.** The display server is an ordinary userspace
   server and nothing depends on it, so the system runs headless. The AI
   daemon's user channel is a protocol with a text frontend and, later, a
@@ -98,7 +107,7 @@ shell prompt. There is no AI code yet.
 | `crates/ext2fs` | The ext2 file system server |
 | `crates/demo` | Test program init starts in many roles |
 | `ports/relibc` | The Jarvis port of relibc: a patch and the platform layer |
-| `apps` | Unix programs in Rust: `jsh`, the shell; `infer`, local model inference with candle; `hello`, a test of `std` |
+| `apps` | Unix programs in Rust: `jsh`, the shell; `jarvisd`, the AI daemon, and `jarvis`, its frontend; `infer`, one-off inference; `llm`, the model library; `native`, native calls for `std` programs; `hello`, a test of `std` |
 | `tools/run-x86.sh` | Builds everything and boots it in QEMU via Limine and UEFI |
 | `tools/build-relibc.sh` | Fetches relibc at a pinned commit and builds it for Jarvis |
 | `tools/build-coreutils.sh` | Builds the uutils programs listed in `tools/coreutils.txt` |
@@ -195,6 +204,10 @@ capabilities it needs, and verifies the outcome:
   scratch disk across sector and request boundaries, and mounts the data
   disk: files are written, read back, renamed and removed through
   `/mnt/data`, and a rename across file systems is refused.
+- If the model is on the data disk, init starts **jarvisd** after the
+  other checks and asks it through **jarvis** what it knows: it must list
+  the running programs and the mounted disk. The interactive shell can
+  then ask it questions.
 - If the model is on the data disk (`tools/fetch-model.sh`, then delete
   `target/disk-x86.img` so it is made again), **infer** answers a short
   prompt with SmolLM2-135M, a quantised model, on the CPU through candle.
@@ -230,6 +243,8 @@ editing itself is tested on the host.
   every exec reads the whole program file into memory first.
 - No C headers yet: C programs cannot be compiled for Jarvis until relibc's
   headers are generated (they need `cbindgen`).
+- The assistant's answers are only as good as the model: SmolLM2-135M
+  gets simple facts right but rambles and invents beyond them.
 - There are no users or permissions; every process runs as root (uid 0)
   and sees the root it was given.
 - The kernel ends the run when no thread can continue and nothing is waiting
@@ -247,7 +262,7 @@ editing itself is tested on the host.
 | 4 | Core servers: init, syscall entry, information page, notifications, shared-memory queues and pipes, file system, terminal, programs from files (done) |
 | 5 | POSIX layer: data in messages, files as capabilities, pipe server, process manager, relibc port, Rust `std` programs, a shell, a first subset of uutils coreutils (done) |
 | 6 | Devices, storage and local inference: PCI, DMA, AVX, virtio block, ext2 and mount points, candle running a quantised model (done) |
-| 7 | AI daemon with a text frontend: audit consumer, model providers (local first), data policy |
+| 7 | AI daemon with a text frontend: audit consumer, local model, live context (first part done); next: skills as services with tool calls, a larger model |
 | 7b | Networking: virtio network, TCP/IP, sockets, TLS, remote model providers; a WebAssembly runtime with WASI |
 | 8 | Just-in-time apps: generate, review, approve, launch |
 | 9 | Graphics: display server, input, UI toolkit, graphical AI frontend |

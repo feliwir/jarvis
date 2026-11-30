@@ -293,10 +293,7 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
     check_disks(table, &mut buffer, &block_layout, root, checks);
     let terminal = check_terminal(table, &mut buffer, checks);
     let pipes = check_pipes(table, &mut buffer, image, image_size, checks);
-    check_processes(table, &mut buffer, root, pipes, terminal, checks);
-    root.close();
-    pipes.close();
-    terminal.close();
+    let manager = check_processes(table, &mut buffer, root, pipes, terminal, checks);
 
     // A blocking audit read wakes up when an event arrives. Older events
     // are taken first, so only a new one can end the wait.
@@ -311,6 +308,27 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
     }
     checks.check(saw_exit, "a blocking audit read saw the next exit");
     checks.check(wait(quick) == Ok(Exit::Code(0)), "the quick process exited");
+
+    // The assistant reads the audit stream from now on, so it starts
+    // after the checks that read it themselves.
+    let assistant = start_assistant(&mut buffer, manager, root, pipes, terminal, audit, checks);
+    if INTERACTIVE.load(core::sync::atomic::Ordering::Relaxed) {
+        interactive_shell(
+            &mut buffer,
+            manager,
+            root,
+            pipes,
+            terminal,
+            assistant,
+            checks,
+        );
+    }
+    if let Some(assistant) = assistant {
+        let _ = cap_delete(assistant);
+    }
+    root.close();
+    pipes.close();
+    terminal.close();
 }
 
 /// PCI configuration space through the legacy ports: an address
@@ -1251,7 +1269,7 @@ fn check_processes(
     pipes: File,
     terminal: File,
     checks: &mut Checks,
-) {
+) -> jarvis_user::process::Manager {
     use jarvis_user::file::READ_ACCESS;
     use jarvis_user::process::{
         EXITED, Error, Manager, NO_HANG, ProcessError, SIGNALED, SLOT_PIPES, SLOT_ROOT, Status,
@@ -1372,9 +1390,7 @@ fn check_processes(
 
     check_shell(buffer, manager, root, pipes, terminal, checks);
     check_inference(buffer, manager, root, pipes, terminal, checks);
-    if INTERACTIVE.load(core::sync::atomic::Ordering::Relaxed) {
-        interactive_shell(buffer, manager, root, pipes, terminal, checks);
-    }
+    manager
 }
 
 /// Set when the kernel command line asks for a shell after the checks.
@@ -1434,13 +1450,86 @@ fn check_inference(
     );
 }
 
+/// Starts the AI daemon if the model is on the data disk, and checks that
+/// it answers through the `jarvis` command. Returns the capability for
+/// asking it.
+fn start_assistant(
+    buffer: &mut MessageBuffer,
+    manager: jarvis_user::process::Manager,
+    root: File,
+    pipes: File,
+    terminal: File,
+    audit: CapId,
+    checks: &mut Checks,
+) -> Option<CapId> {
+    use jarvis_user::file::READ_ACCESS;
+    use jarvis_user::process::{
+        EXITED, SLOT_ASSISTANT, SLOT_AUDIT, SLOT_PIPES, SLOT_ROOT, SLOT_SERVE,
+    };
+    if root.stat_path(buffer, MODEL).is_err() {
+        let _ = println!(
+            checks.console,
+            "assistant: no model on the data disk, not started"
+        );
+        return None;
+    }
+    let endpoint = require(jarvis_user::endpoint_create_watching(), 210);
+    let ask = require(cap_derive(endpoint, Rights::SEND | Rights::GRANT, 1), 211);
+    let program = require_file(root.open(buffer, "bin/jarvisd", READ_ACCESS, 0), 212);
+    let files = [
+        (1, terminal.cap()),
+        (2, terminal.cap()),
+        (SLOT_ROOT, root.cap()),
+        (SLOT_PIPES, pipes.cap()),
+    ];
+    let special = [
+        (SLOT_SERVE, endpoint, Rights::RECV),
+        (SLOT_AUDIT, audit, Rights::OBSERVE),
+    ];
+    let started = manager.spawn_with(buffer, program, &["jarvisd"], &[], "/", &files, &special);
+    program.close();
+    let _ = cap_delete(endpoint);
+    checks.check(started.is_ok(), "start the assistant");
+
+    // Ask through the frontend, as a user would.
+    let frontend = require_file(root.open(buffer, "bin/jarvis", READ_ACCESS, 0), 213);
+    let (reader, writer) = require_file(pipes.pipe(buffer), 214);
+    let files = [
+        (1, writer.cap()),
+        (2, terminal.cap()),
+        (SLOT_ROOT, root.cap()),
+        (SLOT_PIPES, pipes.cap()),
+        (SLOT_ASSISTANT, ask),
+    ];
+    let pid = manager.spawn(buffer, frontend, &["jarvis", "--status"], &[], "/", &files);
+    frontend.close();
+    writer.close();
+    let mut output = [0u8; 2048];
+    let n = reader.read_full(buffer, &mut output).unwrap_or(0);
+    reader.close();
+    let status = pid.and_then(|pid| manager.wait(buffer, pid as i64, 0));
+    let facts = core::str::from_utf8(&output[..n]).unwrap_or("");
+    for line in facts.lines() {
+        let _ = println!(checks.console, "assistant knows: {line}");
+    }
+    checks.check(
+        status.is_ok_and(|s| s.how == EXITED && s.value == 0)
+            && facts.contains("jarvisd")
+            && facts.contains("/mnt/data"),
+        "the assistant reports the running programs and disks",
+    );
+    Some(ask)
+}
+
 /// Runs the shell on the terminal until it exits.
+#[allow(clippy::too_many_arguments)]
 fn interactive_shell(
     buffer: &mut MessageBuffer,
     manager: jarvis_user::process::Manager,
     root: File,
     pipes: File,
     terminal: File,
+    assistant: Option<CapId>,
     checks: &mut Checks,
 ) {
     use jarvis_user::file::READ_ACCESS;
@@ -1450,20 +1539,26 @@ fn interactive_shell(
         b"\nJarvis shell. Programs are in /bin; 'help' lists the built-ins, Ctrl-D or 'exit' powers off.\n\n",
     );
     let shell = require_file(root.open(buffer, "bin/jsh", READ_ACCESS, 0), 180);
-    let files = [
+    let all = [
         (0, terminal.cap()),
         (1, terminal.cap()),
         (2, terminal.cap()),
         (SLOT_ROOT, root.cap()),
         (SLOT_PIPES, pipes.cap()),
+        (
+            jarvis_user::process::SLOT_ASSISTANT,
+            assistant.unwrap_or(terminal.cap()),
+        ),
     ];
+    // The shell, and what it starts, can ask the assistant if it runs.
+    let files = &all[..if assistant.is_some() { 6 } else { 5 }];
     let started = manager.spawn(
         buffer,
         shell,
         &["jsh"],
         &["PATH=/bin", "HOME=/", "TERM=vt100"],
         "/",
-        &files,
+        files,
     );
     shell.close();
     match started.and_then(|pid| manager.wait(buffer, pid as i64, 0)) {

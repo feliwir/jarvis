@@ -13,6 +13,8 @@
 #   QEMU_ARGS   extra arguments appended to the QEMU command line
 #   JARVIS_KVM  0 to emulate the CPU even where KVM is available
 #   JARVIS_MEMORY  guest memory (default 4G)
+#   JARVIS_DISK, JARVIS_SCRATCH  other image files for the data and scratch
+#               disks, e.g. to run a second machine next to one in use
 #   JARVIS_EXTRA  more programs (paths, space-separated) to put on the boot
 #               image; init installs them in /bin like the others
 set -euo pipefail
@@ -40,7 +42,7 @@ for program in $programs; do packages="$packages -p $program"; done
 
 # Unix programs: Rust `std` programs linked against relibc for Jarvis. They
 # are always release builds, which are far smaller.
-apps="hello jsh"
+apps="hello jsh jarvis"
 echo "run-x86: building the C library and Unix programs" >&2
 "$root/tools/build-relibc.sh" >/dev/null
 apps_dir=$root/apps/target/x86_64-unknown-redox/release
@@ -52,15 +54,16 @@ for app in $apps; do
     fi
 done
 (cd "$root/apps" && cargo build --quiet --release)
-# Inference is built for CPUs with AVX2 and FMA, which its numeric kernels
+# Inference (infer, and jarvisd, the AI daemon) is built for CPUs with AVX2
+# and FMA, which its numeric kernels
 # only use when compiled for them; Jarvis enables AVX for programs, and
 # KVM passes the host CPU's features through.
 infer_dir=$root/apps/target/avx2/x86_64-unknown-redox/release
 if [ "$root/target/sysroot/lib/libc.a" -nt "$infer_dir/infer" ]; then
-    (cd "$root/apps" && cargo clean --quiet --release -p infer --target-dir target/avx2 2>/dev/null || true)
+    (cd "$root/apps" && cargo clean --quiet --release -p infer -p jarvisd --target-dir target/avx2 2>/dev/null || true)
 fi
 (cd "$root/apps" && RUSTFLAGS="-C relocation-model=static -C target-feature=+crt-static,+avx,+avx2,+fma,+f16c" \
-    cargo build --quiet --release -p infer --target-dir target/avx2)
+    cargo build --quiet --release -p infer -p jarvisd --target-dir target/avx2)
 coreutils_dir=$root/target/ports/coreutils/target/x86_64-unknown-redox/release
 "$root/tools/build-coreutils.sh"
 
@@ -102,8 +105,11 @@ fi
 
 # QEMU serves this directory as a FAT volume, which stands in for the EFI
 # system partition.
-esp=$root/target/esp-x86
-rm -rf "$esp"
+# One directory per run, so a machine already running from its own is
+# left alone; removed when QEMU exits.
+mkdir -p "$root/target/esp"
+esp=$(mktemp -d "$root/target/esp/run.XXXXXX")
+trap 'rm -rf "$esp"' EXIT
 mkdir -p "$esp/EFI/BOOT" "$esp/boot"
 cp "$limine/BOOTX64.EFI" "$esp/EFI/BOOT/"
 cp "$kernel" "$esp/boot/jarvis-kernel"
@@ -121,8 +127,10 @@ cp "$kernel" "$esp/boot/jarvis-kernel"
         printf '    module_path: boot():/boot/%s\n' "$app"
     done
     cp "$coreutils_dir/coreutils" "$esp/boot/coreutils"
-    cp "$infer_dir/infer" "$esp/boot/infer"
-    printf '    module_path: boot():/boot/infer\n'
+    for program in infer jarvisd; do
+        cp "$infer_dir/$program" "$esp/boot/$program"
+        printf '    module_path: boot():/boot/%s\n' "$program"
+    done
     printf '    module_path: boot():/boot/coreutils\n'
     for extra in ${JARVIS_EXTRA:-}; do
         cp "$extra" "$esp/boot/$(basename "$extra")"
@@ -136,7 +144,7 @@ status=0
 # made once from the files in disk/ and kept from boot to boot; it is
 # mounted at /mnt/data. Delete the image to make it again. The scratch
 # disk has no file system; the boot checks write to it.
-disk=$root/target/disk-x86.img
+disk=${JARVIS_DISK:-$root/target/disk-x86.img}
 magic=$( (od -An -tx2 -j1080 -N2 "$disk" 2>/dev/null || true) | tr -d ' ')
 if [ "$magic" != "ef53" ]; then
     rm -f "$disk"
@@ -144,7 +152,7 @@ if [ "$magic" != "ef53" ]; then
     "$(command -v mke2fs || echo /usr/sbin/mke2fs)" -q -F -t ext2 -O ^dir_index,^resize_inode -b 4096 -L data \
         -d "$root/disk" "$disk" 1G
 fi
-scratch=$root/target/scratch-x86.img
+scratch=${JARVIS_SCRATCH:-$root/target/scratch-x86.img}
 if [ ! -f "$scratch" ]; then
     truncate -s 64M "$scratch"
 fi

@@ -1,0 +1,10 @@
+[package]
+name = "jarvis-native"
+description = "Native Jarvis calls for Rust std programs: capabilities, messages, audit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+jarvis-abi = { path = "../../crates/abi" }
+jarvis-proto = { path = "../../crates/proto" }

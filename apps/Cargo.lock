@@ -608,9 +608,7 @@ dependencies = [
 name = "infer"
 version = "0.0.1"
 dependencies = [
- "candle-core",
- "candle-transformers",
- "tokenizers",
+ "llm",
 ]
 
 [[package]]
@@ -627,6 +625,39 @@ name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
+name = "jarvis"
+version = "0.0.1"
+dependencies = [
+ "jarvis-native",
+ "jarvis-proto",
+]
+
+[[package]]
+name = "jarvis-abi"
+version = "0.0.1"
+
+[[package]]
+name = "jarvis-native"
+version = "0.0.1"
+dependencies = [
+ "jarvis-abi",
+ "jarvis-proto",
+]
+
+[[package]]
+name = "jarvis-proto"
+version = "0.0.1"
+
+[[package]]
+name = "jarvisd"
+version = "0.0.1"
+dependencies = [
+ "jarvis-native",
+ "jarvis-proto",
+ "llm",
+]
 
 [[package]]
 name = "js-sys"
@@ -653,6 +684,15 @@ name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
+
+[[package]]
+name = "llm"
+version = "0.0.1"
+dependencies = [
+ "candle-core",
+ "candle-transformers",
+ "tokenizers",
+]
 
 [[package]]
 name = "log"
