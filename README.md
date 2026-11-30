@@ -3,10 +3,11 @@
 An operating system in Rust: a capability-based microkernel with an AI daemon
 as a first-class part of the system.
 
-Status: milestone 1. The kernel boots on x86_64, manages physical memory and
-its own heap, handles CPU exceptions, and runs a periodic timer interrupt. On
-every boot it runs a self-check of all of that and powers off. There is no
-userspace and no AI code yet.
+Status: milestone 2. The kernel boots on x86_64, loads a program into
+isolated user-mode tasks, schedules them preemptively, and lets them talk
+through capability-checked system calls and message passing. Every boot runs
+a scenario that exercises this and checks the result. There are no drivers,
+no filesystem and no AI code yet.
 
 ## Design in brief
 
@@ -29,6 +30,8 @@ userspace and no AI code yet.
 | `crates/abi` | Types shared by kernel and userspace |
 | `crates/kcore` | Hardware-independent kernel logic, unit-tested on the host |
 | `crates/kernel` | The kernel binary; `src/arch/<name>` holds per-architecture code |
+| `crates/user` | Runtime for native userspace programs: system calls, panic handling |
+| `crates/demo` | Test program the kernel runs at boot, in several roles |
 | `tools/run-x86.sh` | Boots a kernel image in QEMU via Limine and UEFI |
 
 ## Build and run
@@ -43,10 +46,39 @@ sudo apt install qemu-system-x86 ovmf
 | Command | Does |
 |---------|------|
 | `cargo test` | Host unit tests for `abi` and `kcore` |
-| `cargo build-x86` | Builds the kernel for `x86_64-unknown-none` |
-| `cargo run-x86` | Boots it in QEMU; exits 0 if the kernel self-check passes |
+| `cargo build-x86` | Builds the kernel and the test program for `x86_64-unknown-none` |
+| `cargo lint-x86` | Runs clippy on both |
+| `cargo run-x86` | Boots them in QEMU; exits 0 if every check passes |
 
 The first run downloads a pinned Limine bootloader release into `target/`.
+
+## What a boot checks
+
+The kernel starts `jarvis-demo` four times and verifies the outcome when all
+have finished:
+
+- **client** and **server** exchange two messages over an endpoint. The
+  server starts without a console and can only print after the client passes
+  it one, reduced to write-only.
+- Both try things they hold no right for (guessed handles, the wrong
+  direction on the endpoint, adding rights while passing a capability on,
+  pointers into kernel memory) and must be refused.
+- **spinner** computes without ever calling the kernel, so the others only
+  finish if the timer preempts it.
+- **intruder** reads kernel memory and must be stopped without affecting
+  anything else.
+- Every refusal, message, capability transfer, start and exit must appear in
+  the audit stream, and all memory of exited tasks must be returned.
+
+## Known limits
+
+- A capability passed to another task is an independent copy: revoking the
+  original does not yet revoke it.
+- System calls use a software interrupt, and the kernel saves no
+  floating-point state; userspace is built without it.
+- One CPU, legacy timer and interrupt controller.
+- Nothing wakes a waiting task except another task, so the kernel ends the
+  run when no task can continue.
 
 ## Roadmap
 
@@ -54,7 +86,7 @@ The first run downloads a pinned Limine bootloader release into `target/`.
 |---|-----------|
 | 0 | Kernel foundation: boot, console, capabilities, audit ring (done) |
 | 1 | Memory and traps: frame allocator, paging, heap, exceptions, timer (done) |
-| 2 | Tasks and IPC: userspace, scheduler, syscalls, capability transfer |
+| 2 | Tasks and IPC: userspace, scheduler, syscalls, capability transfer (done) |
 | 3 | Core servers: init, process manager, virtio drivers, filesystem |
 | 4 | WebAssembly runtime with capability-mapped imports |
 | 5 | AI daemon: audit consumer, model providers, data policy, user channel |
