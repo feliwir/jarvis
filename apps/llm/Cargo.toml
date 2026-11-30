@@ -8,4 +8,6 @@ license.workspace = true
 [dependencies]
 candle-core = { version = "0.9", default-features = false }
 candle-transformers = { version = "0.9", default-features = false }
+candle-nn = { version = "0.9", default-features = false }
+tracing = "0.1"
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }

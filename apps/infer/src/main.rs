@@ -50,7 +50,7 @@ fn run() -> Result<(), String> {
                 .into(),
         );
     }
-    let mut model = Model::load(&model_path, &tokenizer_path)?;
+    let model = Model::load(&model_path, &tokenizer_path)?;
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     let report = model.chat(&system, &words.join(" "), &sampling, |text| {

@@ -1,19 +1,30 @@
 //! Local language models: a quantised GGUF model of the Llama family
 //! (SmolLM2, Llama, Mistral, ...) or of Qwen2 (Qwen2, Qwen2.5), loaded
-//! with candle, chatted with in the ChatML format.
+//! with candle, talked to in the ChatML format.
+//!
+//! A [`Conversation`] keeps its own copy of the model's cache of processed
+//! tokens (the weights themselves are shared), so continuing it only costs
+//! the new tokens, and several conversations can be kept side by side.
 
 use std::time::{Duration, Instant};
 
 use candle_core::quantized::gguf_file;
 use candle_core::{Device, Tensor};
 use candle_transformers::generation::LogitsProcessor;
-use candle_transformers::models::{quantized_llama, quantized_qwen2};
+use candle_transformers::models::quantized_llama;
+
+mod qwen2;
+use qwen2 as quantized_qwen2;
 use tokenizers::Tokenizer;
 
 pub const DEFAULT_MODEL: &str = "/mnt/data/models/qwen2.5-1.5b-instruct-q4_k_m.gguf";
 pub const DEFAULT_TOKENIZER: &str = "/mnt/data/models/qwen2.5-1.5b-instruct-tokenizer.json";
+/// The end of a turn in ChatML.
+const END_OF_TURN: &str = "<|im_end|>";
 
-/// The model's weights, by architecture.
+/// The model's weights and its cache, by architecture. Cloning shares the
+/// weights and copies the cache.
+#[derive(Clone)]
 enum Weights {
     Llama(quantized_llama::ModelWeights),
     Qwen2(quantized_qwen2::ModelWeights),
@@ -27,13 +38,12 @@ impl Weights {
         }
     }
 }
-/// The end of a turn in the ChatML format SmolLM2 and Qwen use.
-const END_OF_TURN: &str = "<|im_end|>";
 
 pub struct Model {
     weights: Weights,
     tokenizer: Tokenizer,
     device: Device,
+    end: Option<u32>,
     /// How long loading took.
     pub load_time: Duration,
 }
@@ -56,8 +66,9 @@ impl Default for Sampling {
     }
 }
 
-/// How a generation went.
+/// How a reply went.
 pub struct Report {
+    /// Tokens processed before generating (new ones only).
     pub prompt_tokens: usize,
     pub prompt_time: Duration,
     pub tokens: usize,
@@ -68,6 +79,30 @@ impl Report {
     pub fn tokens_per_second(&self) -> f64 {
         self.tokens as f64 / (self.time - self.prompt_time).as_secs_f64().max(1e-9)
     }
+}
+
+/// A conversation: its text as tokens, and the model state for them.
+#[derive(Clone)]
+pub struct Conversation {
+    weights: Weights,
+    tokens: Vec<u32>,
+    /// How many of `tokens` the cache holds.
+    processed: usize,
+}
+
+impl Conversation {
+    /// Tokens in the conversation so far.
+    pub fn len(&self) -> usize {
+        self.tokens.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
+}
+
+fn error(e: candle_core::Error) -> String {
+    e.to_string()
 }
 
 impl Model {
@@ -93,82 +128,153 @@ impl Model {
                 ));
             }
         }
-        .map_err(|e| e.to_string())?;
+        .map_err(error)?;
         let tokenizer = Tokenizer::from_file(tokenizer).map_err(|e| format!("{tokenizer}: {e}"))?;
+        let end = tokenizer.token_to_id(END_OF_TURN);
         Ok(Self {
             weights,
             tokenizer,
             device,
+            end,
             load_time: started.elapsed(),
         })
     }
 
-    /// Answers `user` after the `system` instructions, calling `text` with
-    /// each piece of the answer as it is decoded.
+    fn encode(&self, text: &str) -> Result<Vec<u32>, String> {
+        Ok(self
+            .tokenizer
+            .encode(text, false)
+            .map_err(|e| e.to_string())?
+            .get_ids()
+            .to_vec())
+    }
+
+    /// A new conversation with `system` as its instructions. Cloning the
+    /// result is a cheap way to start many conversations from the same
+    /// instructions.
+    pub fn start(&self, system: &str) -> Result<Conversation, String> {
+        let mut conversation = Conversation {
+            weights: self.weights.clone(),
+            tokens: Vec::new(),
+            processed: 0,
+        };
+        self.add(&mut conversation, "system", system)?;
+        self.process(&mut conversation)?;
+        Ok(conversation)
+    }
+
+    /// Adds a turn by `role` ("user", "assistant", "tool") to the
+    /// conversation; it is processed with the next reply.
+    pub fn add(
+        &self,
+        conversation: &mut Conversation,
+        role: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        let tokens = self.encode(&format!("<|im_start|>{role}\n{text}{END_OF_TURN}\n"))?;
+        conversation.tokens.extend(tokens);
+        Ok(())
+    }
+
+    /// Feeds the conversation's unprocessed tokens through the model, and
+    /// returns the logits after the last one. All at once into an empty
+    /// cache; one by one after that, as candle's quantised models only
+    /// handle several new tokens when nothing came before.
+    fn process(&self, conversation: &mut Conversation) -> Result<Tensor, String> {
+        let start = conversation.processed;
+        let new = &conversation.tokens[start..];
+        if new.is_empty() {
+            return Err("nothing to process".into());
+        }
+        let logits = if start == 0 {
+            let input = Tensor::new(new, &self.device)
+                .and_then(|t| t.unsqueeze(0))
+                .map_err(error)?;
+            conversation.weights.forward(&input, 0).map_err(error)?
+        } else {
+            let mut last = None;
+            for (offset, &token) in new.iter().enumerate() {
+                let input = Tensor::new(&[token], &self.device)
+                    .and_then(|t| t.unsqueeze(0))
+                    .map_err(error)?;
+                last = Some(
+                    conversation
+                        .weights
+                        .forward(&input, start + offset)
+                        .map_err(error)?,
+                );
+            }
+            last.expect("at least one new token")
+        };
+        conversation.processed = conversation.tokens.len();
+        logits.squeeze(0).map_err(error)
+    }
+
+    /// Generates the assistant's next turn, calling `text` with each piece
+    /// as it is decoded, and adds it to the conversation.
+    pub fn reply(
+        &self,
+        conversation: &mut Conversation,
+        sampling: &Sampling,
+        mut text: impl FnMut(&str),
+    ) -> Result<(String, Report), String> {
+        let opening = self.encode("<|im_start|>assistant\n")?;
+        conversation.tokens.extend(opening);
+        let temperature = (sampling.temperature > 0.0).then_some(sampling.temperature);
+        let mut sampler = LogitsProcessor::new(sampling.seed, temperature, None);
+
+        let started = Instant::now();
+        let prompt_tokens = conversation.tokens.len() - conversation.processed;
+        let logits = self.process(conversation)?;
+        let mut next = sampler.sample(&logits).map_err(error)?;
+        let prompt_time = started.elapsed();
+
+        let first = conversation.tokens.len();
+        let mut printed = 0;
+        let mut decoded = String::new();
+        for _ in 0..sampling.max_tokens {
+            if Some(next) == self.end {
+                break;
+            }
+            conversation.tokens.push(next);
+            if let Ok(so_far) = self.tokenizer.decode(&conversation.tokens[first..], true)
+                && so_far.len() > printed
+                && so_far.is_char_boundary(printed)
+            {
+                text(&so_far[printed..]);
+                printed = so_far.len();
+                decoded = so_far;
+            }
+            let logits = self.process(conversation)?;
+            next = sampler.sample(&logits).map_err(error)?;
+        }
+        let generated = conversation.tokens.len() - first;
+        // The turn ends as ChatML ends turns; processed with the next one.
+        let closing = self.encode(&format!("{END_OF_TURN}\n"))?;
+        conversation.tokens.extend(closing);
+        Ok((
+            decoded,
+            Report {
+                prompt_tokens,
+                prompt_time,
+                tokens: generated,
+                time: started.elapsed(),
+            },
+        ))
+    }
+
+    /// Answers `user` after the `system` instructions in a conversation of
+    /// its own.
     pub fn chat(
-        &mut self,
+        &self,
         system: &str,
         user: &str,
         sampling: &Sampling,
-        mut text: impl FnMut(&str),
+        text: impl FnMut(&str),
     ) -> Result<Report, String> {
-        let prompt = format!(
-            "<|im_start|>system\n{system}{END_OF_TURN}\n<|im_start|>user\n{user}{END_OF_TURN}\n\
-             <|im_start|>assistant\n"
-        );
-        let tokens = self
-            .tokenizer
-            .encode(prompt, false)
-            .map_err(|e| e.to_string())?
-            .get_ids()
-            .to_vec();
-        let end = self.tokenizer.token_to_id(END_OF_TURN);
-        let temperature = (sampling.temperature > 0.0).then_some(sampling.temperature);
-        let mut sampler = LogitsProcessor::new(sampling.seed, temperature, None);
-        let error = |e: candle_core::Error| e.to_string();
-
-        let started = Instant::now();
-        // Position 0 starts the model's cache of earlier tokens afresh.
-        let input = Tensor::new(tokens.as_slice(), &self.device)
-            .and_then(|t| t.unsqueeze(0))
-            .map_err(error)?;
-        let logits = self.weights.forward(&input, 0).map_err(error)?;
-        let mut next = sampler
-            .sample(&logits.squeeze(0).map_err(error)?)
-            .map_err(error)?;
-        let prompt_time = started.elapsed();
-
-        let mut generated = Vec::new();
-        let mut printed = 0;
-        for index in 0..sampling.max_tokens {
-            if Some(next) == end {
-                break;
-            }
-            generated.push(next);
-            // Hand on what decodes to whole characters so far.
-            if let Ok(decoded) = self.tokenizer.decode(&generated, true)
-                && decoded.len() > printed
-                && decoded.is_char_boundary(printed)
-            {
-                text(&decoded[printed..]);
-                printed = decoded.len();
-            }
-            let input = Tensor::new(&[next], &self.device)
-                .and_then(|t| t.unsqueeze(0))
-                .map_err(error)?;
-            let logits = self
-                .weights
-                .forward(&input, tokens.len() + index)
-                .map_err(error)?;
-            next = sampler
-                .sample(&logits.squeeze(0).map_err(error)?)
-                .map_err(error)?;
-        }
-        Ok(Report {
-            prompt_tokens: tokens.len(),
-            prompt_time,
-            tokens: generated.len(),
-            time: started.elapsed(),
-        })
+        let mut conversation = self.start(system)?;
+        self.add(&mut conversation, "user", user)?;
+        self.reply(&mut conversation, sampling, text)
+            .map(|(_, report)| report)
     }
 }

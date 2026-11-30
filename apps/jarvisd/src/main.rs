@@ -1,38 +1,40 @@
 //! jarvisd, the AI daemon.
 //!
-//! Keeps a local language model loaded, watches the kernel's audit stream,
-//! and answers questions about the system over IPC (protocol in
-//! `jarvis_proto::assistant`). Each answer starts from a system prompt
-//! made of fixed instructions and the facts the context sources report
-//! right then: what runs, what the kernel recorded, storage, time and
-//! memory. The sources are separate on purpose: each is to become a skill
-//! service of its own.
+//! Keeps a local language model loaded and answers questions over IPC
+//! (protocol in `jarvis_proto::assistant`), remembering each conversation
+//! until it is reset. What the model knows about the system it learns by
+//! calling tools: those of the skills init registered (separate processes,
+//! protocol in `jarvis_proto::skill`) and one of its own, a summary of the
+//! kernel's audit stream, which it follows in a thread of its own.
 //!
-//! What it may do is what it holds: the audit stream (to read), its
-//! endpoint, and the files of an ordinary process. It changes nothing on
-//! the system. Data policy: observations stay in memory; nothing is
-//! written or sent anywhere.
+//! What it may do is what it and its skills hold. Data policy for now:
+//! conversations and observations stay in memory; nothing is written or
+//! sent anywhere.
 //!
 //! Started by init with an endpoint to serve on (slot `SLOT_SERVE`) and
 //! the audit stream (`SLOT_AUDIT`).
 
-use std::collections::VecDeque;
-use std::fmt::Write as _;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use jarvis_native::{AuditKind, SLOT_AUDIT, SLOT_SERVE};
-use jarvis_proto::assistant;
-use llm::{Model, Sampling};
+use jarvis_native::{AuditKind, CapId, SLOT_AUDIT, SLOT_SERVE};
+use jarvis_proto::{assistant, skill};
+use llm::{Conversation, Model, Sampling};
+use serde_json::{Value, json};
 
 /// Where the fixed instructions can be replaced without rebuilding.
 const INSTRUCTIONS_FILE: &str = "/mnt/data/jarvis/instructions.txt";
 const INSTRUCTIONS: &str = "You are Jarvis, the assistant built into the Jarvis operating \
 system. Jarvis is a capability-based microkernel system: programs can only reach what they \
-were given capabilities for, and the kernel records every security-relevant operation in \
-an audit stream that you can read. Answer briefly and only from the facts below; if they \
-do not say, say that you do not know.";
-/// Audit events kept for the context.
+were given capabilities for, and the kernel records every security-relevant operation in an \
+audit stream. To learn about the system, call the tools; never guess what they would say. \
+Answer briefly. If neither the tools nor the conversation tell you, say that you do not know.";
+/// Tool calls in one answer, at most.
+const MAX_ROUNDS: usize = 4;
+/// A conversation longer than this, in tokens, starts over.
+const MAX_CONVERSATION: usize = 6000;
+/// Audit events kept.
 const RECENT: usize = 64;
 
 /// What the audit stream showed since the daemon started.
@@ -46,7 +48,7 @@ struct Observations {
 }
 
 /// Reads the audit stream for good, keeping counts and the latest events.
-fn watch_audit(stream: jarvis_native::CapId, observations: Arc<Mutex<Observations>>) {
+fn watch_audit(stream: CapId, observations: Arc<Mutex<Observations>>) {
     loop {
         let Ok(event) = jarvis_native::audit_read(stream, true) else {
             return;
@@ -64,56 +66,11 @@ fn watch_audit(stream: jarvis_native::CapId, observations: Arc<Mutex<Observation
     }
 }
 
-// ---- context sources ----
-
-fn time_and_memory(out: &mut String) {
-    let info = jarvis_native::system_info();
-    let uptime = info.ticks / info.tick_hz.max(1) as u64;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let (days, rest) = (now / 86_400, now % 86_400);
-    let (year, month, day) = civil_from_days(days as i64);
-    let _ = writeln!(
-        out,
-        "- It is {year:04}-{month:02}-{day:02} {:02}:{:02} UTC. The system has been up for {} minutes.",
-        rest / 3600,
-        rest % 3600 / 60,
-        uptime / 60
-    );
-    let _ = writeln!(
-        out,
-        "- Free memory: {} MiB.",
-        info.free_frames * 4096 / (1024 * 1024)
-    );
-}
-
-fn processes(out: &mut String) {
-    match jarvis_native::processes() {
-        Ok(list) => {
-            let running: Vec<String> = list
-                .iter()
-                .filter(|p| !p.ended)
-                .map(|p| format!("{} (process {})", p.name, p.pid))
-                .collect();
-            let _ = writeln!(
-                out,
-                "- {} programs are running: {}.",
-                running.len(),
-                running.join(", ")
-            );
-        }
-        Err(_) => out.push_str("- The list of programs is not available.\n"),
-    }
-}
-
-fn audit(out: &mut String, observations: &Mutex<Observations>) {
+fn audit_summary(observations: &Mutex<Observations>) -> String {
     let seen = observations.lock().unwrap();
     let count = |kind: AuditKind| seen.counts[kind as usize];
-    let _ = writeln!(
-        out,
-        "- Since the assistant started, the kernel recorded {} program starts, {} exits, \
+    let mut text = format!(
+        "Since the assistant started, the kernel recorded {} program starts, {} exits, \
          {} programs stopped for faults, and {} refused operations.",
         count(AuditKind::TaskSpawn),
         count(AuditKind::TaskExit),
@@ -121,23 +78,43 @@ fn audit(out: &mut String, observations: &Mutex<Observations>) {
         count(AuditKind::CapDenied)
     );
     if seen.lost > 0 {
-        let _ = writeln!(out, "- {} audit events were missed.", seen.lost);
+        text.push_str(&format!(" {} events were missed.", seen.lost));
     }
+    text
 }
 
-fn storage(out: &mut String) {
-    let mounted: Vec<String> = std::fs::read_dir("/mnt")
-        .map(|dir| {
-            dir.filter_map(|entry| entry.ok())
-                .map(|entry| format!("/mnt/{}", entry.file_name().to_string_lossy()))
-                .collect()
-        })
-        .unwrap_or_default();
-    if mounted.is_empty() {
-        out.push_str("- No disks are mounted.\n");
-    } else {
-        let _ = writeln!(out, "- Disks are mounted at {}.", mounted.join(", "));
-    }
+/// A registered skill: its endpoint and the names of its tools.
+struct Skill {
+    endpoint: CapId,
+    tools: Vec<String>,
+}
+
+struct Daemon {
+    model: Model,
+    sampling: Sampling,
+    observations: Arc<Mutex<Observations>>,
+    skills: Vec<Skill>,
+    /// Tool descriptions in the format the model was trained on.
+    tool_schemas: Vec<Value>,
+    /// The instructions already processed, to start conversations from;
+    /// made again when the tools change.
+    base: Option<Conversation>,
+    conversations: HashMap<u64, Conversation>,
+}
+
+/// The current time, for the model, which has no clock of its own.
+fn now() -> String {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (year, month, day) = civil_from_days((seconds / 86_400) as i64);
+    let rest = seconds % 86_400;
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        rest / 3600,
+        rest % 3600 / 60
+    )
 }
 
 /// Gregorian date of a day count since 1970-01-01.
@@ -154,18 +131,160 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year, month, day)
 }
 
-/// The facts every answer starts from.
-fn context(observations: &Mutex<Observations>) -> String {
-    let mut facts = String::new();
-    time_and_memory(&mut facts);
-    processes(&mut facts);
-    audit(&mut facts, observations);
-    storage(&mut facts);
-    facts
+/// The tool calls in a reply: `<tool_call>{json}</tool_call>`, as Qwen2.5
+/// writes them.
+fn tool_calls(reply: &str) -> Vec<Value> {
+    let mut calls = Vec::new();
+    let mut rest = reply;
+    while let Some(start) = rest.find("<tool_call>") {
+        let after = &rest[start + "<tool_call>".len()..];
+        let Some(end) = after.find("</tool_call>") else {
+            break;
+        };
+        if let Ok(call) = serde_json::from_str::<Value>(after[..end].trim()) {
+            calls.push(call);
+        }
+        rest = &after[end + "</tool_call>".len()..];
+    }
+    calls
 }
 
-fn instructions() -> String {
-    std::fs::read_to_string(INSTRUCTIONS_FILE).unwrap_or_else(|_| INSTRUCTIONS.to_string())
+impl Daemon {
+    fn instructions() -> String {
+        std::fs::read_to_string(INSTRUCTIONS_FILE).unwrap_or_else(|_| INSTRUCTIONS.to_string())
+    }
+
+    /// The instructions with the tools, in Qwen2.5's tool-calling format.
+    fn system_prompt(&self) -> String {
+        let tools: Vec<String> = self.tool_schemas.iter().map(Value::to_string).collect();
+        format!(
+            "{}\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+             You are provided with function signatures within <tools></tools> XML tags:\n\
+             <tools>\n{}\n</tools>\n\n\
+             For each function call, return a json object with function name and arguments \
+             within <tool_call></tool_call> XML tags:\n<tool_call>\n\
+             {{\"name\": <function-name>, \"arguments\": <args-json-object>}}\n</tool_call>",
+            Self::instructions(),
+            tools.join("\n")
+        )
+    }
+
+    fn register(&mut self, endpoint: CapId) -> Result<usize, String> {
+        let reply = jarvis_native::call_endpoint(endpoint, [skill::DESCRIBE, 0, 0, 0], &[])
+            .map_err(|e| format!("{e:?}"))?;
+        let tools: Vec<Value> =
+            serde_json::from_slice(&reply.data).map_err(|e| format!("not JSON: {e}"))?;
+        let mut names = Vec::new();
+        for tool in tools {
+            let Some(name) = tool["name"].as_str() else {
+                continue;
+            };
+            names.push(name.to_string());
+            self.tool_schemas
+                .push(json!({"type": "function", "function": tool}));
+        }
+        let count = names.len();
+        self.skills.push(Skill {
+            endpoint,
+            tools: names,
+        });
+        // Conversations so far know only the old tools.
+        self.base = None;
+        self.conversations.clear();
+        Ok(count)
+    }
+
+    /// Runs one tool call; returns the result for the model.
+    fn invoke(&self, call: &Value) -> String {
+        let name = call["name"].as_str().unwrap_or("");
+        if name == "kernel_audit_summary" {
+            return audit_summary(&self.observations);
+        }
+        let Some(skill) = self
+            .skills
+            .iter()
+            .find(|skill| skill.tools.iter().any(|tool| tool == name))
+        else {
+            return format!("There is no tool named {name}.");
+        };
+        let request = call.to_string();
+        match jarvis_native::call_endpoint(
+            skill.endpoint,
+            [skill::INVOKE, 0, 0, 0],
+            request.as_bytes(),
+        ) {
+            Ok(reply) => String::from_utf8_lossy(&reply.data).into_owned(),
+            Err(error) => format!("The skill did not answer ({error:?})."),
+        }
+    }
+
+    fn conversation(&mut self, id: u64) -> Result<Conversation, String> {
+        if let Some(conversation) = self.conversations.remove(&id)
+            && conversation.len() < MAX_CONVERSATION
+        {
+            return Ok(conversation);
+        }
+        if self.base.is_none() {
+            self.base = Some(self.model.start(&self.system_prompt())?);
+        }
+        Ok(self.base.clone().expect("made above"))
+    }
+
+    /// Answers a question in conversation `id`; returns the trace of tool
+    /// calls and the answer.
+    fn ask(&mut self, id: u64, question: &str) -> Result<(String, String), String> {
+        let mut conversation = self.conversation(id)?;
+        let mut trace = String::new();
+        self.model.add(
+            &mut conversation,
+            "user",
+            &format!("{question}\n\n(It is now {}.)", now()),
+        )?;
+        let mut answer = String::new();
+        for round in 0..=MAX_ROUNDS {
+            let (reply, _) = self
+                .model
+                .reply(&mut conversation, &self.sampling, |_| {})?;
+            let calls = tool_calls(&reply);
+            if calls.is_empty() || round == MAX_ROUNDS {
+                answer = reply;
+                break;
+            }
+            let mut results = String::new();
+            for call in &calls {
+                trace.push_str(&format!(
+                    "{} {}\n",
+                    call["name"].as_str().unwrap_or("?"),
+                    call.get("arguments")
+                        .map(Value::to_string)
+                        .unwrap_or_default()
+                ));
+                results.push_str(&format!(
+                    "<tool_response>\n{}\n</tool_response>\n",
+                    self.invoke(call)
+                ));
+            }
+            self.model
+                .add(&mut conversation, "user", results.trim_end())?;
+        }
+        self.conversations.insert(id, conversation);
+        Ok((trace, answer.trim().to_string()))
+    }
+
+    fn status(&self) -> String {
+        let mut text = format!(
+            "Model: {}\nConversations remembered: {}\n{}\nTools:\n- kernel_audit_summary (built in)\n",
+            llm::DEFAULT_MODEL,
+            self.conversations.len(),
+            audit_summary(&self.observations)
+        );
+        for (index, skill) in self.skills.iter().enumerate() {
+            for tool in &skill.tools {
+                text.push_str(&format!("- {tool} (skill {})\n", index + 1));
+            }
+        }
+        text
+    }
 }
 
 fn main() {
@@ -180,45 +299,73 @@ fn main() {
     let watched = observations.clone();
     std::thread::spawn(move || watch_audit(stream, watched));
 
-    let mut model = match Model::load(llm::DEFAULT_MODEL, llm::DEFAULT_TOKENIZER) {
-        Ok(model) => model,
+    eprintln!("jarvisd: loading {}", llm::DEFAULT_MODEL);
+    let model = match Model::load(llm::DEFAULT_MODEL, llm::DEFAULT_TOKENIZER) {
+        Ok(model) => {
+            eprintln!(
+                "jarvisd: model loaded in {:.1} s",
+                model.load_time.as_secs_f64()
+            );
+            model
+        }
         Err(message) => {
             eprintln!("jarvisd: {message}");
             std::process::exit(1);
         }
     };
-    let sampling = Sampling {
-        max_tokens: 160,
-        ..Sampling::default()
+    let mut daemon = Daemon {
+        model,
+        sampling: Sampling {
+            max_tokens: 300,
+            ..Sampling::default()
+        },
+        observations,
+        skills: Vec::new(),
+        tool_schemas: vec![json!({"type": "function", "function": {
+            "name": "kernel_audit_summary",
+            "description": "Counts what the kernel recorded since the assistant started: \
+                            program starts, exits, faults and refused operations.",
+            "parameters": {"type": "object", "properties": {}}
+        }})],
+        base: None,
+        conversations: HashMap::new(),
     };
 
     let mut request = jarvis_native::receive(endpoint);
     loop {
         let message = match request {
-            Ok(message) => message,
-            Err(_) => {
+            Ok(message) if !message.closed => message,
+            _ => {
                 request = jarvis_native::receive(endpoint);
                 continue;
             }
         };
-        if message.closed {
-            request = jarvis_native::receive(endpoint);
-            continue;
-        }
-        let facts = context(&observations);
-        let (status, answer) = match message.words[0] {
-            assistant::STATUS => (assistant::OK, facts),
+        let [op, conversation, _, _] = message.words;
+        let mut trace_length = 0;
+        let (status, reply) = match op {
+            assistant::STATUS => (assistant::OK, daemon.status()),
+            assistant::RESET => {
+                daemon.conversations.remove(&conversation);
+                (assistant::OK, String::new())
+            }
+            assistant::REGISTER if message.badge == assistant::REGISTRY_BADGE => {
+                match message
+                    .cap
+                    .ok_or("no skill endpoint".to_string())
+                    .and_then(|cap| daemon.register(cap))
+                {
+                    Ok(count) => (assistant::OK, format!("{count} tools")),
+                    Err(error) => (assistant::FAILED, error),
+                }
+            }
+            assistant::REGISTER => (assistant::DENIED, String::new()),
             assistant::ASK => match String::from_utf8(message.data) {
                 Ok(question) if !question.trim().is_empty() => {
-                    let system = format!(
-                        "{}\n\nFacts about the system right now:\n{facts}",
-                        instructions()
-                    );
-                    let mut answer = String::new();
-                    match model.chat(&system, question.trim(), &sampling, |text| {
-                        answer.push_str(text)
-                    }) {
-                        Ok(_) => (assistant::OK, answer),
+                    match daemon.ask(conversation, question.trim()) {
+                        Ok((trace, answer)) => {
+                            trace_length = trace.len();
+                            (assistant::OK, trace + &answer)
+                        }
                         Err(error) => (assistant::FAILED, error),
                     }
                 }
@@ -226,12 +373,15 @@ fn main() {
             },
             _ => (assistant::BAD_REQUEST, String::new()),
         };
-        // An answer longer than a message is cut at a character boundary.
-        let mut length = answer.len().min(jarvis_native::MESSAGE_DATA_MAX);
-        while !answer.is_char_boundary(length) {
+        // A reply longer than a message is cut at a character boundary.
+        let mut length = reply.len().min(jarvis_native::MESSAGE_DATA_MAX);
+        while !reply.is_char_boundary(length) {
             length -= 1;
         }
-        request =
-            jarvis_native::reply_receive(endpoint, [status, 0, 0, 0], &answer.as_bytes()[..length]);
+        request = jarvis_native::reply_receive(
+            endpoint,
+            [status, trace_length as u64, 0, 0],
+            &reply.as_bytes()[..length],
+        );
     }
 }

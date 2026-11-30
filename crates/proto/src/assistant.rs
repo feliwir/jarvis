@@ -2,15 +2,32 @@
 //!
 //! The first word of a call is the operation; data is UTF-8 text both
 //! ways. The reply's first word is [`OK`] or an error code.
+//!
+//! Questions belong to a conversation, named by a number the asker
+//! chooses (the `jarvis` command uses its shell's process id): the daemon
+//! remembers the conversation, in memory only, until [`RESET`] or until it
+//! grows too long.
 
-/// Data: a question → data: the answer.
+/// `[conversation]`, data: a question → `[OK, trace length]`, data: the
+/// tools the assistant used, one per line (trace length bytes), then the
+/// answer.
 pub const ASK: u64 = 1;
-/// → data: what the daemon knows about the system right now, as it would
-/// tell the model.
+/// → data: what the daemon knows about itself and its skills.
 pub const STATUS: u64 = 2;
+/// `[conversation]`: forget the conversation.
+pub const RESET: u64 = 3;
+/// Only with the registry capability (badge [`REGISTRY_BADGE`]):
+/// capability: a skill's endpoint (see [`crate::skill`]). The daemon asks
+/// it for its tools and offers them to the model from now on.
+pub const REGISTER: u64 = 4;
+
+/// Badge of the capability that may register skills; init keeps it.
+pub const REGISTRY_BADGE: u64 = 2;
 
 pub const OK: u64 = 0;
-/// The question is not text, or empty.
+/// The question is not text, or empty, or the operation is unknown.
 pub const BAD_REQUEST: u64 = 1;
 /// The model could not answer.
 pub const FAILED: u64 = 2;
+/// The caller may not do this.
+pub const DENIED: u64 = 3;

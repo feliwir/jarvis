@@ -657,6 +657,7 @@ dependencies = [
  "jarvis-native",
  "jarvis-proto",
  "llm",
+ "serde_json",
 ]
 
 [[package]]
@@ -690,8 +691,10 @@ name = "llm"
 version = "0.0.1"
 dependencies = [
  "candle-core",
+ "candle-nn",
  "candle-transformers",
  "tokenizers",
+ "tracing",
 ]
 
 [[package]]
@@ -1088,6 +1091,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9ce1fc6db65a611022b23a0dec6975d63fb80a302cb3388835ff02c097258d50"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "skills"
+version = "0.0.1"
+dependencies = [
+ "jarvis-native",
+ "jarvis-proto",
+ "serde_json",
 ]
 
 [[package]]

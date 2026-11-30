@@ -11,3 +11,5 @@ pub mod process;
 pub mod assistant;
 
 pub mod block;
+
+pub mod skill;

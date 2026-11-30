@@ -54,17 +54,20 @@ pub struct Message {
     pub badge: u64,
     pub words: [u64; 4],
     pub data: Vec<u8>,
+    /// A capability that came with the message.
+    pub cap: Option<CapId>,
     /// The kernel reports that the last capability with this badge is gone.
     pub closed: bool,
 }
 
 fn received(values: [u64; 6]) -> Result<Message, SysError> {
-    let (_, flags, length) = syscall::unpack_received(values[5]);
+    let (cap, flags, length) = syscall::unpack_received(values[5]);
     let data = buffer()?[..length.min(MESSAGE_DATA_MAX)].to_vec();
     Ok(Message {
         badge: values[0],
         words: [values[1], values[2], values[3], values[4]],
         data,
+        cap,
         closed: flags & syscall::CLOSED != 0,
     })
 }
@@ -93,6 +96,34 @@ pub fn reply_receive(endpoint: CapId, words: [u64; 4], data: &[u8]) -> Result<Me
     let info = describe(data)?;
     let [a, b, c, d] = words;
     call(syscall::REPLY_RECV, [endpoint.to_raw(), a, b, c, d, info]).and_then(received)
+}
+
+/// Calls `endpoint`, passing `cap` along (with send and grant rights).
+pub fn call_passing(endpoint: CapId, words: [u64; 4], cap: CapId) -> Result<Message, SysError> {
+    let transfer = Some((cap, Rights::SEND | Rights::GRANT));
+    let info = syscall::pack_message(transfer, 0).ok_or(SysError::InvalidArgument)?;
+    let [a, b, c, d] = words;
+    call(syscall::CALL, [endpoint.to_raw(), a, b, c, d, info]).and_then(received)
+}
+
+/// Serves requests on `endpoint` forever: `handle` gets each call's
+/// operation (first word), the other three words and its data, and
+/// returns the reply's first word and data. Notices of released badges
+/// are skipped.
+pub fn serve(endpoint: CapId, mut handle: impl FnMut(u64, [u64; 3], &[u8]) -> (u64, Vec<u8>)) -> ! {
+    let mut next = receive(endpoint);
+    loop {
+        let message = match next {
+            Ok(message) if !message.closed => message,
+            _ => {
+                next = receive(endpoint);
+                continue;
+            }
+        };
+        let [op, a, b, c] = message.words;
+        let (status, data) = handle(op, [a, b, c], &message.data);
+        next = reply_receive(endpoint, [status, 0, 0, 0], &data);
+    }
 }
 
 /// Takes the next audit event, waiting for one if `wait`.

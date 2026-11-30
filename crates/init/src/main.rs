@@ -818,6 +818,16 @@ fn check_messages(buffer: &mut MessageBuffer, image: CapId, image_size: u64, che
         "the endpoint reported both badges released",
     );
     let _ = cap_delete(endpoint);
+    // With the last capability that may receive gone, nobody can answer:
+    // a call fails at once instead of waiting forever.
+    let orphan = require(jarvis_user::endpoint_create(), 120);
+    let only_send = require(cap_derive(orphan, Rights::SEND | Rights::GRANT, 0), 121);
+    let _ = cap_delete(orphan);
+    checks.check(
+        jarvis_user::call_endpoint(only_send, [0; 4], None) == Err(SysError::PeerGone),
+        "calling an endpoint nobody can receive on fails",
+    );
+    let _ = cap_delete(only_send);
     let _ = println!(
         checks.console,
         "messages: data, saved replies, kill and released badges work"
@@ -1479,9 +1489,7 @@ fn start_assistant(
     checks: &mut Checks,
 ) -> Option<CapId> {
     use jarvis_user::file::READ_ACCESS;
-    use jarvis_user::process::{
-        EXITED, SLOT_ASSISTANT, SLOT_AUDIT, SLOT_PIPES, SLOT_ROOT, SLOT_SERVE,
-    };
+    use jarvis_user::process::{SLOT_AUDIT, SLOT_PIPES, SLOT_ROOT, SLOT_SERVE};
     if root.stat_path(buffer, ASSISTANT_MODEL).is_err() {
         let _ = println!(
             checks.console,
@@ -1504,37 +1512,173 @@ fn start_assistant(
     ];
     let started = manager.spawn_with(buffer, program, &["jarvisd"], &[], "/", &files, &special);
     program.close();
+    // The capability that registers skills; init keeps it.
+    let registry = require(
+        cap_derive(
+            endpoint,
+            Rights::SEND | Rights::GRANT,
+            jarvis_proto::assistant::REGISTRY_BADGE,
+        ),
+        215,
+    );
     let _ = cap_delete(endpoint);
     checks.check(started.is_ok(), "start the assistant");
 
+    // The skills: each a process with only what its tools need, and an
+    // endpoint the assistant calls it on.
+    let data_disk = root.open(
+        buffer,
+        "mnt/data",
+        jarvis_user::file::DIRECTORY | READ_ACCESS,
+        0,
+    );
+    let mut registered = 0;
+    for (name, own_root) in [("skill-system", None), ("skill-files", data_disk.ok())] {
+        let Ok(program) = root.open(buffer, &bin_path(name), READ_ACCESS, 0) else {
+            continue;
+        };
+        let serve = require(jarvis_user::endpoint_create(), 216);
+        let skill_root = own_root.map_or(root.cap(), File::cap);
+        // Rust's std wants the standard streams open, or opens /dev/null
+        // from the pipe server.
+        let files = [
+            (0, terminal.cap()),
+            (1, terminal.cap()),
+            (2, terminal.cap()),
+            (SLOT_ROOT, skill_root),
+            (SLOT_PIPES, pipes.cap()),
+        ];
+        let special = [(SLOT_SERVE, serve, Rights::RECV)];
+        let started = manager.spawn_with(buffer, program, &[name], &[], "/", &files, &special);
+        program.close();
+        if let Some(own_root) = own_root {
+            own_root.close();
+        }
+        let registered_now = started.is_ok()
+            && jarvis_user::call_endpoint(
+                registry,
+                [jarvis_proto::assistant::REGISTER, 0, 0, 0],
+                Some((serve, Rights::SEND | Rights::GRANT)),
+            )
+            .is_ok_and(|reply| reply.words[0] == 0);
+        let _ = cap_delete(serve);
+        if registered_now {
+            registered += 1;
+        }
+    }
+    let _ = cap_delete(registry);
+    checks.check(registered == 2, "start and register the two skills");
+
     // Ask through the frontend, as a user would.
-    let frontend = require_file(root.open(buffer, "bin/jarvis", READ_ACCESS, 0), 213);
+    let status = run_jarvis(buffer, manager, root, pipes, ask, &["jarvis", "--status"]);
+    for line in status.1.lines() {
+        let _ = println!(checks.console, "assistant: {line}");
+    }
+    checks.check(
+        status.0 && status.1.contains("list_programs") && status.1.contains("read_file"),
+        "the assistant offers the skills' tools",
+    );
+    let answer = run_jarvis(
+        buffer,
+        manager,
+        root,
+        pipes,
+        ask,
+        &["jarvis", "Which programs are running right now?"],
+    );
+    for line in answer.1.lines() {
+        let _ = println!(checks.console, "assistant: {line}");
+    }
+    checks.check(
+        answer.0 && !answer.1.trim().is_empty(),
+        "the assistant answered a question",
+    );
+    Some(ask)
+}
+
+fn bin_path(name: &str) -> alloc_path::Path {
+    alloc_path::Path::new(name)
+}
+
+/// Paths under /bin without a heap.
+mod alloc_path {
+    pub struct Path {
+        bytes: [u8; 40],
+        len: usize,
+    }
+
+    impl Path {
+        pub fn new(name: &str) -> Self {
+            let mut bytes = [0u8; 40];
+            let len = (4 + name.len()).min(40);
+            bytes[..4].copy_from_slice(b"bin/");
+            bytes[4..len].copy_from_slice(&name.as_bytes()[..len - 4]);
+            Self { bytes, len }
+        }
+    }
+
+    impl core::ops::Deref for Path {
+        type Target = str;
+        fn deref(&self) -> &str {
+            core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("bin/")
+        }
+    }
+}
+
+/// Runs `jarvis` with `args` and the capability to ask; returns whether it
+/// exited with 0 and what it printed.
+fn run_jarvis(
+    buffer: &mut MessageBuffer,
+    manager: jarvis_user::process::Manager,
+    root: File,
+    pipes: File,
+    ask: CapId,
+    args: &[&str],
+) -> (bool, OutputText) {
+    use jarvis_user::file::READ_ACCESS;
+    use jarvis_user::process::{EXITED, SLOT_ASSISTANT, SLOT_PIPES, SLOT_ROOT};
+    let mut text = OutputText::default();
+    let Ok(frontend) = root.open(buffer, "bin/jarvis", READ_ACCESS, 0) else {
+        return (false, text);
+    };
     let (reader, writer) = require_file(pipes.pipe(buffer), 214);
     let files = [
         (1, writer.cap()),
-        (2, terminal.cap()),
+        (2, writer.cap()),
         (SLOT_ROOT, root.cap()),
         (SLOT_PIPES, pipes.cap()),
         (SLOT_ASSISTANT, ask),
     ];
-    let pid = manager.spawn(buffer, frontend, &["jarvis", "--status"], &[], "/", &files);
+    let pid = manager.spawn(buffer, frontend, args, &[], "/", &files);
     frontend.close();
     writer.close();
-    let mut output = [0u8; 2048];
-    let n = reader.read_full(buffer, &mut output).unwrap_or(0);
+    let n = reader.read_full(buffer, &mut text.bytes).unwrap_or(0);
+    text.len = n;
     reader.close();
     let status = pid.and_then(|pid| manager.wait(buffer, pid as i64, 0));
-    let facts = core::str::from_utf8(&output[..n]).unwrap_or("");
-    for line in facts.lines() {
-        let _ = println!(checks.console, "assistant knows: {line}");
+    (status.is_ok_and(|s| s.how == EXITED && s.value == 0), text)
+}
+
+/// Output of a program, read into a fixed buffer.
+struct OutputText {
+    bytes: [u8; 2048],
+    len: usize,
+}
+
+impl Default for OutputText {
+    fn default() -> Self {
+        Self {
+            bytes: [0; 2048],
+            len: 0,
+        }
     }
-    checks.check(
-        status.is_ok_and(|s| s.how == EXITED && s.value == 0)
-            && facts.contains("jarvisd")
-            && facts.contains("/mnt/data"),
-        "the assistant reports the running programs and disks",
-    );
-    Some(ask)
+}
+
+impl core::ops::Deref for OutputText {
+    type Target = str;
+    fn deref(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("(not text)")
+    }
 }
 
 /// Runs the shell on the terminal until it exits.
