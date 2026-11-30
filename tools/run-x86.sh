@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Boots a kernel ELF in QEMU through Limine and UEFI. Used as the cargo runner:
-#   cargo run-x86              run the boot checks and power off
-#   cargo run-x86 -- shell     run the checks, then a shell on the terminal
+#   cargo run-x86              run the boot checks, then a shell if run
+#                              from a terminal (otherwise power off)
+#   cargo run-x86 -- shell     always open the shell after the checks
+#   cargo run-x86 -- checks    only run the checks
 # Arguments after the kernel become the kernel command line, which init
 # reads.
 #
@@ -14,6 +16,11 @@ set -euo pipefail
 kernel=$(realpath "$1")
 shift
 command_line="$*"
+# Started by hand in a terminal, open the shell; from a script or CI, only
+# run the checks.
+if [ -z "$command_line" ] && [ -t 0 ] && [ -t 1 ]; then
+    command_line=shell
+fi
 root=$(cd "$(dirname "$0")/.." && pwd)
 
 # The programs loaded alongside the kernel, built with the kernel's

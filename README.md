@@ -8,8 +8,8 @@ init, which brings up the system servers: a file system, a terminal, pipes
 and a process manager. On top of them runs a Unix layer: relibc, the C
 library of Redox OS, ported to Jarvis, so Rust programs using `std` run
 unchanged, among them a shell and a set of the uutils coreutils. Every boot
-runs a set of checks and powers off with the result; `cargo run-x86 --
-shell` then leaves you at a shell prompt. There is no AI code yet.
+runs a set of checks; started from a terminal, it then leaves you at a
+shell prompt. There is no AI code yet.
 
 ## Design in brief
 
@@ -108,8 +108,9 @@ sudo apt install qemu-system-x86 ovmf
 | `cargo test` | Host unit tests for the libraries |
 | `cargo build-x86` | Builds the kernel and all programs for `x86_64-unknown-none` |
 | `cargo lint-x86` | Runs clippy on them |
-| `cargo run-x86` | Boots them in QEMU; exits 0 if every check passes |
-| `cargo run-x86 -- shell` | The same, then a shell on the terminal; Ctrl-D powers off |
+| `cargo run-x86` | Boots them in QEMU and runs the boot checks; from a terminal, then opens a shell (Ctrl-D powers off) |
+| `cargo run-x86 -- checks` | Only the checks; exits 0 if every one passes |
+| `cargo run-x86 -- shell` | Always opens the shell after the checks |
 
 The first run downloads pinned releases of Limine, relibc and the uutils
 coreutils into `target/`, and rustup fetches the nightly toolchain relibc
