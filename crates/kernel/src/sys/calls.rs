@@ -10,8 +10,8 @@ use jarvis_abi::syscall::{self as sc, NAME_MAX, NO_CAP, OK, SysError};
 use jarvis_abi::{AuditKind, CapId, ObjectId, ObjectKind, Rights};
 
 use super::{
-    CAPS_PER_PROCESS, Endpoint, Exit, Irq, Message, Name, Object, Pid, State, System, Tid,
-    cap_error,
+    CAPS_PER_PROCESS, ConsoleReader, Endpoint, Exit, Irq, Message, Name, Notification, Object, Pid,
+    State, System, Tid, cap_error,
 };
 use crate::arch::{self, Context, MapFlags};
 use crate::{kprintln, mm};
@@ -75,6 +75,10 @@ impl System {
             sc::SET_NAME => self.set_name(pid, args[0], args[1]),
             sc::AUDIT_READ => self.audit_read(tid, pid, args[0], args[1] != 0),
             sc::IRQ_CREATE => self.irq_create(pid, args[0], args[1]),
+            sc::NOTIFICATION_CREATE => self.notification_create(pid),
+            sc::SIGNAL => self.signal(pid, args[0]),
+            sc::NOTIFICATION_WAIT => self.notification_wait(tid, pid, args[0]),
+            sc::CONSOLE_READ => self.console_read(tid, pid, args[0], args[1], args[2]),
             sc::PORTS_CREATE => self.ports_create(pid, args[0], args[1], args[2]),
             sc::IRQ_WAIT => self.irq_wait(tid, pid, args[0]),
             sc::PORT_IN => self.port_in(pid, args[0], args[1], args[2]),
@@ -474,6 +478,74 @@ impl System {
                 Ok(Flow::Handled)
             }
         }
+    }
+
+    // ---- notifications ----
+
+    fn notification_create(&mut self, pid: Pid) -> Result<Flow, SysError> {
+        let object = self.add_object(Object::Notification(Notification::default()));
+        let handle = self.insert_root(pid, object, Rights::SEND | Rights::RECV | Rights::GRANT)?;
+        done(handle.to_raw())
+    }
+
+    fn notification(&mut self, id: ObjectId) -> &mut Notification {
+        match self.objects.get_mut(&id.0) {
+            Some(Object::Notification(notification)) => notification,
+            _ => unreachable!("capability kind was checked against the object"),
+        }
+    }
+
+    fn signal(&mut self, pid: Pid, handle: u64) -> Result<Flow, SysError> {
+        let cap = self.lookup(pid, handle, ObjectKind::Notification, Rights::SEND)?;
+        let bits = if cap.badge == 0 { 1 } else { cap.badge };
+        let notification = self.notification(cap.object);
+        match notification.waiter.take() {
+            Some(waiter) => {
+                let bits = core::mem::take(&mut notification.bits) | bits;
+                self.wake(waiter, OK, [bits, 0, 0, 0, 0, 0]);
+            }
+            None => notification.bits |= bits,
+        }
+        DONE
+    }
+
+    fn notification_wait(&mut self, tid: Tid, pid: Pid, handle: u64) -> Result<Flow, SysError> {
+        let cap = self.lookup(pid, handle, ObjectKind::Notification, Rights::RECV)?;
+        let notification = self.notification(cap.object);
+        if notification.bits != 0 {
+            return done(core::mem::take(&mut notification.bits));
+        }
+        if notification.waiter.is_some() {
+            return Err(SysError::InvalidArgument);
+        }
+        notification.waiter = Some(tid);
+        self.thread(tid).state = State::WaitNotification;
+        Ok(Flow::Handled)
+    }
+
+    // ---- console input ----
+
+    fn console_read(
+        &mut self,
+        tid: Tid,
+        pid: Pid,
+        handle: u64,
+        address: u64,
+        len: u64,
+    ) -> Result<Flow, SysError> {
+        self.lookup(pid, handle, ObjectKind::Console, Rights::READ)?;
+        if len == 0 {
+            return done(0);
+        }
+        // Fail now, not when input arrives, if the buffer is unusable.
+        self.user_phys(pid, address, true)?;
+        if self.console_reader.is_some() {
+            return Err(SysError::InvalidArgument);
+        }
+        self.console_reader = Some(ConsoleReader { tid, address, len });
+        self.thread(tid).state = State::WaitConsole;
+        self.serve_console_reader();
+        Ok(Flow::Handled)
     }
 
     // ---- audit ----

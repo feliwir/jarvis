@@ -139,6 +139,28 @@ pub const IRQ_CREATE: u64 = 27;
 /// source's rights, revoked with it.
 pub const PORTS_CREATE: u64 = 28;
 
+// ---- notifications ----
+
+/// Create a notification: a word of bits that signals set and a wait
+/// collects. Value: handle with send, receive and grant rights.
+pub const NOTIFICATION_CREATE: u64 = 29;
+/// Set bits in a notification without waiting. Argument: notification
+/// ([`Rights::SEND`]). The bits set are the capability's badge, or bit 0
+/// for an unbadged one, so a waiter can tell signallers apart.
+pub const SIGNAL: u64 = 30;
+/// Wait until any bit in a notification is set, then take all of them.
+/// Argument: notification ([`Rights::RECV`]). Value: the bits. One thread
+/// at a time may wait.
+pub const NOTIFICATION_WAIT: u64 = 31;
+
+// ---- console input ----
+
+/// Read bytes typed on the console, waiting until there is at least one.
+/// Arguments: console ([`Rights::READ`]), buffer, its length. Value: number
+/// of bytes read. The kernel keeps a limited backlog; bytes beyond it are
+/// dropped.
+pub const CONSOLE_READ: u64 = 32;
+
 /// Longest buffer [`DEBUG_WRITE`] accepts.
 pub const DEBUG_WRITE_MAX: usize = 256;
 pub const NAME_MAX: usize = 16;

@@ -40,6 +40,8 @@ pub enum ObjectKind {
     IoPorts = 6,
     /// Authority to create interrupt capabilities for single lines.
     IrqControl = 7,
+    /// A word of bits for waking a waiter without a message.
+    Notification = 8,
 }
 
 pub mod boot;

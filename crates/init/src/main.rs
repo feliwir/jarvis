@@ -11,7 +11,8 @@
 
 use jarvis_user::{
     AuditKind, BootTable, CapId, Exit, Rights, SysError, audit_read, boot, cap_derive,
-    endpoint_create, exit, irq_create, ports_create, println, spawn, system_info, wait,
+    endpoint_create, exit, irq_create, notification_create, notification_wait, ports_create,
+    println, signal, spawn, system_info, wait,
 };
 
 /// The test program among the boot programs.
@@ -27,6 +28,7 @@ mod role {
     pub const LAUNCHER: u64 = 4;
     pub const RTC: u64 = 6;
     pub const QUICK: u64 = 7;
+    pub const SIGNALLER: u64 = 9;
 }
 
 /// Badge on the client's endpoint capability; the server checks it.
@@ -257,6 +259,8 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
     let _ = println!(console, "memory: {leaked} frames not returned");
     checks.check(leaked == 0, "frames leaked");
 
+    check_notifications(image, image_size, checks);
+
     // A blocking audit read wakes up when an event arrives.
     let quick = require(spawn(image, image_size, 64, role::QUICK, [None, None]), 105);
     let mut saw_exit = false;
@@ -322,4 +326,35 @@ fn check_audit(audit: CapId, roles: usize, role_faults: usize, checks: &mut Chec
         count(AuditKind::CapDenied) >= 8,
         "refused operations are audited",
     );
+}
+
+/// Notifications collect the badges of whoever signalled, within a process
+/// and across processes.
+fn check_notifications(image: CapId, image_size: u64, checks: &mut Checks) {
+    let notification = require(notification_create(), 110);
+    let first = require(
+        cap_derive(notification, Rights::SEND | Rights::GRANT, 1 << 3),
+        111,
+    );
+    let second = require(cap_derive(notification, Rights::SEND, 1 << 5), 112);
+    checks.check(
+        cap_derive(first, Rights::SEND, 1 << 4) == Err(SysError::Denied),
+        "a signaller cannot pose as another",
+    );
+    checks.check(
+        signal(first).is_ok() && signal(second).is_ok(),
+        "signalling sets bits",
+    );
+    checks.check(
+        notification_wait(notification) == Ok(1 << 3 | 1 << 5),
+        "a wait collects both signallers' bits",
+    );
+
+    let caps = [Some((first, Rights::SEND)), None];
+    let signaller = require(spawn(image, image_size, 64, role::SIGNALLER, caps), 113);
+    checks.check(
+        notification_wait(notification) == Ok(1 << 3),
+        "a wait wakes when another process signals",
+    );
+    checks.check(wait(signaller) == Ok(Exit::Code(0)), "the signaller exited");
 }

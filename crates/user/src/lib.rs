@@ -290,6 +290,42 @@ pub fn wait(process: CapId) -> Result<Exit, SysError> {
     })
 }
 
+// ---- notifications ----
+
+pub fn notification_create() -> Result<CapId, SysError> {
+    call(syscall::NOTIFICATION_CREATE, [0; 6]).map(|v| handle(v[0]))
+}
+
+/// Sets the notification's bits named by the capability's badge.
+pub fn signal(notification: CapId) -> Result<(), SysError> {
+    call(syscall::SIGNAL, [notification.to_raw(), 0, 0, 0, 0, 0]).map(drop)
+}
+
+/// Waits for any bit and takes them all.
+pub fn notification_wait(notification: CapId) -> Result<u64, SysError> {
+    call(
+        syscall::NOTIFICATION_WAIT,
+        [notification.to_raw(), 0, 0, 0, 0, 0],
+    )
+    .map(|v| v[0])
+}
+
+// ---- console input ----
+
+/// Reads what was typed on the console into `buffer`, waiting for at least
+/// one byte. Returns how many bytes were read.
+pub fn console_read(console: CapId, buffer: &mut [u8]) -> Result<usize, SysError> {
+    let args = [
+        console.to_raw(),
+        buffer.as_mut_ptr() as u64,
+        buffer.len() as u64,
+        0,
+        0,
+        0,
+    ];
+    call(syscall::CONSOLE_READ, args).map(|v| v[0] as usize)
+}
+
 // ---- system information ----
 
 /// A snapshot of the information page the kernel keeps in every process.

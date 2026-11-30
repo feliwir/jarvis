@@ -40,6 +40,8 @@ pub type Pid = u32;
 pub type Tid = u32;
 
 const AUDIT_EVENTS: usize = 512;
+/// Console input kept until someone reads it.
+const CONSOLE_BACKLOG: usize = 4096;
 /// Capabilities in the whole system, and in any one process.
 const CAPS_TOTAL: usize = 4096;
 const CAPS_PER_PROCESS: usize = 64;
@@ -149,6 +151,10 @@ enum State {
     WaitIrq,
     /// Waiting for the next audit event.
     WaitAudit,
+    /// Waiting for a notification bit.
+    WaitNotification,
+    /// Waiting for console input.
+    WaitConsole,
 }
 
 /// A message on its way from a sender to a receiver.
@@ -172,6 +178,7 @@ enum Object {
     Irq(Irq),
     IrqControl,
     IoPorts { base: u16, count: u32 },
+    Notification(Notification),
 }
 
 impl Object {
@@ -184,6 +191,7 @@ impl Object {
             Object::Process(_) => ObjectKind::Task,
             Object::Irq(_) => ObjectKind::Irq,
             Object::IrqControl => ObjectKind::IrqControl,
+            Object::Notification(_) => ObjectKind::Notification,
             Object::IoPorts { .. } => ObjectKind::IoPorts,
         }
     }
@@ -201,6 +209,19 @@ struct Memory {
     frames: Vec<u64>,
     charged_to: Option<Pid>,
     mappings: u32,
+}
+
+#[derive(Default)]
+struct Notification {
+    bits: u64,
+    waiter: Option<Tid>,
+}
+
+/// A thread waiting in `CONSOLE_READ`, and where its buffer is.
+struct ConsoleReader {
+    tid: Tid,
+    address: u64,
+    len: u64,
 }
 
 struct Irq {
@@ -228,6 +249,9 @@ pub struct System {
     audit: AuditRing,
     /// The thread waiting in `AUDIT_READ`, if any.
     audit_reader: Option<Tid>,
+    /// Console input not yet read, oldest first.
+    console_input: VecDeque<u8>,
+    console_reader: Option<ConsoleReader>,
     /// The frame behind the information page, mapped into every process.
     info_frame: u64,
     /// The address space to run in while no process's own applies.
@@ -268,6 +292,8 @@ impl System {
             futexes: Vec::new(),
             audit: AuditRing::new(AUDIT_EVENTS),
             audit_reader: None,
+            console_input: VecDeque::new(),
+            console_reader: None,
             info_frame,
             kernel_space: AddressSpace::active(),
             current: None,
@@ -530,6 +556,14 @@ impl System {
             Some(Object::IoPorts { .. }) => {
                 self.objects.remove(&id.0);
             }
+            Some(Object::Notification(_)) => {
+                let Some(Object::Notification(notification)) = self.objects.remove(&id.0) else {
+                    unreachable!()
+                };
+                if let Some(tid) = notification.waiter {
+                    self.wake(tid, SysError::PeerGone as u64, [0; 6]);
+                }
+            }
             // The console, the audit stream and interrupt control exist as
             // long as the system.
             _ => {}
@@ -678,6 +712,45 @@ impl System {
         Ok(())
     }
 
+    /// Copies `bytes` into `pid`'s memory, which must be writable by the
+    /// process itself.
+    fn write_user(&self, pid: Pid, address: u64, bytes: &[u8]) -> Result<(), SysError> {
+        let mut copied = 0;
+        while copied < bytes.len() {
+            let virt = address
+                .checked_add(copied as u64)
+                .ok_or(SysError::BadAddress)?;
+            let phys = self.user_phys(pid, virt, true)?;
+            let chunk = ((PAGE_SIZE - virt % PAGE_SIZE) as usize).min(bytes.len() - copied);
+            // SAFETY: as in `read_user`.
+            unsafe {
+                mm::phys_to_virt(phys).copy_from_nonoverlapping(bytes[copied..].as_ptr(), chunk)
+            };
+            copied += chunk;
+        }
+        Ok(())
+    }
+
+    /// Hands waiting console input to the reader, if there is both.
+    fn serve_console_reader(&mut self) {
+        if self.console_input.is_empty() {
+            return;
+        }
+        let Some(reader) = self.console_reader.take() else {
+            return;
+        };
+        let pid = self.threads[&reader.tid].process;
+        let count = self.console_input.len().min(reader.len as usize);
+        let bytes: Vec<u8> = self.console_input.iter().take(count).copied().collect();
+        match self.write_user(pid, reader.address, &bytes) {
+            Ok(()) => {
+                self.console_input.drain(..count);
+                self.wake(reader.tid, OK, [count as u64, 0, 0, 0, 0, 0]);
+            }
+            Err(error) => self.wake(reader.tid, error as u64, [0; 6]),
+        }
+    }
+
     /// Reads or writes the 4-aligned `u32` at a user address. Returns the
     /// value before the write and the futex key (physical address).
     fn user_u32(&self, pid: Pid, address: u64, write: Option<u32>) -> Result<(u32, u64), SysError> {
@@ -764,6 +837,16 @@ impl System {
                 }
             }
             State::WaitAudit => self.audit_reader = None,
+            State::WaitConsole => self.console_reader = None,
+            State::WaitNotification => {
+                for object in self.objects.values_mut() {
+                    if let Object::Notification(notification) = object
+                        && notification.waiter == Some(tid)
+                    {
+                        notification.waiter = None;
+                    }
+                }
+            }
             State::WaitIrq => {
                 for object in self.objects.values_mut() {
                     if let Object::Irq(irq) = object
@@ -906,7 +989,7 @@ impl System {
             let interrupt_may_help = self
                 .threads
                 .values()
-                .any(|t| matches!(t.state, State::WaitIrq));
+                .any(|t| matches!(t.state, State::WaitIrq | State::WaitConsole));
             if !interrupt_may_help {
                 // Nothing can run, and nothing but a thread could change
                 // that: the remaining threads wait on each other.
@@ -1011,21 +1094,33 @@ pub fn on_timer(context: &mut Context) {
     }
 }
 
-/// A device interrupt on `line`. The line stays masked until the driver
-/// waits for the next one.
+/// A device interrupt on `line`. A driver's line stays masked until the
+/// driver waits for the next one.
 pub fn on_irq(context: &mut Context, line: u8) {
     arch::irq_mask(line);
     let mut guard = SYSTEM.lock();
     let Some(system) = guard.as_mut() else { return };
     system.save(context);
-    let irq = system.objects.values_mut().find_map(|object| match object {
-        Object::Irq(irq) if irq.line == line => Some(irq),
-        _ => None,
-    });
-    if let Some(irq) = irq {
-        match irq.waiter.take() {
-            Some(tid) => system.wake(tid, OK, [0; 6]),
-            None => irq.pending = true,
+    if line == arch::CONSOLE_IRQ_LINE {
+        // The kernel drives the console itself: take what was typed and
+        // let the line interrupt again.
+        while let Some(byte) = arch::console_getc() {
+            if system.console_input.len() < CONSOLE_BACKLOG {
+                system.console_input.push_back(byte);
+            }
+        }
+        arch::irq_unmask(line);
+        system.serve_console_reader();
+    } else {
+        let irq = system.objects.values_mut().find_map(|object| match object {
+            Object::Irq(irq) if irq.line == line => Some(irq),
+            _ => None,
+        });
+        if let Some(irq) = irq {
+            match irq.waiter.take() {
+                Some(tid) => system.wake(tid, OK, [0; 6]),
+                None => irq.pending = true,
+            }
         }
     }
     system.resume(context, false);

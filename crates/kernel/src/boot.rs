@@ -24,7 +24,8 @@ pub fn run(boot: &BootInfo) -> ! {
     let mut system = System::new();
     let all = Rights::ALL;
     let mut caps = Vec::new();
-    let console = system.capability(system.console(), Rights::WRITE | Rights::GRANT, 0);
+    let console_rights = Rights::READ | Rights::WRITE | Rights::GRANT;
+    let console = system.capability(system.console(), console_rights, 0);
     caps.push(InitialCap {
         name: boot::CONSOLE,
         cap: console,
@@ -79,5 +80,6 @@ pub fn run(boot: &BootInfo) -> ! {
         budget * arch::PAGE_SIZE / (1024 * 1024)
     );
     arch::start_timer(crate::time::TICK_HZ);
+    arch::console_enable_input();
     crate::sys::start(system)
 }

@@ -28,6 +28,7 @@ mod role {
     pub const RTC: u64 = 6;
     pub const QUICK: u64 = 7;
     pub const OLD_ENTRY: u64 = 8;
+    pub const SIGNALLER: u64 = 9;
 }
 
 const PAGE: u64 = 4096;
@@ -61,6 +62,7 @@ extern "C" fn _start(arg: u64, first: u64, second: u64) -> ! {
         role::RTC => "rtc",
         role::QUICK => "quick",
         role::OLD_ENTRY => "old-entry",
+        role::SIGNALLER => "signaller",
         _ => "intruder",
     };
     check(set_name(name).is_ok(), 99);
@@ -72,6 +74,10 @@ extern "C" fn _start(arg: u64, first: u64, second: u64) -> ! {
         role::WORKER => worker(first),
         role::RTC => rtc(first, second),
         role::QUICK => {}
+        role::SIGNALLER => {
+            let Some(notification) = first else { exit(1) };
+            check(jarvis_user::signal(notification).is_ok(), 2);
+        }
         role::OLD_ENTRY => {
             // The kernel is entered only through `syscall`; the old
             // interrupt gate is closed to user code.
