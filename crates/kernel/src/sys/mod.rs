@@ -43,8 +43,8 @@ const AUDIT_EVENTS: usize = 512;
 /// Console input kept until someone reads it.
 const CONSOLE_BACKLOG: usize = 4096;
 /// Capabilities in the whole system, and in any one process.
-const CAPS_TOTAL: usize = 4096;
-const CAPS_PER_PROCESS: usize = 64;
+const CAPS_TOTAL: usize = 8192;
+const CAPS_PER_PROCESS: usize = 256;
 const THREADS_PER_PROCESS: u32 = 32;
 /// Bounds the page tables a process can make the kernel allocate, which
 /// are not charged to its budget.

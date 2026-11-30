@@ -5,6 +5,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# A global allocator that grows by mapping memory objects. For programs
+# that use `alloc`.
+heap = ["dep:jarvis-kcore"]
+
 [dependencies]
 jarvis-abi.workspace = true
 jarvis-ipc.workspace = true
+jarvis-proto = { path = "../proto" }
+jarvis-kcore = { workspace = true, optional = true }

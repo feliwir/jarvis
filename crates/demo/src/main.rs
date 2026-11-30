@@ -30,6 +30,7 @@ mod role {
     pub const OLD_ENTRY: u64 = 8;
     pub const SIGNALLER: u64 = 9;
     pub const PIPE_WRITER: u64 = 10;
+    pub const FS_CLIENT: u64 = 11;
 }
 
 const PAGE: u64 = 4096;
@@ -65,6 +66,7 @@ extern "C" fn _start(arg: u64, first: u64, second: u64) -> ! {
         role::OLD_ENTRY => "old-entry",
         role::SIGNALLER => "signaller",
         role::PIPE_WRITER => "pipe-writer",
+        role::FS_CLIENT => "fs-client",
         _ => "intruder",
     };
     check(set_name(name).is_ok(), 99);
@@ -77,6 +79,7 @@ extern "C" fn _start(arg: u64, first: u64, second: u64) -> ! {
         role::RTC => rtc(first, second),
         role::QUICK => {}
         role::PIPE_WRITER => pipe_writer(first, detail),
+        role::FS_CLIENT => fs_client(first, second),
         role::SIGNALLER => {
             let Some(notification) = first else { exit(1) };
             check(jarvis_user::signal(notification).is_ok(), 2);
@@ -523,4 +526,44 @@ fn pipe_writer(memory: Option<CapId>, total: u64) {
 /// The byte at `position` in the stream the writer sends.
 fn pipe_pattern(position: u64) -> u8 {
     (position * 31 % 253) as u8
+}
+
+// ---- fs client: a confined view of the file system ----
+
+/// Holds a connect capability for one directory and a console. Works in
+/// that directory and checks it can reach nothing outside it.
+fn fs_client(connect: Option<CapId>, console: Option<CapId>) {
+    use jarvis_user::fs::{CREATE, Error, FsError, Session, TRUNCATE_ON_OPEN};
+    let (Some(connect), Some(console)) = (connect, console) else {
+        exit(1)
+    };
+    let Ok(session) = Session::connect(connect, 0x5000_0000) else {
+        exit(2)
+    };
+    let note = expect_fs(session.open("note", CREATE | TRUNCATE_ON_OPEN), 3);
+    check(
+        session
+            .write(note, 0, b"written by a confined child")
+            .is_ok(),
+        4,
+    );
+    check(session.close(note).is_ok(), 5);
+    check(session.mkdir("docs").is_ok(), 6);
+    // What lies outside the shared directory cannot be named.
+    let not_found = Err(Error::Fs(FsError::NotFound));
+    check(session.open("etc/greeting", 0) == not_found, 7);
+    check(session.open("/etc/greeting", 0) == not_found, 8);
+    check(
+        session.open("../etc/greeting", 0) == Err(Error::Fs(FsError::InvalidPath)),
+        9,
+    );
+    check(
+        println!(console, "wrote a note in the only directory it can see").is_ok(),
+        10,
+    );
+    check(session.disconnect().is_ok(), 11);
+}
+
+fn expect_fs<T>(result: Result<T, jarvis_user::fs::Error>, code: u64) -> T {
+    result.unwrap_or_else(|_| exit(code))
 }

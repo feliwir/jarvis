@@ -1,0 +1,16 @@
+[package]
+name = "jarvis-fs"
+description = "The file system server: an in-memory tree, shared out by directory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "jarvis-fs"
+test = false
+bench = false
+
+[dependencies]
+jarvis-user = { path = "../user", features = ["heap"] }
+jarvis-proto = { path = "../proto" }
+jarvis-tmpfs = { path = "../tmpfs" }

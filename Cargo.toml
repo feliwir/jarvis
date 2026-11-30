@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/abi", "crates/kcore", "crates/ipc", "crates/kernel", "crates/user", "crates/init", "crates/demo"]
+members = ["crates/abi", "crates/kcore", "crates/ipc", "crates/tmpfs", "crates/proto", "crates/kernel", "crates/user", "crates/init", "crates/fs", "crates/demo"]
 # The kernel and userspace programs only build for bare-metal targets; plain `cargo test` covers the
 # portable crates on the host.
-default-members = ["crates/abi", "crates/kcore", "crates/ipc"]
+default-members = ["crates/abi", "crates/kcore", "crates/ipc", "crates/tmpfs", "crates/proto"]
 
 [workspace.package]
 version = "0.0.1"

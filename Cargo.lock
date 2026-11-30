@@ -14,6 +14,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "jarvis-fs"
+version = "0.0.1"
+dependencies = [
+ "jarvis-proto",
+ "jarvis-tmpfs",
+ "jarvis-user",
+]
+
+[[package]]
 name = "jarvis-init"
 version = "0.0.1"
 dependencies = [
@@ -40,9 +49,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "jarvis-proto"
+version = "0.0.1"
+
+[[package]]
+name = "jarvis-tmpfs"
+version = "0.0.1"
+
+[[package]]
 name = "jarvis-user"
 version = "0.0.1"
 dependencies = [
  "jarvis-abi",
  "jarvis-ipc",
+ "jarvis-kcore",
+ "jarvis-proto",
 ]

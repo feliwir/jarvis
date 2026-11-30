@@ -18,6 +18,8 @@ use jarvis_user::{
 
 /// The test program among the boot programs.
 const DEMO: &str = "jarvis-demo";
+/// The file system server.
+const FS: &str = "jarvis-fs";
 const PAGE: u64 = 4096;
 
 /// Role numbers, as the test program knows them.
@@ -31,6 +33,7 @@ mod role {
     pub const QUICK: u64 = 7;
     pub const SIGNALLER: u64 = 9;
     pub const PIPE_WRITER: u64 = 10;
+    pub const FS_CLIENT: u64 = 11;
 }
 
 /// Badge on the client's endpoint capability; the server checks it.
@@ -263,6 +266,7 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
 
     check_notifications(image, image_size, checks);
     check_pipe(image, image_size, checks);
+    check_files(table, image, image_size, checks);
 
     // A blocking audit read wakes up when an event arrives.
     let quick = require(spawn(image, image_size, 64, role::QUICK, [None, None]), 105);
@@ -415,4 +419,122 @@ fn check_pipe(image: CapId, image_size: u64, checks: &mut Checks) {
         unmap(PIPE_AT).is_ok() && cap_delete(memory).is_ok(),
         "the pipe is released",
     );
+}
+
+/// Where init maps the area it shares with the file system server.
+const FS_AREA: u64 = 0x5000_0000;
+const BIG_FILE: usize = 40_000;
+
+/// Starts the file system server and uses it: files and directories,
+/// reading and writing across many calls, and a child process confined to
+/// one directory.
+fn check_files(table: &BootTable, image: CapId, image_size: u64, checks: &mut Checks) {
+    use jarvis_user::fs::{CREATE, DIR, DIRECTORY, Error, FsError, Session};
+    let console = checks.console;
+    let (fs_image, fs_size) = initial(table, FS);
+    let endpoint = require(endpoint_create(), 130);
+    let caps = [
+        Some((endpoint, Rights::SEND | Rights::RECV | Rights::GRANT)),
+        Some((console, Rights::WRITE)),
+    ];
+    require(spawn(fs_image, fs_size, 1024, 0, caps), 131);
+    let Ok(session) = Session::connect(endpoint, FS_AREA) else {
+        exit(132)
+    };
+    let fs = |result: Result<(), Error>, what: &str, checks: &mut Checks| {
+        checks.check(result.is_ok(), what)
+    };
+
+    fs(session.mkdir("etc"), "make a directory", checks);
+    fs(session.mkdir("home"), "make another", checks);
+    let motd = require_fs(session.open("etc/motd", CREATE), 133);
+    fs(
+        session.write(motd, 0, b"welcome to jarvis"),
+        "write a file",
+        checks,
+    );
+    let mut text = [0u8; 32];
+    let n = session.read(motd, 0, &mut text).unwrap_or(0);
+    checks.check(&text[..n] == b"welcome to jarvis", "read it back");
+    fs(session.close(motd), "close it", checks);
+
+    // Bigger than the shared area, so it takes several calls each way.
+    let big = require_fs(session.open("big", CREATE), 134);
+    let mut data = [0u8; BIG_FILE];
+    for (i, byte) in data.iter_mut().enumerate() {
+        *byte = (i % 241) as u8;
+    }
+    fs(session.write(big, 0, &data), "write a big file", checks);
+    checks.check(
+        session.stat(big).map(|s| s.1) == Ok(BIG_FILE as u64),
+        "its size",
+    );
+    let mut back = [0u8; BIG_FILE];
+    checks.check(
+        session.read(big, 0, &mut back) == Ok(BIG_FILE) && back == data,
+        "read it back whole",
+    );
+    fs(session.close(big), "close it", checks);
+
+    let root = require_fs(session.open("", DIRECTORY), 135);
+    let mut names = [[0u8; 8]; 3];
+    let mut found = 0;
+    for (index, name) in names.iter_mut().enumerate() {
+        if let Ok(Some((kind, _))) = session.read_dir(root, index as u64, name) {
+            found += 1;
+            checks.check(kind == DIR || index == 0, "entry kinds");
+        }
+    }
+    checks.check(
+        found == 3 && names[0].starts_with(b"big") && names[1].starts_with(b"etc"),
+        "list the root",
+    );
+    fs(session.close(root), "close the root", checks);
+
+    fs(
+        session.rename("etc/motd", "etc/greeting"),
+        "rename a file",
+        checks,
+    );
+    checks.check(
+        session.open("etc/motd", 0) == Err(Error::Fs(FsError::NotFound)),
+        "the old name is gone",
+    );
+    checks.check(
+        session.unlink("etc") == Err(Error::Fs(FsError::NotEmpty)),
+        "a full directory stays",
+    );
+    checks.check(
+        session.open("../x", 0) == Err(Error::Fs(FsError::InvalidPath)),
+        "no climbing out",
+    );
+
+    // A child sees only /home.
+    let connect = require_fs(session.share("home"), 136);
+    let caps = [
+        Some((connect, Rights::SEND | Rights::GRANT)),
+        Some((console, Rights::WRITE)),
+    ];
+    let child = require(spawn(image, image_size, 64, role::FS_CLIENT, caps), 137);
+    checks.check(
+        wait(child) == Ok(Exit::Code(0)),
+        "the confined child succeeded",
+    );
+    let note = require_fs(session.open("home/note", 0), 138);
+    let n = session.read(note, 0, &mut text).unwrap_or(0);
+    checks.check(
+        &text[..n] == b"written by a confined child",
+        "its note landed in /home",
+    );
+    fs(session.close(note), "close the note", checks);
+    checks.check(
+        session.open("home/docs", DIRECTORY).is_ok(),
+        "its directory landed in /home",
+    );
+    let _ = println!(console, "files: server, sessions and a confined child work");
+    fs(session.disconnect(), "disconnect", checks);
+}
+
+fn require_fs<T>(result: Result<T, jarvis_user::fs::Error>, code: u64) -> T {
+    result.unwrap_or_else(|_| exit(code))
 }

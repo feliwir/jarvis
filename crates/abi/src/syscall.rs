@@ -161,6 +161,9 @@ pub const NOTIFICATION_WAIT: u64 = 31;
 /// dropped.
 pub const CONSOLE_READ: u64 = 32;
 
+/// The size of a memory object, in pages. Argument: memory (any right).
+pub const MEMORY_SIZE: u64 = 33;
+
 /// Longest buffer [`DEBUG_WRITE`] accepts.
 pub const DEBUG_WRITE_MAX: usize = 256;
 pub const NAME_MAX: usize = 16;

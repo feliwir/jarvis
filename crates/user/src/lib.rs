@@ -5,6 +5,10 @@
 //! the kernel. See [`jarvis_abi::syscall`] for what each call does.
 #![no_std]
 
+pub mod fs;
+#[cfg(all(feature = "heap", target_os = "none"))]
+pub mod heap;
+
 use core::fmt;
 
 pub use jarvis_abi::boot::{self, BootTable};
@@ -198,6 +202,11 @@ pub fn endpoint_create() -> Result<CapId, SysError> {
 /// Creates `pages` pages of zeroed memory, charged to this process.
 pub fn memory_create(pages: u64) -> Result<CapId, SysError> {
     call(syscall::MEMORY_CREATE, [pages, 0, 0, 0, 0, 0]).map(|v| handle(v[0]))
+}
+
+/// The size of a memory object in pages.
+pub fn memory_size(memory: CapId) -> Result<u64, SysError> {
+    call(syscall::MEMORY_SIZE, [memory.to_raw(), 0, 0, 0, 0, 0]).map(|v| v[0])
 }
 
 /// Maps a memory object at `address`. The mapping goes away with `memory`.

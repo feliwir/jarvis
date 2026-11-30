@@ -63,6 +63,7 @@ impl System {
             sc::CAP_DELETE => self.cap_delete(pid, args[0]),
             sc::ENDPOINT_CREATE => self.endpoint_create(pid),
             sc::MEMORY_CREATE => self.memory_create(pid, args[0]),
+            sc::MEMORY_SIZE => self.memory_size(pid, args[0]),
             sc::MAP => self.map_call(pid, args[0], args[1], args[2]),
             sc::UNMAP => self.unmap_call(pid, args[0]),
             sc::THREAD_CREATE => self.thread_create(pid, args[0], args[1], args[2]),
@@ -310,6 +311,11 @@ impl System {
         let object = self.create_memory(pid, pages)?;
         let handle = self.insert_root(pid, object, Rights::READ | Rights::WRITE | Rights::GRANT)?;
         done(handle.to_raw())
+    }
+
+    fn memory_size(&mut self, pid: Pid, handle: u64) -> Result<Flow, SysError> {
+        let cap = self.lookup(pid, handle, ObjectKind::Memory, Rights::NONE)?;
+        done(self.memory(cap.object).frames.len() as u64)
     }
 
     fn map_call(

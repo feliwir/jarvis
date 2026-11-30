@@ -1,0 +1,6 @@
+[package]
+name = "jarvis-tmpfs"
+description = "An in-memory file system tree"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
