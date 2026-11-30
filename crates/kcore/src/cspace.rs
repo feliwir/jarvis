@@ -9,7 +9,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use jarvis_abi::{CapId, Capability, ObjectId, Rights};
+use jarvis_abi::{CapId, Capability, ObjectId, ObjectKind, Rights};
 
 /// Identifies a capability space.
 pub type SpaceId = u32;
@@ -159,6 +159,30 @@ impl CapStore {
         })
     }
 
+    /// Creates a capability in the same space for a different object that
+    /// the kernel carved out of the source's, such as part of a port range.
+    /// It counts as derived from `source`, so revoking `source` reaches it.
+    pub fn derive_object(
+        &mut self,
+        space: SpaceId,
+        source: CapId,
+        object: ObjectId,
+        kind: ObjectKind,
+        rights: Rights,
+    ) -> Result<CapId, CapError> {
+        self.derivable(space, source, rights)?;
+        self.insert(Entry {
+            cap: Capability {
+                object,
+                kind,
+                rights,
+                badge: 0,
+            },
+            owner: space,
+            parent: Some(source.index),
+        })
+    }
+
     /// Removes everything derived from `id`, in every space. `id` itself
     /// stays. Calls `removed` for each capability taken away.
     pub fn revoke(
@@ -288,7 +312,6 @@ impl CapStore {
 mod tests {
     extern crate std;
     use super::*;
-    use jarvis_abi::ObjectKind;
 
     const A: SpaceId = 1;
     const B: SpaceId = 2;
@@ -467,6 +490,24 @@ mod tests {
             caps.insert_root(C, endpoint(Rights::ALL)),
             Err(CapError::NoSlot)
         );
+    }
+
+    #[test]
+    fn carved_objects_are_revoked_with_their_source() {
+        let mut caps = store();
+        let all = caps
+            .insert_root(A, endpoint(Rights::READ | Rights::GRANT))
+            .unwrap();
+        let part = caps
+            .derive_object(A, all, ObjectId(9), ObjectKind::IoPorts, Rights::READ)
+            .unwrap();
+        assert_eq!(caps.get(A, part).unwrap().object, ObjectId(9));
+        assert_eq!(
+            caps.derive_object(A, part, ObjectId(10), ObjectKind::IoPorts, Rights::READ),
+            Err(CapError::MissingGrant)
+        );
+        assert_eq!(revoke(&mut caps, A, all), Ok(1));
+        assert_eq!(caps.get(A, part), Err(CapError::Stale));
     }
 
     #[test]
