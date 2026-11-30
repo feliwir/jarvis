@@ -43,12 +43,12 @@ const AUDIT_EVENTS: usize = 512;
 /// Console input kept until someone reads it.
 const CONSOLE_BACKLOG: usize = 4096;
 /// Capabilities in the whole system, and in any one process.
-const CAPS_TOTAL: usize = 16384;
-const CAPS_PER_PROCESS: usize = 1024;
+const CAPS_TOTAL: usize = 65000;
+const CAPS_PER_PROCESS: usize = 8192;
 const THREADS_PER_PROCESS: u32 = 32;
 /// Bounds the page tables a process can make the kernel allocate, which
 /// are not charged to its budget.
-const MAPPINGS_PER_PROCESS: usize = 1024;
+const MAPPINGS_PER_PROCESS: usize = 8192;
 
 // Locked for the duration of each trap. Uncontended: one CPU, no nesting.
 static SYSTEM: SpinLock<Option<System>> = SpinLock::new(None);
@@ -228,6 +228,9 @@ struct Endpoint {
     watch: bool,
     /// Badges whose last capability went while no receiver was waiting.
     closed: VecDeque<u64>,
+    /// No capability that may receive on it is left, and none can be made
+    /// again: sending fails.
+    orphaned: bool,
 }
 
 struct Memory {
@@ -539,6 +542,9 @@ impl System {
             if cap.kind == ObjectKind::Endpoint && cap.badge != 0 {
                 self.badge_released(cap.object, cap.badge);
             }
+            if cap.kind == ObjectKind::Endpoint && cap.rights.contains(Rights::RECV) {
+                self.receiver_released(cap.object);
+            }
         }
         for Removed { space, id, .. } in &removed {
             while let Some(index) = self
@@ -569,6 +575,23 @@ impl System {
         match queues.receivers.pop_front() {
             Some(receiver) => self.wake(receiver, OK, closed_values(badge)),
             None => queues.closed.push_back(badge),
+        }
+    }
+
+    /// If no capability that may receive on `endpoint` is left, nobody will
+    /// ever take a message from it: waiting senders are released and
+    /// later sends fail.
+    fn receiver_released(&mut self, endpoint: ObjectId) {
+        if self.caps.refers_with_rights(endpoint, Rights::RECV) {
+            return;
+        }
+        let Some(Object::Endpoint(queues)) = self.objects.get_mut(&endpoint.0) else {
+            return;
+        };
+        queues.orphaned = true;
+        let senders: Vec<Tid> = queues.senders.drain(..).collect();
+        for tid in senders {
+            self.wake(tid, SysError::PeerGone as u64, [0; 6]);
         }
     }
 

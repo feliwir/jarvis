@@ -88,6 +88,14 @@ impl CapStore {
         })
     }
 
+    /// Whether any capability to `object` carries all of `rights`.
+    pub fn refers_with_rights(&self, object: ObjectId, rights: Rights) -> bool {
+        self.slots.iter().any(|slot| {
+            slot.entry
+                .is_some_and(|e| e.cap.object == object && e.cap.rights.contains(rights))
+        })
+    }
+
     /// Number of capabilities `space` holds.
     pub fn count(&self, space: SpaceId) -> usize {
         self.slots
@@ -546,6 +554,20 @@ mod tests {
         assert!(!caps.refers_to(ObjectId(8)));
         caps.delete(A, root).ok().unwrap();
         assert!(!caps.refers_to(ObjectId(7)));
+    }
+
+    #[test]
+    fn tracks_rights_held_on_an_object() {
+        let mut caps = store();
+        let root = caps.insert_root(A, endpoint(Rights::ALL)).unwrap();
+        let send = caps
+            .derive(A, root, Rights::SEND | Rights::GRANT, 0)
+            .unwrap();
+        caps.grant(A, send, Rights::SEND, B).unwrap();
+        assert!(caps.refers_with_rights(ObjectId(7), Rights::RECV));
+        caps.delete(A, root).ok().unwrap();
+        assert!(!caps.refers_with_rights(ObjectId(7), Rights::RECV));
+        assert!(caps.refers_with_rights(ObjectId(7), Rights::SEND));
     }
 
     #[test]

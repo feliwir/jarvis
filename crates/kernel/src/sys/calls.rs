@@ -184,6 +184,9 @@ impl System {
 
     fn send(&mut self, tid: Tid, pid: Pid, args: [u64; 6], call: bool) -> Result<Flow, SysError> {
         let via = self.lookup(pid, args[0], ObjectKind::Endpoint, Rights::SEND)?;
+        if self.endpoint(via.object).orphaned {
+            return Err(SysError::PeerGone);
+        }
         let (transfer, data) = self.outgoing(tid, pid, args[5])?;
         let message = Message {
             endpoint: via.object,
