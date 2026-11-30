@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Boots a kernel ELF in QEMU through Limine and UEFI. Used as the cargo runner:
-#   cargo run-x86
+#   cargo run-x86              run the boot checks and power off
+#   cargo run-x86 -- shell     run the checks, then a shell on the terminal
+# Arguments after the kernel become the kernel command line, which init
+# reads.
 #
 # Environment overrides:
 #   QEMU        qemu-system-x86_64 binary
@@ -9,6 +12,8 @@
 set -euo pipefail
 
 kernel=$(realpath "$1")
+shift
+command_line="$*"
 root=$(cd "$(dirname "$0")/.." && pwd)
 
 # The programs loaded alongside the kernel, built with the kernel's
@@ -24,7 +29,7 @@ for program in $programs; do packages="$packages -p $program"; done
 
 # Unix programs: Rust `std` programs linked against relibc for Jarvis. They
 # are always release builds, which are far smaller.
-apps="hello"
+apps="hello jsh"
 "$root/tools/build-relibc.sh" >/dev/null
 apps_dir=$root/apps/target/x86_64-unknown-redox/release
 # Cargo does not see the C library change; a program older than it is
@@ -35,6 +40,12 @@ for app in $apps; do
     fi
 done
 (cd "$root/apps" && cargo build --quiet --release)
+coreutils_dir=$root/target/ports/coreutils/target/x86_64-unknown-redox/release
+if [ "$root/target/sysroot/lib/libc.a" -nt "$coreutils_dir/coreutils" ]; then
+    rm -f "$coreutils_dir/coreutils"
+    touch "$root/target/ports/coreutils/src/bin/coreutils.rs" 2>/dev/null || true
+fi
+"$root/tools/build-coreutils.sh"
 
 # Limine binary release, pinned to a commit so a moved tag cannot swap the
 # bootloader underneath us.
@@ -81,6 +92,9 @@ cp "$limine/BOOTX64.EFI" "$esp/EFI/BOOT/"
 cp "$kernel" "$esp/boot/jarvis-kernel"
 {
     printf 'timeout: 0\n\n/Jarvis\n    protocol: limine\n    path: boot():/boot/jarvis-kernel\n'
+    if [ -n "$command_line" ]; then
+        printf '    cmdline: %s\n' "$command_line"
+    fi
     for program in $programs; do
         cp "$(dirname "$kernel")/$program" "$esp/boot/$program"
         printf '    module_path: boot():/boot/%s\n' "$program"
@@ -89,6 +103,8 @@ cp "$kernel" "$esp/boot/jarvis-kernel"
         cp "$apps_dir/$app" "$esp/boot/$app"
         printf '    module_path: boot():/boot/%s\n' "$app"
     done
+    cp "$coreutils_dir/coreutils" "$esp/boot/coreutils"
+    printf '    module_path: boot():/boot/coreutils\n'
 } > "$esp/limine.conf"
 
 status=0

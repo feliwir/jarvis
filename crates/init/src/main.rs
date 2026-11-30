@@ -118,6 +118,11 @@ extern "C" fn _start(table: u64) -> ! {
         console,
         failures: 0,
     };
+    let interactive = table
+        .command_line()
+        .split_whitespace()
+        .any(|word| word == "shell");
+    INTERACTIVE.store(interactive, core::sync::atomic::Ordering::Relaxed);
     run_boot_checks(table, &mut checks);
     let verdict = if checks.failures == 0 {
         "all checks passed"
@@ -573,7 +578,7 @@ fn check_files(
         Some((console, Rights::WRITE)),
     ];
     // Room for copies of the boot programs, which are large in debug builds.
-    require(spawn(fs_image, fs_size, 16384, 0, caps), 132);
+    require(spawn(fs_image, fs_size, 65536, 0, caps), 132);
     let _ = cap_delete(endpoint);
     let root = File::from_cap(root_cap);
     let rw = READ_ACCESS | WRITE_ACCESS;
@@ -976,6 +981,153 @@ fn check_processes(
             checks.check(false, "start a Rust std program");
         }
     }
+
+    check_shell(buffer, manager, root, pipes, terminal, checks);
+    if INTERACTIVE.load(core::sync::atomic::Ordering::Relaxed) {
+        interactive_shell(buffer, manager, root, pipes, terminal, checks);
+    }
+}
+
+/// Set when the kernel command line asks for a shell after the checks.
+static INTERACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Runs the shell on the terminal until it exits.
+fn interactive_shell(
+    buffer: &mut MessageBuffer,
+    manager: jarvis_user::process::Manager,
+    root: File,
+    pipes: File,
+    terminal: File,
+    checks: &mut Checks,
+) {
+    use jarvis_user::file::READ_ACCESS;
+    use jarvis_user::process::{SLOT_PIPES, SLOT_ROOT};
+    let _ = terminal.write(
+        buffer,
+        b"\nJarvis shell. Programs are in /bin; 'help' lists the built-ins, Ctrl-D or 'exit' powers off.\n\n",
+    );
+    let shell = require_file(root.open(buffer, "bin/jsh", READ_ACCESS, 0), 180);
+    let files = [
+        (0, terminal.cap()),
+        (1, terminal.cap()),
+        (2, terminal.cap()),
+        (SLOT_ROOT, root.cap()),
+        (SLOT_PIPES, pipes.cap()),
+    ];
+    let started = manager.spawn(
+        buffer,
+        shell,
+        &["jsh"],
+        &["PATH=/bin", "HOME=/", "TERM=vt100"],
+        "/",
+        &files,
+    );
+    shell.close();
+    match started.and_then(|pid| manager.wait(buffer, pid as i64, 0)) {
+        Ok(_) => {}
+        Err(error) => {
+            let _ = println!(checks.console, "the shell failed: {error:?}");
+            checks.failures += 1;
+        }
+    }
+}
+
+/// A shell script using coreutils, and what it must print.
+const SCRIPT: &str = "\
+cd /tmp
+mkdir -p work && cd work
+echo 'banana apple cherry' | tr ' ' '\\n' | sort > fruit
+wc -l < fruit
+head -n 1 fruit
+cat fruit | uniq | tail -n 1
+ls
+cp fruit copy && mv copy moved && ls
+rm moved fruit && ls | wc -l
+seq 3 | tr '\\n' ' '
+echo
+printf '%s-%s\\n' a b
+basename /a/b/c.txt .txt
+false || echo 'false failed as it should'
+true && echo 'true succeeded'
+no-such-program 2>/dev/null || echo \"missing program: $?\"
+X=42
+echo \"X is $X\"
+uname
+cd / && rmdir /tmp/work && pwd
+";
+const SCRIPT_OUTPUT: &str = "\
+3
+apple
+cherry
+fruit
+fruit
+moved
+0
+1 2 3 
+a-b
+c
+false failed as it should
+true succeeded
+missing program: 127
+X is 42
+Jarvis
+/
+";
+
+/// Runs a script through the shell, with its output in a pipe, and
+/// compares what it printed.
+fn check_shell(
+    buffer: &mut MessageBuffer,
+    manager: jarvis_user::process::Manager,
+    root: File,
+    pipes: File,
+    terminal: File,
+    checks: &mut Checks,
+) {
+    use jarvis_user::file::READ_ACCESS;
+    use jarvis_user::process::{EXITED, SLOT_PIPES, SLOT_ROOT};
+    let shell = require_file(root.open(buffer, "bin/jsh", READ_ACCESS, 0), 170);
+    let (reader, writer) = require_file(pipes.pipe(buffer), 171);
+    let files = [
+        (0, terminal.cap()),
+        (1, writer.cap()),
+        (2, terminal.cap()),
+        (SLOT_ROOT, root.cap()),
+        (SLOT_PIPES, pipes.cap()),
+    ];
+    let started = manager.spawn(
+        buffer,
+        shell,
+        &["jsh", "-c", SCRIPT],
+        &["PATH=/bin", "HOME=/"],
+        "/",
+        &files,
+    );
+    shell.close();
+    writer.close();
+    let mut output = [0u8; 1024];
+    let n = reader.read_full(buffer, &mut output).unwrap_or(0);
+    reader.close();
+    let status = started.and_then(|pid| manager.wait(buffer, pid as i64, 0));
+    let printed = core::str::from_utf8(&output[..n]).unwrap_or("(not text)");
+    if printed != SCRIPT_OUTPUT {
+        let _ = println!(checks.console, "the shell printed:");
+        for line in printed.lines() {
+            let _ = println!(checks.console, "  {line}");
+        }
+    }
+    checks.check(
+        printed == SCRIPT_OUTPUT,
+        "a shell script with coreutils printed the right output",
+    );
+    checks.check(
+        status.is_ok_and(|s| s.how == EXITED && s.value == 0),
+        "the shell exited with 0",
+    );
+    let _ = println!(
+        checks.console,
+        "shell: a script with pipes, redirections and coreutils ran"
+    );
 }
 
 /// Bytes the pipe client writes.
@@ -1031,4 +1183,31 @@ fn install_programs(
         installed += 1;
     }
     let _ = println!(checks.console, "installed {installed} programs in /bin");
+
+    // Each coreutils program is a name for the one multi-call binary,
+    // which looks at the name it was started under.
+    let mut linked = 0;
+    for name in COREUTILS
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    {
+        let mut path = [0u8; 64];
+        let Some(target) = path.get_mut(..4 + name.len()) else {
+            continue;
+        };
+        target[..4].copy_from_slice(b"bin/");
+        target[4..].copy_from_slice(name.as_bytes());
+        let Ok(path) = core::str::from_utf8(target) else {
+            continue;
+        };
+        if root.link(buffer, "bin/coreutils", path).is_ok() {
+            linked += 1;
+        }
+    }
+    checks.check(linked > 0, "link the coreutils programs into /bin");
+    let _ = println!(checks.console, "linked {linked} coreutils programs");
 }
+
+/// The coreutils programs on the boot image, one name per line.
+const COREUTILS: &str = include_str!("../../../tools/coreutils.txt");

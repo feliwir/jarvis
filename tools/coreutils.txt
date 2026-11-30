@@ -1,0 +1,32 @@
+# uutils coreutils built for Jarvis, one per line. init links each name
+# to the multi-call binary in /bin.
+basename
+cat
+cp
+cut
+date
+dirname
+echo
+env
+false
+head
+ln
+ls
+mkdir
+mv
+printf
+pwd
+rm
+rmdir
+seq
+sleep
+sort
+stat
+tail
+touch
+tr
+true
+uname
+uniq
+wc
+yes
