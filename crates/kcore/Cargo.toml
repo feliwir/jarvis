@@ -1,0 +1,9 @@
+[package]
+name = "jarvis-kcore"
+description = "Architecture-independent kernel logic, testable on the host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+jarvis-abi.workspace = true

@@ -1,0 +1,163 @@
+//! Types shared between the kernel and userspace.
+//!
+//! Everything here is plain data with a stable layout: it crosses the
+//! kernel/user boundary and, for [`AuditEvent`], is what the AI daemon reads.
+#![no_std]
+
+/// Identifies a task (an address space plus its threads).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct TaskId(pub u32);
+
+/// Identifies a kernel object. Never handed to userspace as authority: tasks
+/// name objects only through capabilities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct ObjectId(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ObjectKind {
+    /// IPC rendezvous point.
+    Endpoint = 0,
+    /// A range of physical frames.
+    Memory = 1,
+    Task = 2,
+    /// The kernel's audit log. Holding this with [`Rights::OBSERVE`] is what
+    /// makes a task "the AI daemon"; nothing else is special about it.
+    AuditStream = 3,
+}
+
+/// What a capability lets its holder do.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct Rights(u32);
+
+impl Rights {
+    pub const NONE: Self = Self(0);
+    pub const READ: Self = Self(1 << 0);
+    pub const WRITE: Self = Self(1 << 1);
+    pub const SEND: Self = Self(1 << 2);
+    pub const RECV: Self = Self(1 << 3);
+    /// May derive (attenuated) copies of this capability.
+    pub const GRANT: Self = Self(1 << 4);
+    /// May read audit events about the object.
+    pub const OBSERVE: Self = Self(1 << 5);
+    pub const ALL: Self = Self((1 << 6) - 1);
+
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Unknown bits are dropped, so rights from userspace are safe to parse.
+    pub const fn from_bits_truncate(bits: u32) -> Self {
+        Self(bits & Self::ALL.0)
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+impl core::ops::BitOr for Rights {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        self.union(rhs)
+    }
+}
+
+impl core::fmt::Debug for Rights {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        use core::fmt::Write as _;
+        const NAMES: [(Rights, char); 6] = [
+            (Rights::READ, 'r'),
+            (Rights::WRITE, 'w'),
+            (Rights::SEND, 's'),
+            (Rights::RECV, 'v'),
+            (Rights::GRANT, 'g'),
+            (Rights::OBSERVE, 'o'),
+        ];
+        for (right, c) in NAMES {
+            f.write_char(if self.contains(right) { c } else { '-' })?;
+        }
+        Ok(())
+    }
+}
+
+/// An unforgeable reference to a kernel object plus the rights held on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Capability {
+    pub object: ObjectId,
+    pub kind: ObjectKind,
+    pub rights: Rights,
+    /// Chosen by whoever derived the capability; delivered to the receiver on
+    /// IPC so a server can tell its clients apart.
+    pub badge: u64,
+}
+
+/// A task's handle to a slot in its own capability space. Meaningless in any
+/// other task. The generation makes handles to freed slots fail instead of
+/// silently naming whatever reused the slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CapId {
+    pub index: u16,
+    pub generation: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AuditKind {
+    TaskSpawn = 0,
+    TaskExit = 1,
+    IpcSend = 2,
+    IpcRecv = 3,
+    CapDerive = 4,
+    CapRevoke = 5,
+    /// A capability check failed. `detail` holds the rights that were asked for.
+    CapDenied = 6,
+}
+
+/// One record in the kernel audit stream.
+///
+/// The kernel emits these itself on every security-relevant operation, so a
+/// task cannot opt out of being observed and cannot forge another's record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuditEvent {
+    /// Strictly increasing. A gap means the reader fell behind and events
+    /// were overwritten.
+    pub seq: u64,
+    pub subject: TaskId,
+    pub kind: AuditKind,
+    pub object: ObjectId,
+    /// Meaning depends on `kind`.
+    pub detail: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use std::format;
+
+    #[test]
+    fn rights_containment() {
+        let rw = Rights::READ | Rights::WRITE;
+        assert!(rw.contains(Rights::READ));
+        assert!(!rw.contains(Rights::READ | Rights::GRANT));
+        assert!(rw.contains(Rights::NONE));
+    }
+
+    #[test]
+    fn unknown_bits_are_dropped() {
+        assert_eq!(Rights::from_bits_truncate(u32::MAX), Rights::ALL);
+    }
+
+    #[test]
+    fn rights_debug() {
+        assert_eq!(format!("{:?}", Rights::READ | Rights::GRANT), "r---g-");
+    }
+}

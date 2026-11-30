@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = ["crates/abi", "crates/kcore", "crates/kernel"]
+# The kernel only builds for bare-metal targets; plain `cargo test` covers the
+# portable crates on the host.
+default-members = ["crates/abi", "crates/kcore"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+jarvis-abi = { path = "crates/abi" }
+jarvis-kcore = { path = "crates/kcore" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1

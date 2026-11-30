@@ -1,0 +1,8 @@
+//! Architecture-independent kernel logic.
+//!
+//! Nothing in here touches hardware, so it is unit-tested on the host with
+//! plain `cargo test`. The `jarvis-kernel` binary supplies the arch glue.
+#![no_std]
+
+pub mod audit;
+pub mod cspace;

@@ -1,0 +1,8 @@
+[alias]
+build-x86 = "build -p jarvis-kernel --target x86_64-unknown-none"
+run-x86   = "run -p jarvis-kernel --target x86_64-unknown-none"
+
+[target.x86_64-unknown-none]
+runner = "tools/run-x86.sh"
+# Limine loads the kernel at its fixed higher-half link address.
+rustflags = ["-C", "relocation-model=static", "-C", "code-model=kernel"]

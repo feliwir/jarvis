@@ -1,0 +1,15 @@
+[package]
+name = "jarvis-kernel"
+description = "The Jarvis microkernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "jarvis-kernel"
+test = false
+bench = false
+
+[dependencies]
+jarvis-abi.workspace = true
+jarvis-kcore.workspace = true
