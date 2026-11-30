@@ -280,11 +280,12 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
     check_notifications(image, image_size, checks);
     check_pipe(image, image_size, checks);
     let root = check_files(table, &mut buffer, image, image_size, checks);
-    check_terminal(table, &mut buffer, checks);
+    let terminal = check_terminal(table, &mut buffer, checks);
     let pipes = check_pipes(table, &mut buffer, image, image_size, checks);
-    check_processes(table, &mut buffer, root, pipes, checks);
+    check_processes(table, &mut buffer, root, pipes, terminal, checks);
     root.close();
     pipes.close();
+    terminal.close();
 
     // A blocking audit read wakes up when an event arrives. Older events
     // are taken first, so only a new one can end the wait.
@@ -725,7 +726,7 @@ fn require_file<T>(result: Result<T, jarvis_user::file::Error>, code: u64) -> T 
 
 /// Starts the terminal server and uses it for output and mode changes.
 /// Typed input needs a person, so it is not part of the boot checks.
-fn check_terminal(table: &BootTable, buffer: &mut MessageBuffer, checks: &mut Checks) {
+fn check_terminal(table: &BootTable, buffer: &mut MessageBuffer, checks: &mut Checks) -> File {
     use jarvis_user::file::{Error, FileError, Kind, NONBLOCK, TTY_CANONICAL, TTY_ECHO};
     let console = checks.console;
     let (server_image, server_size) = initial(table, CONSOLE_SERVER);
@@ -775,7 +776,7 @@ fn check_terminal(table: &BootTable, buffer: &mut MessageBuffer, checks: &mut Ch
         terminal.tty_set(buffer, canonical_echo).is_ok(),
         "switch back",
     );
-    terminal.close();
+    terminal
 }
 
 /// Starts the pipe server, and has a child stream data into a pipe that
@@ -855,11 +856,12 @@ fn check_processes(
     buffer: &mut MessageBuffer,
     root: File,
     pipes: File,
+    terminal: File,
     checks: &mut Checks,
 ) {
     use jarvis_user::file::READ_ACCESS;
     use jarvis_user::process::{
-        EXITED, Error, Manager, NO_HANG, ProcessError, SIGNALED, SLOT_ROOT, Status,
+        EXITED, Error, Manager, NO_HANG, ProcessError, SIGNALED, SLOT_PIPES, SLOT_ROOT, Status,
     };
     let (server_image, server_size) = initial(table, PROCESS_MANAGER);
     let endpoint = require(jarvis_user::endpoint_create_watching(), 160);
@@ -935,6 +937,45 @@ fn check_processes(
         checks.console,
         "processes: exit codes, exec, inherited files and kill work"
     );
+
+    // A Rust `std` program on relibc, with the terminal as its standard
+    // input and output.
+    checks.check(root.mkdir(buffer, "tmp", 0o777).is_ok(), "make /tmp");
+    let hello = require_file(root.open(buffer, "bin/hello", READ_ACCESS, 0), 165);
+    let files = [
+        (0, terminal.cap()),
+        (1, terminal.cap()),
+        (2, terminal.cap()),
+        (SLOT_ROOT, root.cap()),
+        (SLOT_PIPES, pipes.cap()),
+    ];
+    let pid = manager.spawn(
+        buffer,
+        hello,
+        &["hello", "first"],
+        &["GREETING=hello", "PATH=/bin"],
+        "/",
+        &files,
+    );
+    hello.close();
+    match pid {
+        Ok(pid) => {
+            let status = manager.wait(buffer, pid as i64, 0);
+            if let Ok(status) = status
+                && status != ended(pid, EXITED, 0).unwrap()
+            {
+                let _ = println!(checks.console, "hello: {status:?}");
+            }
+            checks.check(
+                status == ended(pid, EXITED, 0),
+                "a Rust std program passed its own checks",
+            );
+        }
+        Err(error) => {
+            let _ = println!(checks.console, "starting hello: {error:?}");
+            checks.check(false, "start a Rust std program");
+        }
+    }
 }
 
 /// Bytes the pipe client writes.

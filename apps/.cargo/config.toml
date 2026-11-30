@@ -1,0 +1,8 @@
+[build]
+target = "x86_64-unknown-redox"
+
+[target.x86_64-unknown-redox]
+linker = "../tools/jarvis-ld.sh"
+# A fixed-address executable, linked statically: the kernel's loader takes
+# no relocations.
+rustflags = ["-C", "relocation-model=static", "-C", "target-feature=+crt-static"]

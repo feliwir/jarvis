@@ -1,0 +1,160 @@
+//! System calls into the Jarvis kernel.
+
+use core::arch::asm;
+
+use jarvis_abi::{CapId, Rights, syscall as sc, syscall::SysError};
+
+use crate::{
+    error::{Errno, Result},
+    header::errno::*,
+};
+
+pub fn raw(number: u64, args: [u64; 6]) -> (u64, [u64; 6]) {
+    let status;
+    let mut values = args;
+    // SAFETY: the kernel only touches these registers and `rcx`/`r11`.
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") number => status,
+            inlateout("rdi") values[0],
+            inlateout("rsi") values[1],
+            inlateout("rdx") values[2],
+            inlateout("r10") values[3],
+            inlateout("r8") values[4],
+            inlateout("r9") values[5],
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    (status, values)
+}
+
+pub fn call(number: u64, args: [u64; 6]) -> core::result::Result<[u64; 6], SysError> {
+    let (status, values) = raw(number, args);
+    SysError::check(status).map(|()| values)
+}
+
+/// The errno for a failed system call.
+pub fn errno(error: SysError) -> Errno {
+    Errno(match error {
+        SysError::InvalidCap | SysError::WrongKind => EBADF,
+        SysError::Denied => EACCES,
+        SysError::BadAddress => EFAULT,
+        SysError::OutOfMemory => ENOMEM,
+        SysError::CapSpaceFull => EMFILE,
+        SysError::PeerGone => EIO,
+        SysError::LimitReached => EAGAIN,
+        SysError::TryAgain => EAGAIN,
+        SysError::TimedOut => ETIMEDOUT,
+        SysError::InvalidSyscall => ENOSYS,
+        SysError::InvalidArgument => EINVAL,
+    })
+}
+
+pub fn check(number: u64, args: [u64; 6]) -> Result<[u64; 6]> {
+    call(number, args).map_err(errno)
+}
+
+pub fn handle(raw: u64) -> CapId {
+    CapId::from_raw(raw).expect("the kernel returns valid handles")
+}
+
+pub fn exit(code: u64) -> ! {
+    loop {
+        let _ = raw(sc::EXIT, [code, 0, 0, 0, 0, 0]);
+    }
+}
+
+pub fn yield_now() {
+    let _ = raw(sc::YIELD, [0; 6]);
+}
+
+pub fn cap_delete(cap: CapId) {
+    let _ = raw(sc::CAP_DELETE, [cap.to_raw(), 0, 0, 0, 0, 0]);
+}
+
+/// A copy of `cap` with the same rights and badge.
+pub fn cap_copy(cap: CapId) -> Result<CapId> {
+    let rights = Rights::SEND | Rights::GRANT;
+    check(sc::CAP_DERIVE, [cap.to_raw(), rights.bits() as u64, 0, 0, 0, 0]).map(|v| handle(v[0]))
+}
+
+pub fn memory_create(pages: u64) -> Result<CapId> {
+    check(sc::MEMORY_CREATE, [pages, 0, 0, 0, 0, 0]).map(|v| handle(v[0]))
+}
+
+pub fn map(memory: CapId, address: u64, writable: bool, executable: bool) -> Result<()> {
+    let mut flags = 0;
+    if writable {
+        flags |= sc::MAP_WRITE;
+    }
+    if executable {
+        flags |= sc::MAP_EXECUTE;
+    }
+    check(sc::MAP, [memory.to_raw(), address, flags, 0, 0, 0]).map(drop)
+}
+
+pub fn unmap(address: u64) {
+    let _ = raw(sc::UNMAP, [address, 0, 0, 0, 0, 0]);
+}
+
+pub fn set_ipc_buffer(address: u64) -> Result<()> {
+    check(sc::SET_IPC_BUFFER, [address, 0, 0, 0, 0, 0]).map(drop)
+}
+
+pub fn set_thread_pointer(address: u64) {
+    let _ = raw(sc::SET_TLS, [address, 0, 0, 0, 0, 0]);
+}
+
+/// Waits while the `u32` at `address` holds `expected`, until `deadline`
+/// (in ticks) if given.
+pub fn futex_wait(address: *const u32, expected: u32, deadline: Option<u64>) -> Result<()> {
+    check(
+        sc::FUTEX_WAIT,
+        [address as u64, expected as u64, deadline.unwrap_or(0), 0, 0, 0],
+    )
+    .map(drop)
+}
+
+pub fn futex_wake(address: *const u32, count: u64) -> Result<u64> {
+    check(sc::FUTEX_WAKE, [address as u64, count, 0, 0, 0, 0]).map(|v| v[0])
+}
+
+/// Sleeps until the tick count reaches `deadline`.
+pub fn sleep_until(deadline: u64) {
+    let _ = raw(sc::SLEEP, [deadline, 0, 0, 0, 0, 0]);
+}
+
+pub fn thread_create(entry: u64, stack_top: u64, arg: u64) -> Result<u64> {
+    check(sc::THREAD_CREATE, [entry, stack_top, arg, 0, 0, 0]).map(|v| v[0])
+}
+
+pub fn thread_exit() -> ! {
+    loop {
+        let _ = raw(sc::THREAD_EXIT, [0; 6]);
+    }
+}
+
+/// A message on `endpoint`, with `length` bytes of the thread's message
+/// buffer as data and an optional capability. Returns the reply's words,
+/// received capability and data length.
+pub fn call_endpoint(
+    endpoint: CapId,
+    words: [u64; 4],
+    pass: Option<CapId>,
+    length: usize,
+) -> core::result::Result<([u64; 4], Option<CapId>, usize), SysError> {
+    let transfer = pass.map(|cap| (cap, Rights::SEND | Rights::GRANT));
+    let info = sc::pack_message(transfer, length).ok_or(SysError::InvalidArgument)?;
+    let [a, b, c, d] = words;
+    let values = call(sc::CALL, [endpoint.to_raw(), a, b, c, d, info])?;
+    let (cap, _, length) = sc::unpack_received(values[5]);
+    Ok(([values[1], values[2], values[3], values[4]], cap, length))
+}
+
+pub fn info() -> jarvis_abi::info::SystemInfo {
+    // SAFETY: the kernel maps the page read-only in every process.
+    unsafe { (jarvis_abi::info::ADDRESS as *const jarvis_abi::info::SystemInfo).read_volatile() }
+}

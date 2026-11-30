@@ -22,6 +22,20 @@ for program in $programs; do packages="$packages -p $program"; done
 # shellcheck disable=SC2086
 (cd "$root" && cargo build --quiet $packages --target x86_64-unknown-none $profile_flag)
 
+# Unix programs: Rust `std` programs linked against relibc for Jarvis. They
+# are always release builds, which are far smaller.
+apps="hello"
+"$root/tools/build-relibc.sh" >/dev/null
+apps_dir=$root/apps/target/x86_64-unknown-redox/release
+# Cargo does not see the C library change; a program older than it is
+# removed so that it is linked again.
+for app in $apps; do
+    if [ "$root/target/sysroot/lib/libc.a" -nt "$apps_dir/$app" ]; then
+        (cd "$root/apps" && cargo clean --quiet --release -p "$app")
+    fi
+done
+(cd "$root/apps" && cargo build --quiet --release)
+
 # Limine binary release, pinned to a commit so a moved tag cannot swap the
 # bootloader underneath us.
 limine_tag=v11.4.1-binary
@@ -70,6 +84,10 @@ cp "$kernel" "$esp/boot/jarvis-kernel"
     for program in $programs; do
         cp "$(dirname "$kernel")/$program" "$esp/boot/$program"
         printf '    module_path: boot():/boot/%s\n' "$program"
+    done
+    for app in $apps; do
+        cp "$apps_dir/$app" "$esp/boot/$app"
+        printf '    module_path: boot():/boot/%s\n' "$app"
     done
 } > "$esp/limine.conf"
 

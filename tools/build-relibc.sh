@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Builds relibc, the C library, for Jarvis and installs it with the start
+# files into target/sysroot, where the Jarvis linker wrapper finds them.
+#
+# relibc is fetched at a pinned commit into target/ports/relibc. The
+# Jarvis port lives in ports/relibc: jarvis.patch changes upstream files,
+# platform/ is the Jarvis platform layer, sys_ioctl.rs the terminal
+# controls. Edit those, not the checkout; each run brings the checkout in
+# line with them.
+#
+# relibc builds with its own pinned nightly toolchain (rustup fetches it)
+# for x86_64-unknown-jarvis: the Redox target, so the C ABI is the one
+# Rust's prebuilt `std` for Redox expects, but with the Jarvis platform.
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+port="$root/ports/relibc"
+src="$root/target/ports/relibc"
+sysroot="$root/target/sysroot"
+lib="$sysroot/lib"
+repo="https://gitlab.redox-os.org/redox-os/relibc.git"
+commit="fb9c8eb0a7d1cccffa6ba0e541f08e0113091e3a"
+spec="$port/x86_64-unknown-jarvis.json"
+
+if [ ! -d "$src/.git" ]; then
+    mkdir -p "$(dirname "$src")"
+    git clone --quiet "$repo" "$src"
+fi
+cd "$src"
+
+# The patch is applied to a clean checkout of the pinned commit; a stamp
+# remembers which patch is in, so unchanged sources are not touched (and
+# not rebuilt).
+stamp="$src/.jarvis-patch"
+want="$commit $(sha256sum "$port/jarvis.patch" | cut -d' ' -f1)"
+if [ "$(cat "$stamp" 2>/dev/null)" != "$want" ]; then
+    git fetch --quiet origin "$commit" 2>/dev/null || true
+    git checkout --quiet --force "$commit"
+    git clean --quiet -fd -- src
+    git submodule --quiet update --init dlmalloc-rs
+    if [ "$(git rev-parse HEAD)" != "$commit" ]; then
+        echo "relibc: expected commit $commit" >&2
+        exit 1
+    fi
+    git apply "$port/jarvis.patch"
+    echo "$want" > "$stamp"
+fi
+
+# Jarvis's own files, copied only when they changed.
+copy() {
+    if ! cmp -s "$1" "$2"; then
+        mkdir -p "$(dirname "$2")"
+        cp "$1" "$2"
+    fi
+}
+for file in "$port"/platform/*.rs; do
+    copy "$file" "src/platform/jarvis/$(basename "$file")"
+done
+copy "$port/sys_ioctl.rs" src/header/sys_ioctl/jarvis.rs
+
+# relibc's own pinned toolchain, also when run from inside another cargo.
+unset RUSTUP_TOOLCHAIN RUSTFLAGS CARGO_TARGET_DIR CARGO_BUILD_TARGET
+toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+cargo() { command cargo "+$toolchain" "$@"; }
+
+flags=(-Z build-std=core,alloc,compiler_builtins -Z json-target-spec --target "$spec")
+out="$src/target/x86_64-unknown-jarvis/release"
+mkdir -p "$out" "$lib"
+
+cargo rustc --quiet --release --no-default-features --features "no_trace math_libm" \
+    "${flags[@]}" -- --emit link="$out/librelibc.a"
+# relibc carries its own copies of core and alloc; their symbols are
+# renamed so they cannot clash with those of the program linked against it.
+NM=nm OBJCOPY=objcopy ./renamesyms.sh "$out/librelibc.a" "$out/deps/"
+OBJCOPY=objcopy ./stripcore.sh "$out/librelibc.a"
+
+for object in crt0 crti crtn; do
+    cargo rustc --quiet --release --manifest-path "src/$object/Cargo.toml" "${flags[@]}" \
+        -- --emit obj="$lib/$object.o" -C panic=abort
+done
+
+cp "$out/librelibc.a" "$lib/libc.a"
+# Panics abort, so nothing unwinds: the unwinder is a set of stubs.
+cc -c -O2 -ffreestanding -fno-stack-protector -o "$out/unwind.o" "$port/unwind.c"
+rm -f "$lib/libgcc_eh.a"
+ar rcs "$lib/libgcc_eh.a" "$out/unwind.o"
+# Compiler support routines come from Rust's compiler-builtins; math is in
+# libc. These are empty so that `-lgcc`, `-lm` and friends resolve.
+for empty in gcc m pthread dl rt; do
+    rm -f "$lib/lib$empty.a"
+    ar rcs "$lib/lib$empty.a"
+done
+echo "relibc for Jarvis installed in $sysroot"

@@ -1,0 +1,24 @@
+# Unix programs for Jarvis, built with Rust's `std` against relibc.
+#
+# They use the `x86_64-unknown-redox` target: relibc on Jarvis keeps
+# Redox's C ABI, so Rust's prebuilt `std` for Redox works unchanged. The
+# linker wrapper links them statically against the Jarvis build of relibc
+# (tools/build-relibc.sh).
+[workspace]
+resolver = "3"
+members = ["hello"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+strip = true

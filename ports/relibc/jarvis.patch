@@ -1,0 +1,761 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index e66545b6..9c2923ca 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -261,6 +261,14 @@ version = "0.6.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "5e571352c8a3b89074d12e3ee5173ffe162159105352aaaf1fc5764da747e31b"
+ 
++[[package]]
++name = "jarvis-abi"
++version = "0.0.1"
++
++[[package]]
++name = "jarvis-proto"
++version = "0.0.1"
++
+ [[package]]
+ name = "ld_so"
+ version = "0.1.0"
+@@ -539,6 +547,8 @@ dependencies = [
+  "dlmalloc",
+  "generic-rt",
+  "ioslice",
++ "jarvis-abi",
++ "jarvis-proto",
+  "libc",
+  "libm",
+  "libredox",
+diff --git a/Cargo.toml b/Cargo.toml
+index 2131b667..e7129ea6 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -136,6 +136,11 @@ ioslice.workspace = true
+ redox-ioctl = { path = "redox-ioctl" }
+ redox_protocols.workspace = true
+ 
++[target.'cfg(target_os = "jarvis")'.dependencies]
++redox_syscall.workspace = true
++jarvis-abi = { path = "../../../crates/abi" }
++jarvis-proto = { path = "../../../crates/proto" }
++
+ [features]
+ # to enable trace level, take out this `no_trace`
+ default = ["check_against_libc_crate", "no_trace"]
+diff --git a/src/crt0/src/lib.rs b/src/crt0/src/lib.rs
+index fef86f62..f0b0d66a 100644
+--- a/src/crt0/src/lib.rs
++++ b/src/crt0/src/lib.rs
+@@ -40,7 +40,7 @@ _start:
+ "
+ );
+ 
+-#[cfg(target_arch = "x86_64")]
++#[cfg(all(target_arch = "x86_64", not(target_os = "jarvis")))]
+ global_asm!(
+     "
+     .globl _start
+@@ -74,6 +74,82 @@ _start:
+ "
+ );
+ 
++// Jarvis enters a program with its start argument and its capability to
++// the process manager in registers, and an empty stack.
++#[cfg(all(target_arch = "x86_64", target_os = "jarvis"))]
++global_asm!(
++    "
++    .globl _start
++    .type _start, @function
++_start:
++    and rsp, 0xFFFFFFFFFFFFFFF0
++    push rdi
++    push rsi
++    call relibc_jarvis_set_start
++    pop rsi
++    pop rdi
++    test rax, rax
++    jz 2f
++    mov rsp, rax
++2:
++    call relibc_crt0_jarvis
++    ud2
++    .size _start, . - _start
++"
++);
++
++/// Builds the start of a Unix initial stack that relibc reads: no
++/// arguments or environment (those come from the process manager later),
++/// and the auxiliary values for the program headers, which locate the
++/// thread-local storage template.
++#[cfg(target_os = "jarvis")]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn relibc_crt0_jarvis(_arg: u64, _manager: u64) -> ! {
++    const AT_NULL: usize = 0;
++    const AT_PHDR: usize = 3;
++    const AT_PHENT: usize = 4;
++    const AT_PHNUM: usize = 5;
++    const AT_PAGESZ: usize = 6;
++    unsafe extern "C" {
++        static __ehdr_start: u8;
++        fn main(argc: isize, argv: *mut *mut c_char, envp: *mut *mut c_char) -> c_int;
++        fn relibc_start_v1(
++            sp: usize,
++            main: unsafe extern "C" fn(
++                argc: isize,
++                argv: *mut *mut c_char,
++                envp: *mut *mut c_char,
++            ) -> c_int,
++        ) -> !;
++    }
++    static mut STACK: [usize; 16] = [0; 16];
++    unsafe {
++        let header = core::ptr::addr_of!(__ehdr_start);
++        let phoff = header.add(32).cast::<u64>().read_unaligned() as usize;
++        let phentsize = header.add(54).cast::<u16>().read_unaligned() as usize;
++        let phnum = header.add(56).cast::<u16>().read_unaligned() as usize;
++        let stack = &mut *core::ptr::addr_of_mut!(STACK);
++        // argc, end of argv, end of envp, then the auxiliary vector.
++        let values = [
++            0,
++            0,
++            0,
++            AT_PHDR,
++            header as usize + phoff,
++            AT_PHENT,
++            phentsize,
++            AT_PHNUM,
++            phnum,
++            AT_PAGESZ,
++            4096,
++            AT_NULL,
++            0,
++        ];
++        stack[..values.len()].copy_from_slice(&values);
++        relibc_start_v1(stack.as_ptr() as usize, main)
++    }
++}
++
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn relibc_crt0(sp: usize) -> ! {
+     // This wrapper ensures a dynamic libc.so can access a hidden main function
+diff --git a/src/error.rs b/src/error.rs
+index 21d470b3..a8bdabe6 100644
+--- a/src/error.rs
++++ b/src/error.rs
+@@ -16,14 +16,14 @@ impl Errno {
+ 
+ pub type Result<T, E = Errno> = core::result::Result<T, E>;
+ 
+-#[cfg(target_os = "redox")]
++#[cfg(any(target_os = "redox", target_os = "jarvis"))]
+ impl From<syscall::Error> for Errno {
+     #[inline]
+     fn from(value: syscall::Error) -> Self {
+         Errno(value.errno)
+     }
+ }
+-#[cfg(target_os = "redox")]
++#[cfg(any(target_os = "redox", target_os = "jarvis"))]
+ impl From<Errno> for syscall::Error {
+     #[inline]
+     fn from(value: Errno) -> Self {
+diff --git a/src/header/_paths/mod.rs b/src/header/_paths/mod.rs
+index 7c391b43..485176ac 100644
+--- a/src/header/_paths/mod.rs
++++ b/src/header/_paths/mod.rs
+@@ -4,7 +4,7 @@
+ #[path = "linux.rs"]
+ mod sys;
+ 
+-#[cfg(target_os = "redox")]
++#[cfg(any(target_os = "redox", target_os = "jarvis"))]
+ #[path = "redox.rs"]
+ mod sys;
+ 
+diff --git a/src/header/bits_open-flags/mod.rs b/src/header/bits_open-flags/mod.rs
+index a1459bcc..f8464036 100644
+--- a/src/header/bits_open-flags/mod.rs
++++ b/src/header/bits_open-flags/mod.rs
+@@ -4,6 +4,6 @@ pub use self::sys::*;
+ #[path = "linux.rs"]
+ pub mod sys;
+ 
+-#[cfg(target_os = "redox")]
++#[cfg(any(target_os = "redox", target_os = "jarvis"))]
+ #[path = "redox.rs"]
+ pub mod sys;
+diff --git a/src/header/bits_pthread/mod.rs b/src/header/bits_pthread/mod.rs
+index 8f4a38c6..7e900b28 100644
+--- a/src/header/bits_pthread/mod.rs
++++ b/src/header/bits_pthread/mod.rs
+@@ -80,7 +80,7 @@ macro_rules! pthread_assert_equal_size(
+             let _: [u8; core::mem::align_of::<Wrapped>()] = core::mem::transmute(a);
+         };
+         // TODO: Turn into a macro?
+-        #[cfg(all(target_os = "redox", feature = "check_against_libc_crate"))]
++        #[cfg(all(any(target_os = "redox", target_os = "jarvis"), feature = "check_against_libc_crate"))]
+         const _: () = unsafe {
+             use ::__libc_only_for_layout_checks as libc;
+ 
+diff --git a/src/header/bits_timespec/mod.rs b/src/header/bits_timespec/mod.rs
+index 30470e78..ad8f5fcf 100644
+--- a/src/header/bits_timespec/mod.rs
++++ b/src/header/bits_timespec/mod.rs
+@@ -61,7 +61,7 @@ impl timespec {
+     }
+ }
+ 
+-#[cfg(target_os = "redox")]
++#[cfg(any(target_os = "redox", target_os = "jarvis"))]
+ impl<'a> From<&'a syscall::TimeSpec> for timespec {
+     fn from(value: &'a syscall::TimeSpec) -> Self {
+         Self {
+@@ -74,7 +74,7 @@ impl<'a> From<&'a syscall::TimeSpec> for timespec {
+     }
+ }
+ 
+-#[cfg(target_os = "redox")]
++#[cfg(any(target_os = "redox", target_os = "jarvis"))]
+ impl From<&timespec> for syscall::TimeSpec {
+     fn from(tp: &timespec) -> Self {
+         Self {
+diff --git a/src/header/dirent/mod.rs b/src/header/dirent/mod.rs
+index ca94be2e..a6e00361 100644
+--- a/src/header/dirent/mod.rs
++++ b/src/header/dirent/mod.rs
+@@ -189,7 +189,7 @@ pub struct posix_dent {
+ }
+ 
+ /// cbindgen:ignore
+-#[cfg(target_os = "redox")]
++#[cfg(any(target_os = "redox", target_os = "jarvis"))]
+ const _: () = {
+     use core::mem::{offset_of, size_of};
+     use syscall::dirent::DirentHeader;
+diff --git a/src/header/fcntl/mod.rs b/src/header/fcntl/mod.rs
+index 4abdb6ba..fac77fa9 100644
+--- a/src/header/fcntl/mod.rs
++++ b/src/header/fcntl/mod.rs
+@@ -22,7 +22,7 @@ use super::errno::EINVAL;
+ #[path = "linux.rs"]
+ pub mod sys;
+ 
+-#[cfg(target_os = "redox")]
++#[cfg(any(target_os = "redox", target_os = "jarvis"))]
+ #[path = "redox.rs"]
+ pub mod sys;
+ 
+diff --git a/src/header/grp/mod.rs b/src/header/grp/mod.rs
+index ed474c0b..d2ccd19a 100644
+--- a/src/header/grp/mod.rs
++++ b/src/header/grp/mod.rs
+@@ -35,7 +35,7 @@ use super::{
+ const SEPARATOR: char = ':';
+ 
+ /// cbindgen:ignore
+-#[cfg(target_os = "redox")]
++#[cfg(any(target_os = "redox", target_os = "jarvis"))]
+ const SEPARATOR: char = ';';
+ 
+ /// cbindgen:ignore
+diff --git a/src/header/netdb/mod.rs b/src/header/netdb/mod.rs
+index f559e442..eec3f8c0 100644
+--- a/src/header/netdb/mod.rs
++++ b/src/header/netdb/mod.rs
+@@ -28,7 +28,7 @@ use crate::{
+ #[path = "linux.rs"]
+ pub mod sys;
+ 
+-#[cfg(target_os = "redox")]
++#[cfg(any(target_os = "redox", target_os = "jarvis"))]
+ #[path = "redox.rs"]
+ pub mod sys;
+ 
+diff --git a/src/header/pwd/mod.rs b/src/header/pwd/mod.rs
+index a4e7091f..9d460ece 100644
+--- a/src/header/pwd/mod.rs
++++ b/src/header/pwd/mod.rs
+@@ -22,12 +22,12 @@ use crate::{
+ 
+ #[cfg(target_os = "linux")]
+ mod linux;
+-#[cfg(target_os = "redox")]
++#[cfg(any(target_os = "redox", target_os = "jarvis"))]
+ mod redox;
+ 
+ #[cfg(target_os = "linux")]
+ use self::linux as sys;
+-#[cfg(target_os = "redox")]
++#[cfg(any(target_os = "redox", target_os = "jarvis"))]
+ use self::redox as sys;
+ 
+ /// cbindgen:ignore
+@@ -35,7 +35,7 @@ use self::redox as sys;
+ const SEPARATOR: u8 = b':';
+ 
+ /// cbindgen:ignore
+-#[cfg(target_os = "redox")]
++#[cfg(any(target_os = "redox", target_os = "jarvis"))]
+ const SEPARATOR: u8 = b';';
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/pwd.h.html>
+diff --git a/src/header/shadow/mod.rs b/src/header/shadow/mod.rs
+index d281d04a..2ca559e0 100644
+--- a/src/header/shadow/mod.rs
++++ b/src/header/shadow/mod.rs
+@@ -28,7 +28,7 @@ use super::errno::{ENOENT, ERANGE};
+ const SEPARATOR: char = ':';
+ 
+ /// cbindgen:ignore
+-#[cfg(target_os = "redox")]
++#[cfg(any(target_os = "redox", target_os = "jarvis"))]
+ const SEPARATOR: char = ';';
+ 
+ /// cbindgen:ignore
+diff --git a/src/header/signal/mod.rs b/src/header/signal/mod.rs
+index 0bd19d32..5e20c580 100644
+--- a/src/header/signal/mod.rs
++++ b/src/header/signal/mod.rs
+@@ -8,7 +8,7 @@ use cbitset::BitSet;
+ 
+ #[cfg(target_os = "linux")]
+ use crate::platform::types::c_short;
+-#[cfg(target_os = "redox")]
++#[cfg(any(target_os = "redox", target_os = "jarvis"))]
+ use crate::platform::types::pthread_attr_t;
+ use crate::{
+     error::{Errno, ResultExt},
+@@ -32,7 +32,7 @@ use super::{
+ #[path = "linux.rs"]
+ pub mod sys;
+ 
+-#[cfg(target_os = "redox")]
++#[cfg(any(target_os = "redox", target_os = "jarvis"))]
+ #[path = "redox.rs"]
+ pub mod sys;
+ 
+diff --git a/src/header/signal/redox.rs b/src/header/signal/redox.rs
+index 66d0c007..5d4a4d10 100644
+--- a/src/header/signal/redox.rs
++++ b/src/header/signal/redox.rs
+@@ -1,10 +1,13 @@
++#[cfg(target_os = "redox")]
+ use redox_rt::signal::SiginfoAbi;
+ 
+ #[cfg(any(target_arch = "x86", target_arch = "aarch64", target_arch = "riscv64"))]
+ use crate::platform::types::c_uchar;
+ use crate::platform::types::{c_uint, c_ulong};
+ 
+-use super::{siginfo_t, sigset_t, stack_t};
++#[cfg(target_os = "redox")]
++use super::siginfo_t;
++use super::{sigset_t, stack_t};
+ 
+ // The below SA_* constants are different to Linux for implementation reasons.
+ /// Non-POSIX, see <https://www.man7.org/linux/man-pages/man2/sigaction.2.html>.
+@@ -27,6 +30,7 @@ pub const SA_RESETHAND: usize = 0x2000_0000;
+ /// Do not generate `SIGCHLD` when children stop or stopped children continue.
+ pub const SA_NOCLDSTOP: usize = 0x4000_0000;
+ 
++#[cfg(target_os = "redox")]
+ const _: () = {
+     if super::constants::SS_ONSTACK != redox_rt::signal::SS_ONSTACK {
+         panic!();
+@@ -114,6 +118,7 @@ pub struct mcontext {
+     _opaque: [c_uchar; 520],
+ }
+ 
++#[cfg(target_os = "redox")]
+ impl From<SiginfoAbi> for siginfo_t {
+     fn from(value: SiginfoAbi) -> Self {
+         unsafe { core::mem::transmute(value) }
+diff --git a/src/header/stdlib/mod.rs b/src/header/stdlib/mod.rs
+index 08bbc007..fc652462 100644
+--- a/src/header/stdlib/mod.rs
++++ b/src/header/stdlib/mod.rs
+@@ -949,7 +949,7 @@ pub unsafe extern "C" fn posix_memalign(
+ /// failure, returns `-1` and sets errno to indicate the error.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn posix_openpt(flags: c_int) -> c_int {
+-    #[cfg(target_os = "redox")]
++    #[cfg(any(target_os = "redox", target_os = "jarvis"))]
+     let r = unsafe { open(c"/scheme/pty/ptmx".as_ptr(), flags) };
+     #[cfg(target_os = "linux")]
+     let r = unsafe { open(c"/dev/ptmx".as_ptr(), flags) };
+@@ -1009,7 +1009,7 @@ pub unsafe extern "C" fn ptsname_r(fildes: c_int, name: *mut c_char, namesize: s
+             // Linux and Redox use different resource names for PTS's.
+             #[cfg(target_os = "linux")]
+             let inner_name = format!("/dev/pts/{}", pty);
+-            #[cfg(target_os = "redox")]
++            #[cfg(any(target_os = "redox", target_os = "jarvis"))]
+             let inner_name = format!("/scheme/pty/{}", pty);
+             let len = inner_name.len();
+             // We need + 1 to account for the NUL terminator.
+diff --git a/src/header/sys_epoll/mod.rs b/src/header/sys_epoll/mod.rs
+index 203c2b36..94aeaebc 100644
+--- a/src/header/sys_epoll/mod.rs
++++ b/src/header/sys_epoll/mod.rs
+@@ -18,7 +18,7 @@ use crate::{
+ pub const EPOLL_CLOEXEC: c_int = 0x8_0000;
+ 
+ /// Set the close-on-exec (`FD_CLOEXEC`) flag on the new file descriptor.
+-#[cfg(target_os = "redox")]
++#[cfg(any(target_os = "redox", target_os = "jarvis"))]
+ pub const EPOLL_CLOEXEC: c_int = 0x0100_0000;
+ 
+ /// The associated file is available for read operations.
+@@ -109,7 +109,7 @@ impl From<epoll_data> for usize {
+ ///
+ /// Specifies data that the kernel should save and return when the
+ /// corresponding file descriptor becomes ready.
+-#[cfg(all(target_os = "redox", target_pointer_width = "64"))]
++#[cfg(all(any(target_os = "redox", target_os = "jarvis"), target_pointer_width = "64"))]
+ #[repr(C)]
+ #[derive(Clone, Copy, Default)]
+ // This will match in size with syscall::Event (24 bytes on 64-bit
+@@ -129,7 +129,7 @@ pub struct epoll_event {
+ ///
+ /// Specifies data that the kernel should save and return when the
+ /// corresponding file descriptor becomes ready.
+-#[cfg(not(all(target_os = "redox", target_pointer_width = "64")))]
++#[cfg(not(all(any(target_os = "redox", target_os = "jarvis"), target_pointer_width = "64")))]
+ #[repr(C)]
+ #[derive(Clone, Copy, Default)]
+ pub struct epoll_event {
+@@ -141,7 +141,7 @@ pub struct epoll_event {
+ 
+ impl epoll_event {
+     pub fn new(events: c_uint, data: epoll_data) -> Self {
+-        #[cfg(all(target_os = "redox", target_pointer_width = "64"))]
++        #[cfg(all(any(target_os = "redox", target_os = "jarvis"), target_pointer_width = "64"))]
+         {
+             Self {
+                 events,
+@@ -149,7 +149,7 @@ impl epoll_event {
+                 _pad: Default::default(),
+             }
+         }
+-        #[cfg(not(all(target_os = "redox", target_pointer_width = "64")))]
++        #[cfg(not(all(any(target_os = "redox", target_os = "jarvis"), target_pointer_width = "64")))]
+         {
+             Self { events, data }
+         }
+diff --git a/src/header/sys_ioctl/mod.rs b/src/header/sys_ioctl/mod.rs
+index 7f53d5f1..c2133e03 100644
+--- a/src/header/sys_ioctl/mod.rs
++++ b/src/header/sys_ioctl/mod.rs
+@@ -36,7 +36,9 @@ pub unsafe extern "C" fn ioctl(fd: c_int, request: c_ulong, out: *mut c_void) ->
+         crate::platform::Sys::ioctl(fd, request, out).or_minus_one_errno()
+     }
+     #[cfg(target_os = "redox")]
+-    unsafe { self::redox::ioctl_inner(fd, request, out) }.or_minus_one_errno()
++    return unsafe { self::redox::ioctl_inner(fd, request, out) }.or_minus_one_errno();
++    #[cfg(target_os = "jarvis")]
++    return unsafe { self::jarvis::ioctl_inner(fd, request, out) }.or_minus_one_errno();
+ }
+ 
+ #[cfg(target_os = "linux")]
+@@ -50,3 +52,6 @@ pub use self::redox::*;
+ 
+ #[cfg(target_os = "redox")]
+ pub mod redox;
++
++#[cfg(target_os = "jarvis")]
++pub mod jarvis;
+diff --git a/src/header/sys_mman/mod.rs b/src/header/sys_mman/mod.rs
+index e48d0849..d515b5b4 100644
+--- a/src/header/sys_mman/mod.rs
++++ b/src/header/sys_mman/mod.rs
+@@ -18,7 +18,7 @@ pub use self::sys::*;
+ #[path = "linux.rs"]
+ pub mod sys;
+ 
+-#[cfg(target_os = "redox")]
++#[cfg(any(target_os = "redox", target_os = "jarvis"))]
+ #[path = "redox.rs"]
+ pub mod sys;
+ 
+@@ -178,7 +178,7 @@ pub unsafe extern "C" fn munmap(addr: *mut c_void, len: size_t) -> c_int {
+ #[cfg(target_os = "linux")]
+ static SHM_PATH: &[u8] = b"/dev/shm/";
+ 
+-#[cfg(target_os = "redox")]
++#[cfg(any(target_os = "redox", target_os = "jarvis"))]
+ static SHM_PATH: &[u8] = b"/scheme/shm/";
+ 
+ unsafe fn shm_path(name: *const c_char) -> CString {
+diff --git a/src/header/sys_syslog/mod.rs b/src/header/sys_syslog/mod.rs
+index daed58f2..5c97fddf 100644
+--- a/src/header/sys_syslog/mod.rs
++++ b/src/header/sys_syslog/mod.rs
+@@ -4,7 +4,7 @@
+ 
+ // Exported as both syslog.h and sys/syslog.h.
+ 
+-#[cfg(target_os = "redox")]
++#[cfg(any(target_os = "redox", target_os = "jarvis"))]
+ #[path = "redox.rs"]
+ pub mod sys;
+ 
+diff --git a/src/header/termios/mod.rs b/src/header/termios/mod.rs
+index 5b2b324f..534a1d5b 100644
+--- a/src/header/termios/mod.rs
++++ b/src/header/termios/mod.rs
+@@ -21,7 +21,7 @@ pub use constants::*;
+ #[path = "linux.rs"]
+ pub mod sys;
+ 
+-#[cfg(target_os = "redox")]
++#[cfg(any(target_os = "redox", target_os = "jarvis"))]
+ #[path = "redox.rs"]
+ pub mod sys;
+ 
+@@ -77,7 +77,7 @@ pub struct termios {
+ 
+ // Must match structure in redox_termios
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/termios.h.html>.
+-#[cfg(target_os = "redox")]
++#[cfg(any(target_os = "redox", target_os = "jarvis"))]
+ #[repr(C)]
+ #[derive(Default, Clone)]
+ pub struct termios {
+@@ -169,7 +169,7 @@ pub unsafe extern "C" fn cfgetispeed(termios_p: *const termios) -> speed_t {
+     {
+         unsafe { (*termios_p).__c_ispeed }
+     }
+-    #[cfg(target_os = "redox")]
++    #[cfg(any(target_os = "redox", target_os = "jarvis"))]
+     {
+         //TODO
+         // used to suppress unused_variables lint, remove when redox implemented
+@@ -193,7 +193,7 @@ pub unsafe extern "C" fn cfgetospeed(termios_p: *const termios) -> speed_t {
+     {
+         unsafe { (*termios_p).__c_ospeed }
+     }
+-    #[cfg(target_os = "redox")]
++    #[cfg(any(target_os = "redox", target_os = "jarvis"))]
+     {
+         //TODO
+         // used to suppress unused_variables lint, remove when redox implemented
+diff --git a/src/header/time/constants.rs b/src/header/time/constants.rs
+index b44b4116..aab8fc45 100644
+--- a/src/header/time/constants.rs
++++ b/src/header/time/constants.rs
+@@ -4,7 +4,7 @@ use crate::platform::types::{c_char, c_int, c_long, clockid_t};
+ #[path = "linux.rs"]
+ pub mod sys;
+ 
+-#[cfg(target_os = "redox")]
++#[cfg(any(target_os = "redox", target_os = "jarvis"))]
+ #[path = "redox.rs"]
+ pub mod sys;
+ 
+diff --git a/src/header/time/mod.rs b/src/header/time/mod.rs
+index fd3db59f..34821f12 100755
+--- a/src/header/time/mod.rs
++++ b/src/header/time/mod.rs
+@@ -758,10 +758,10 @@ fn get_system_time_zone<'a>() -> Option<&'a str> {
+     const BSIZE: size_t = 100;
+     let mut buffer: [u8; BSIZE] = [0; BSIZE];
+ 
+-    #[cfg(not(target_os = "redox"))]
++    #[cfg(not(any(target_os = "redox", target_os = "jarvis")))]
+     let (localtime, prefix) = (c"/etc/localtime", "/usr/share/zoneinfo/");
+ 
+-    #[cfg(target_os = "redox")]
++    #[cfg(any(target_os = "redox", target_os = "jarvis"))]
+     let (localtime, prefix) = (c"/etc/localtime", "/usr/share/zoneinfo/");
+ 
+     if unsafe { readlink(localtime.as_ptr().cast(), buffer.as_mut_ptr().cast(), BSIZE) } == -1 {
+diff --git a/src/header/unistd/mod.rs b/src/header/unistd/mod.rs
+index 6ac91232..c3856240 100644
+--- a/src/header/unistd/mod.rs
++++ b/src/header/unistd/mod.rs
+@@ -386,7 +386,7 @@ pub unsafe extern "C" fn execvp(file: *const c_char, argv: *const *mut c_char) -
+     let file = unsafe { CStr::from_ptr(file) };
+     let file_bytes = file.to_bytes();
+ 
+-    if file_bytes.contains(&b'/') || (cfg!(target_os = "redox") && file_bytes.contains(&b':')) {
++    if file_bytes.contains(&b'/') || (cfg!(any(target_os = "redox", target_os = "jarvis")) && file_bytes.contains(&b':')) {
+         unsafe { execv(file.as_ptr(), argv) }
+     } else {
+         let mut error = errno::ENOENT;
+@@ -537,7 +537,7 @@ pub unsafe extern "C" fn getcwd(mut buf: *mut c_char, mut size: size_t) -> *mut
+ #[unsafe(no_mangle)]
+ pub extern "C" fn getdtablesize() -> c_int {
+     // TODO: Have getrlimit working in Redox
+-    #[cfg(not(target_os = "redox"))]
++    #[cfg(not(any(target_os = "redox", target_os = "jarvis")))]
+     {
+         let mut lim = mem::MaybeUninit::<sys_resource::rlimit>::uninit();
+         let r = unsafe {
+diff --git a/src/header/unistd/sysconf.rs b/src/header/unistd/sysconf.rs
+index 50a40fe6..5dde0492 100644
+--- a/src/header/unistd/sysconf.rs
++++ b/src/header/unistd/sysconf.rs
+@@ -2,7 +2,7 @@
+ //!
+ //! See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/sysconf.html>.
+ 
+-#[cfg(target_os = "redox")]
++#[cfg(any(target_os = "redox", target_os = "jarvis"))]
+ #[path = "sysconf/redox.rs"]
+ mod sys;
+ 
+diff --git a/src/ld_so/mod.rs b/src/ld_so/mod.rs
+index af5b90ea..ba8df54a 100644
+--- a/src/ld_so/mod.rs
++++ b/src/ld_so/mod.rs
+@@ -128,7 +128,7 @@ fn static_init(
+     }
+ }
+ 
+-#[cfg(any(target_os = "linux", target_os = "redox"))]
++#[cfg(any(target_os = "linux", target_os = "redox", target_os = "jarvis"))]
+ pub unsafe fn init(
+     sp: &'static Stack,
+     #[cfg(target_os = "redox")] thr_fd: redox_rt::proc::FdGuardUpper,
+@@ -149,6 +149,11 @@ pub unsafe fn init(
+             out(reg) tp,
+         );
+     }
++    // Jarvis starts every program with no thread pointer; init sets it.
++    #[cfg(target_os = "jarvis")]
++    {
++        tp = 0;
++    }
+     #[cfg(all(target_os = "redox", target_arch = "x86"))]
+     {
+         let mut env = syscall::EnvRegisters::default();
+diff --git a/src/ld_so/tcb.rs b/src/ld_so/tcb.rs
+index fbb99276..ad57b14e 100644
+--- a/src/ld_so/tcb.rs
++++ b/src/ld_so/tcb.rs
+@@ -37,7 +37,7 @@ impl Master {
+     }
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "jarvis"))]
+ pub type OsSpecific = ();
+ 
+ #[cfg(target_os = "redox")]
+@@ -331,7 +331,7 @@ impl Tcb {
+     ///
+     /// For x86_64, the ABI page is not used.
+     #[expect(clippy::type_complexity)]
+-    #[cfg(any(target_os = "linux", target_os = "redox"))]
++    #[cfg(any(target_os = "linux", target_os = "redox", target_os = "jarvis"))]
+     unsafe fn os_new(
+         size: usize,
+     ) -> Result<(&'static mut [u8], &'static mut [u8], &'static mut [u8]), DlError> {
+@@ -364,6 +364,11 @@ impl Tcb {
+         }
+     }
+ 
++    #[cfg(target_os = "jarvis")]
++    unsafe fn os_arch_activate(_os: &(), tls_end: usize, _tls_len: usize) {
++        crate::platform::sys::set_thread_pointer(tls_end);
++    }
++
+     #[cfg(target_os = "redox")]
+     unsafe fn os_arch_activate(
+         os: &OsSpecific,
+diff --git a/src/lib.rs b/src/lib.rs
+index 4d9415a2..c4db9079 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -35,7 +35,7 @@ extern crate rand;
+ #[macro_use]
+ extern crate sc;
+ 
+-#[cfg(target_os = "redox")]
++#[cfg(any(target_os = "redox", target_os = "jarvis"))]
+ extern crate syscall;
+ 
+ #[macro_use]
+diff --git a/src/platform/mod.rs b/src/platform/mod.rs
+index 386b971a..203402fc 100644
+--- a/src/platform/mod.rs
++++ b/src/platform/mod.rs
+@@ -28,10 +28,14 @@ pub(crate) mod sys;
+ #[path = "redox/mod.rs"]
+ pub(crate) mod sys;
+ 
++#[cfg(target_os = "jarvis")]
++#[path = "jarvis/mod.rs"]
++pub(crate) mod sys;
++
+ pub use self::rlb::{Line, RawLineBuffer};
+ pub mod rlb;
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "jarvis"))]
+ pub mod auxv_defs;
+ 
+ #[cfg(target_os = "redox")]
+diff --git a/src/pthread/mod.rs b/src/pthread/mod.rs
+index 1a5ee232..3d95a51a 100644
+--- a/src/pthread/mod.rs
++++ b/src/pthread/mod.rs
+@@ -30,7 +30,7 @@ pub unsafe fn init() {
+     //TODO: what is the best way to get these values?
+     #[cfg(target_os = "redox")]
+     let (stack_base, stack_size) = ((STACK_TOP - STACK_SIZE) as *mut c_void, STACK_SIZE);
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "jarvis"))]
+     let (stack_base, stack_size) = (ptr::null_mut(), 0);
+ 
+     let thread = Pthread {
+@@ -93,7 +93,7 @@ pub struct Pthread {
+ pub struct OsTid {
+     #[cfg(target_os = "redox")]
+     pub thread_fd: usize,
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "jarvis"))]
+     pub thread_id: usize,
+ }
+ 
+diff --git a/src/start.rs b/src/start.rs
+index 4cdfdcb1..d6a59573 100644
+--- a/src/start.rs
++++ b/src/start.rs
+@@ -214,9 +214,21 @@ pub unsafe extern "C" fn relibc_start_v1(
+     };
+ 
+     // Set up argc and argv
++    #[cfg(not(target_os = "jarvis"))]
+     let argc = sp.argc();
++    #[cfg(not(target_os = "jarvis"))]
+     let argv = sp.argv_with_last_null();
++    #[cfg(not(target_os = "jarvis"))]
+     unsafe { platform::inner_argv.unsafe_set(copy_string_array(argv)) };
++    // Jarvis programs get arguments, environment and files from the
++    // process manager rather than on the stack.
++    #[cfg(target_os = "jarvis")]
++    let (argc, jarvis_envp) = {
++        let (argv, envp) = crate::platform::sys::startup();
++        let argc = (argv.len() - 1) as isize;
++        unsafe { platform::inner_argv.unsafe_set(argv) };
++        (argc, envp)
++    };
+     unsafe { platform::argv = platform::inner_argv.unsafe_mut().as_mut_ptr() };
+     // Special code for program_invocation_name and program_invocation_short_name
+     if let Some(arg) = unsafe { platform::inner_argv.unsafe_ref() }.first() {
+@@ -227,10 +239,16 @@ pub unsafe extern "C" fn relibc_start_v1(
+     // want to overwrite it if constructors in .init_array of dependency libraries have called
+     // setenv.
+     let envp = sp.envp_with_last_null();
++    #[cfg(not(target_os = "jarvis"))]
+     if unsafe { platform::environ }.is_null() {
+         unsafe { platform::OUR_ENVIRON.unsafe_set(copy_string_array(envp)) };
+         unsafe { platform::environ = platform::OUR_ENVIRON.unsafe_mut().as_mut_ptr() };
+     }
++    #[cfg(target_os = "jarvis")]
++    if unsafe { platform::environ }.is_null() {
++        unsafe { platform::OUR_ENVIRON.unsafe_set(jarvis_envp) };
++        unsafe { platform::environ = platform::OUR_ENVIRON.unsafe_mut().as_mut_ptr() };
++    }
+ 
+     let auxvs = unsafe { get_auxvs(sp.auxv().cast()) };
+     if !is_dynamically_linked {
