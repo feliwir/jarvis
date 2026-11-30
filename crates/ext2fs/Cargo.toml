@@ -1,0 +1,16 @@
+[package]
+name = "jarvis-ext2fs"
+description = "The ext2 file system server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "jarvis-ext2fs"
+test = false
+bench = false
+
+[dependencies]
+jarvis-user = { path = "../user", features = ["heap"] }
+jarvis-proto = { path = "../proto" }
+jarvis-ext2 = { path = "../ext2" }

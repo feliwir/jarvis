@@ -36,6 +36,15 @@ name = "jarvis-ext2"
 version = "0.0.1"
 
 [[package]]
+name = "jarvis-ext2fs"
+version = "0.0.1"
+dependencies = [
+ "jarvis-ext2",
+ "jarvis-proto",
+ "jarvis-user",
+]
+
+[[package]]
 name = "jarvis-fs"
 version = "0.0.1"
 dependencies = [

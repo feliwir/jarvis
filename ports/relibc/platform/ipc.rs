@@ -78,7 +78,37 @@ pub fn file_errno(error: FileError) -> Errno {
         FileError::WouldBlock => EAGAIN,
         FileError::BrokenPipe => EPIPE,
         FileError::CrossDevice => EXDEV,
+        FileError::Mounted => EIO,
     })
+}
+
+/// A file protocol call with a path (or two) as data, following mount
+/// points: when the server says the path crosses one, the call goes again
+/// to the mounted directory with the rest of the path.
+pub fn path_call(cap: CapId, op: u64, args: [u64; 3], data: &[u8]) -> Result<Reply> {
+    let mut target = cap;
+    let mut data = alloc::vec::Vec::from(data);
+    for _ in 0..8 {
+        let reply = call_raw(target, op, args, &data, None);
+        if target != cap {
+            kernel::cap_delete(target);
+        }
+        let reply = reply?;
+        match FileError::check(reply.words[0]) {
+            Ok(()) => return Ok(reply),
+            Err(FileError::Mounted) => {
+                target = reply.cap.ok_or(Errno(EIO))?;
+                data = reply.data().to_vec();
+            }
+            Err(error) => {
+                if let Some(cap) = reply.cap {
+                    kernel::cap_delete(cap);
+                }
+                return Err(file_errno(error));
+            }
+        }
+    }
+    Err(Errno(ELOOP))
 }
 
 /// A file protocol call: fails with the server's refusal as errno.

@@ -27,7 +27,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 
 # The programs loaded alongside the kernel, built with the kernel's
 # profile. The kernel starts jarvis-init; the rest are for init to use.
-programs="jarvis-init jarvis-fs jarvis-console jarvis-pipe jarvis-procmgr jarvis-blk jarvis-demo"
+programs="jarvis-init jarvis-fs jarvis-console jarvis-pipe jarvis-procmgr jarvis-blk jarvis-ext2fs jarvis-demo"
 profile=$(basename "$(dirname "$kernel")")
 profile_flag=
 if [ "$profile" = release ]; then profile_flag=--release; fi
@@ -119,10 +119,21 @@ cp "$kernel" "$esp/boot/jarvis-kernel"
 
 status=0
 # shellcheck disable=SC2086
-# A disk for the virtio block device; created empty once and kept.
+# Two disks. The data disk holds an ext2 file system, labelled "data",
+# made once from the files in disk/ and kept from boot to boot; it is
+# mounted at /mnt/data. Delete the image to make it again. The scratch
+# disk has no file system; the boot checks write to it.
 disk=$root/target/disk-x86.img
-if [ ! -f "$disk" ]; then
-    truncate -s 256M "$disk"
+magic=$(od -An -tx2 -j1080 -N2 "$disk" 2>/dev/null | tr -d ' ')
+if [ "$magic" != "ef53" ]; then
+    rm -f "$disk"
+    mkdir -p "$root/disk"
+    "$(command -v mke2fs || echo /usr/sbin/mke2fs)" -q -F -t ext2 -O ^dir_index,^resize_inode -b 4096 -L data \
+        -d "$root/disk" "$disk" 1G
+fi
+scratch=$root/target/scratch-x86.img
+if [ ! -f "$scratch" ]; then
+    truncate -s 64M "$scratch"
 fi
 
 echo "run-x86: booting; the checks take a little while before the shell appears" >&2
@@ -133,6 +144,8 @@ echo "run-x86: booting; the checks take a little while before the shell appears"
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
     -drive if=none,id=disk,format=raw,file="$disk" \
     -device virtio-blk-pci,drive=disk,disable-legacy=on \
+    -drive if=none,id=scratch,format=raw,file="$scratch" \
+    -device virtio-blk-pci,drive=scratch,disable-legacy=on \
     -netdev user,id=net \
     -device virtio-net-pci,netdev=net,disable-legacy=on \
     -display none -serial stdio -no-reboot \

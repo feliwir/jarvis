@@ -16,6 +16,7 @@ extern crate alloc;
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use jarvis_proto::file::{self as proto, DirEntry, Error, Kind, Stat};
 use jarvis_tmpfs::{Kind as NodeKind, NodeId, OpenFlags, Tmpfs};
@@ -40,6 +41,8 @@ struct Server {
     endpoint: CapId,
     open: BTreeMap<u64, Open>,
     next_badge: u64,
+    /// Mount points: directory node → mounted directory and its id.
+    mounts: BTreeMap<NodeId, (CapId, u64)>,
 }
 
 type Outcome = Result<Answer, Error>;
@@ -120,7 +123,103 @@ impl Server {
         }
     }
 
+    /// If `path` from `base` leads through a mount point, that mount point
+    /// and the rest of the path.
+    fn crossing(&self, base: NodeId, path: &str) -> Option<(CapId, u64, String)> {
+        let parts: Vec<&str> = path
+            .split('/')
+            .filter(|part| !part.is_empty() && *part != ".")
+            .collect();
+        let mut current = base;
+        for (index, part) in parts.iter().enumerate() {
+            current = self.fs.lookup(current, part).ok()?;
+            if let Some(&(cap, id)) = self.mounts.get(&current) {
+                return Some((cap, id, parts[index + 1..].join("/")));
+            }
+        }
+        None
+    }
+
+    /// The redirect to a mount point: its directory, the rest of the path
+    /// (or paths) as data.
+    fn redirect(&self, buffer: &mut MessageBuffer, cap: CapId, id: u64, rest: &[u8]) -> Outcome {
+        let copy = cap_derive(cap, Rights::SEND | Rights::GRANT, 0).map_err(|_| Error::NoSpace)?;
+        buffer.data_mut()[..rest.len()].copy_from_slice(rest);
+        Ok(Answer::Reply {
+            words: [Error::Mounted as u64, id, 0, 0],
+            cap: Some(copy),
+            length: rest.len(),
+        })
+    }
+
+    /// Redirects a path operation that crosses a mount point.
+    fn check_mounts(
+        &self,
+        buffer: &mut MessageBuffer,
+        request: &Received,
+        node: NodeId,
+    ) -> Option<Outcome> {
+        let data = &buffer.data()[..request.length];
+        match request.words[0] {
+            proto::OPEN | proto::MKDIR | proto::UNLINK | proto::STAT_PATH => {
+                let path = core::str::from_utf8(data).ok()?;
+                let (cap, id, rest) = self.crossing(node, path)?;
+                Some(self.redirect(buffer, cap, id, rest.as_bytes()))
+            }
+            proto::RENAME | proto::LINK => {
+                let (from, to) = proto::split_paths(data)?;
+                let from = self.crossing(node, core::str::from_utf8(from).ok()?);
+                let to = self.crossing(node, core::str::from_utf8(to).ok()?);
+                match (from, to) {
+                    (None, None) => None,
+                    // Both in the same mounted directory: carry on there.
+                    (Some((cap, id, from)), Some((_, to_id, to))) if id == to_id => {
+                        let mut both = from.into_bytes();
+                        both.push(0);
+                        both.extend_from_slice(to.as_bytes());
+                        Some(self.redirect(buffer, cap, id, &both))
+                    }
+                    _ => Some(Err(Error::CrossDevice)),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn mount(&mut self, buffer: &MessageBuffer, request: &Received) -> Outcome {
+        let cap = request.cap.ok_or(Error::BadRequest)?;
+        let result = (|| {
+            if request.badge != ROOT_BADGE {
+                return Err(Error::NotPermitted);
+            }
+            let path = text(&buffer.data()[..request.length])?;
+            let node = self.fs.lookup(Tmpfs::ROOT, &path).map_err(fs_error)?;
+            if self.fs.stat(node).kind != NodeKind::Directory || node == Tmpfs::ROOT {
+                return Err(Error::NotDirectory);
+            }
+            if self.mounts.contains_key(&node) {
+                return Err(Error::Busy);
+            }
+            // The mount point stays as long as the mount.
+            self.fs.reopen(node);
+            let id = self.mounts.len() as u64 + 1;
+            self.mounts.insert(node, (cap, id));
+            Ok(Answer::status(proto::OK))
+        })();
+        if result.is_err() {
+            let _ = jarvis_user::cap_delete(cap);
+        }
+        result
+    }
+
     fn request(&mut self, buffer: &mut MessageBuffer, request: &Received) -> Outcome {
+        if request.words[0] == proto::MOUNT {
+            return self.mount(buffer, request);
+        }
+        let node = self.open.get(&request.badge).ok_or(Error::BadRequest)?.node;
+        if let Some(outcome) = self.check_mounts(buffer, request, node) {
+            return outcome;
+        }
         let [op, a, b, _] = request.words;
         let open = self.open.get_mut(&request.badge).ok_or(Error::BadRequest)?;
         let node = open.node;
@@ -337,6 +436,7 @@ extern "C" fn _start(_arg: u64, endpoint: u64, console: u64) -> ! {
         endpoint,
         open: BTreeMap::new(),
         next_badge: ROOT_BADGE + 1,
+        mounts: BTreeMap::new(),
     };
     server.open.insert(
         ROOT_BADGE,

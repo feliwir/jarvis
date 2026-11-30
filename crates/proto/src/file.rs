@@ -14,6 +14,12 @@
 //! reply's first word is [`OK`] or an [`Error`], the next three are
 //! results, and data comes back as message data.
 //!
+//! **Mount points.** A directory can stand for a directory of another
+//! server. An operation whose path crosses one fails with
+//! [`Error::Mounted`]; the reply carries the mounted directory as its
+//! capability, the rest of the path as its data and an id of the mount
+//! point as its second word. The caller repeats the operation there.
+//!
 //! **Directories.** An open directory can open files below it ([`OPEN`])
 //! and change entries below it. Paths are relative to that directory and
 //! may not contain `..`, so a process given a directory cannot reach
@@ -68,6 +74,10 @@ pub const RENAME: u64 = 24;
 pub const LINK: u64 = 25;
 /// Data: path → data: a [`Stat`], without opening.
 pub const STAT_PATH: u64 = 26;
+/// Only on the root directory of the file system server: data: path of an
+/// existing directory, capability: a directory of another server, which
+/// then appears there.
+pub const MOUNT: u64 = 27;
 
 // ---- operations on terminals ----
 
@@ -253,10 +263,12 @@ pub enum Error {
     BrokenPipe = 15,
     /// Rename or link between different directories' servers.
     CrossDevice = 16,
+    /// The path crosses a mount point; see the module documentation.
+    Mounted = 17,
 }
 
 impl Error {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::BadRequest,
         Self::NotFound,
         Self::Exists,
@@ -273,6 +285,7 @@ impl Error {
         Self::WouldBlock,
         Self::BrokenPipe,
         Self::CrossDevice,
+        Self::Mounted,
     ];
 
     /// Interprets a reply's status word. Unknown codes read as

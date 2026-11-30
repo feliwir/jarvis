@@ -591,7 +591,7 @@ impl Pal for Sys {
         let mut data = old.relative.into_bytes();
         data.push(0);
         data.extend_from_slice(new.relative.as_bytes());
-        ipc::file_call(old.dir, proto::LINK, [0; 3], &data).map(drop)
+        ipc::path_call(old.dir, proto::LINK, [0; 3], &data).map(drop)
     }
 
     fn lseek(fildes: c_int, offset: off_t, whence: c_int) -> Result<off_t> {
@@ -606,7 +606,7 @@ impl Pal for Sys {
     fn mkdirat(fildes: c_int, path: CStr, mode: mode_t) -> Result<()> {
         let resolved = fd::resolve(fildes, path_bytes(path))?;
         let mode = mode as u32 & !fd::STATE.lock().umask;
-        ipc::file_call(resolved.dir, proto::MKDIR, [mode as u64, 0, 0], resolved.relative.as_bytes())
+        ipc::path_call(resolved.dir, proto::MKDIR, [mode as u64, 0, 0], resolved.relative.as_bytes())
             .map(drop)
     }
 
@@ -873,7 +873,7 @@ impl Pal for Sys {
         let mut data = old.relative.into_bytes();
         data.push(0);
         data.extend_from_slice(new.relative.as_bytes());
-        ipc::file_call(old.dir, proto::RENAME, [0; 3], &data).map(drop)
+        ipc::path_call(old.dir, proto::RENAME, [0; 3], &data).map(drop)
     }
 
     fn sched_yield() -> Result<()> {
@@ -977,7 +977,7 @@ impl Pal for Sys {
     fn unlinkat(fd: c_int, path: CStr, flags: c_int) -> Result<()> {
         let resolved = fd::resolve(fd, path_bytes(path))?;
         let directory = (flags & AT_REMOVEDIR != 0) as u64;
-        ipc::file_call(resolved.dir, proto::UNLINK, [directory, 0, 0], resolved.relative.as_bytes())
+        ipc::path_call(resolved.dir, proto::UNLINK, [directory, 0, 0], resolved.relative.as_bytes())
             .map(drop)
     }
 

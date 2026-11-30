@@ -204,7 +204,7 @@ pub fn open_path(dirfd: c_int, path: &[u8], flags: u64, mode: u32) -> Result<(Ca
         let reply = ipc::file_call(pipes, op, [0; 3], &[])?;
         return Ok((reply.cap.ok_or(Errno(ENOMEM))?, resolved.absolute));
     }
-    let reply = ipc::file_call(
+    let reply = ipc::path_call(
         resolved.dir,
         proto::OPEN,
         [flags, mode as u64, 0],
@@ -240,7 +240,7 @@ pub fn stat_path(dirfd: c_int, path: &[u8]) -> Result<proto::Stat> {
             ..proto::Stat::default()
         });
     }
-    let reply = ipc::file_call(resolved.dir, proto::STAT_PATH, [0; 3], resolved.relative.as_bytes())?;
+    let reply = ipc::path_call(resolved.dir, proto::STAT_PATH, [0; 3], resolved.relative.as_bytes())?;
     proto::Stat::from_bytes(reply.data()).ok_or(Errno(EIO))
 }
 

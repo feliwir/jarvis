@@ -30,6 +30,8 @@ const PIPE_SERVER: &str = "jarvis-pipe";
 const PROCESS_MANAGER: &str = "jarvis-procmgr";
 /// The virtio block driver.
 const BLOCK_DRIVER: &str = "jarvis-blk";
+/// The ext2 file system server.
+const EXT2_SERVER: &str = "jarvis-ext2fs";
 const PAGE: u64 = 4096;
 
 /// Role numbers, as the test program knows them.
@@ -287,11 +289,8 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
     let block_layout = check_devices(table, checks);
     check_notifications(image, image_size, checks);
     check_pipe(image, image_size, checks);
-    let disk = check_disk(table, &mut buffer, block_layout, checks);
-    if let Some(disk) = disk {
-        disk.close();
-    }
     let root = check_files(table, &mut buffer, image, image_size, checks);
+    check_disks(table, &mut buffer, &block_layout, root, checks);
     let terminal = check_terminal(table, &mut buffer, checks);
     let pipes = check_pipes(table, &mut buffer, image, image_size, checks);
     check_processes(table, &mut buffer, root, pipes, terminal, checks);
@@ -386,7 +385,10 @@ fn virtio_layout(config: &mut PortConfig, address: jarvis_pci::Address) -> Optio
     Some((base, size, layout))
 }
 
-fn check_devices(table: &BootTable, checks: &mut Checks) -> Option<(u64, u64, u64)> {
+/// Register layouts of the virtio block devices found, in bus order.
+type Disks = [Option<(u64, u64, u64)>; 4];
+
+fn check_devices(table: &BootTable, checks: &mut Checks) -> Disks {
     use jarvis_pci::ConfigSpace as _;
     let (devices, _) = initial(table, boot::DEVICES);
     let (io_ports, _) = initial(table, boot::IO_PORTS);
@@ -482,23 +484,24 @@ fn check_devices(table: &BootTable, checks: &mut Checks) -> Option<(u64, u64, u6
         "physical addresses need the device authority",
     );
     let _ = cap_delete(page);
-    let layout = block.and_then(|block| virtio_layout(&mut config, block.address));
+    let mut disks: Disks = [None; 4];
+    for (slot, function) in disks
+        .iter_mut()
+        .zip(virtio.iter().flatten().filter(|f| f.device == 0x1042))
+    {
+        *slot = virtio_layout(&mut config, function.address);
+    }
     let _ = cap_delete(ports);
-    layout
+    disks
 }
 
-/// Starts the virtio block driver for the disk and checks reading and
-/// writing through it. Returns the disk file.
-fn check_disk(
+/// Starts the virtio block driver for a disk. Returns the disk file and
+/// its size in sectors.
+fn start_disk(
     table: &BootTable,
-    buffer: &mut MessageBuffer,
-    layout: Option<(u64, u64, u64)>,
+    (bar, size, layout): (u64, u64, u64),
     checks: &mut Checks,
-) -> Option<File> {
-    let Some((bar, size, layout)) = layout else {
-        checks.check(false, "find where the disk's registers are");
-        return None;
-    };
+) -> Option<(File, u64)> {
     let (devices, _) = initial(table, boot::DEVICES);
     let (driver_image, driver_size) = initial(table, BLOCK_DRIVER);
     let endpoint = require(jarvis_user::endpoint_create_watching(), 192);
@@ -513,20 +516,169 @@ fn check_disk(
     require(spawn(driver_image, driver_size, 256, 0, caps), 194);
     let _ = cap_delete(endpoint);
     let configured = jarvis_user::call_endpoint(disk.cap(), [100, bar, size, layout], None);
-    let sectors = match configured {
-        Ok(reply) if reply.words[0] == 0 => reply.words[1],
+    match configured {
+        Ok(reply) if reply.words[0] == 0 => Some((disk, reply.words[1])),
         _ => {
-            checks.check(false, "start the disk driver");
-            return None;
+            checks.check(false, "start a disk driver");
+            disk.close();
+            None
         }
-    };
-    let _ = println!(
-        checks.console,
-        "disk: {} MiB",
-        sectors * 512 / (1024 * 1024)
+    }
+}
+
+/// The volume label of the ext2 file system on a disk, if it has one; an
+/// empty label if the file system has none.
+fn ext2_label(buffer: &mut MessageBuffer, disk: File) -> Option<([u8; 16], usize)> {
+    let mut superblock = [0u8; 136];
+    disk.seek(buffer, 1024, 0).ok()?;
+    if disk.read_full(buffer, &mut superblock) != Ok(136) {
+        return None;
+    }
+    if superblock[56..58] != [0x53, 0xef] {
+        return None;
+    }
+    let mut label = [0u8; 16];
+    label.copy_from_slice(&superblock[120..136]);
+    let len = label.iter().position(|&b| b == 0).unwrap_or(16);
+    Some((label, len))
+}
+
+/// Starts a driver for every disk. Disks with ext2 get a file system
+/// server and are mounted at /mnt/<label> (or /mnt/vdN without a label);
+/// the others get the raw read and write check.
+fn check_disks(
+    table: &BootTable,
+    buffer: &mut MessageBuffer,
+    disks: &Disks,
+    root: File,
+    checks: &mut Checks,
+) {
+    checks.check(disks.iter().flatten().count() >= 2, "find both disks");
+    let _ = root.mkdir(buffer, "mnt", 0o755);
+    let mut mounted = 0;
+    let mut raw_checked = false;
+    for (index, layout) in disks.iter().enumerate() {
+        let Some(layout) = *layout else { continue };
+        let Some((disk, sectors)) = start_disk(table, layout, checks) else {
+            continue;
+        };
+        let mut name = [0u8; 16];
+        let name = match ext2_label(buffer, disk) {
+            Some((label, len)) if len > 0 && label[..len].iter().all(|b| b.is_ascii_graphic()) => {
+                name[..len].copy_from_slice(&label[..len]);
+                core::str::from_utf8(&name[..len]).unwrap_or("disk")
+            }
+            Some(_) => {
+                name[..3].copy_from_slice(b"vda");
+                name[2] = b'a' + index as u8;
+                core::str::from_utf8(&name[..3]).unwrap_or("disk")
+            }
+            None => {
+                if !raw_checked {
+                    raw_checked = true;
+                    check_raw_disk(buffer, disk, sectors, checks);
+                }
+                disk.close();
+                continue;
+            }
+        };
+        let mut path = [0u8; 24];
+        path[..4].copy_from_slice(b"mnt/");
+        path[4..4 + name.len()].copy_from_slice(name.as_bytes());
+        let path = core::str::from_utf8(&path[..4 + name.len()]).unwrap_or("mnt/disk");
+        if mount_ext2(table, buffer, disk, root, path, checks) {
+            let _ = println!(
+                checks.console,
+                "disk {index}: ext2 \"{name}\", {} MiB, mounted at /{path}",
+                sectors * 512 / (1024 * 1024)
+            );
+            mounted += 1;
+        }
+        disk.close();
+    }
+    checks.check(raw_checked, "check a raw disk");
+    checks.check(mounted > 0, "mount an ext2 disk");
+    if mounted > 0 {
+        check_mounted(buffer, root, checks);
+    }
+}
+
+/// Starts an ext2 server on `disk` and mounts its root at `path`.
+fn mount_ext2(
+    table: &BootTable,
+    buffer: &mut MessageBuffer,
+    disk: File,
+    root: File,
+    path: &str,
+    checks: &mut Checks,
+) -> bool {
+    let (image, size) = initial(table, EXT2_SERVER);
+    let endpoint = require(jarvis_user::endpoint_create_watching(), 195);
+    let ext2_root = File::from_cap(require(
+        cap_derive(endpoint, Rights::SEND | Rights::GRANT, 1),
+        196,
+    ));
+    let caps = [
+        Some((endpoint, Rights::SEND | Rights::RECV | Rights::GRANT)),
+        Some((disk.cap(), Rights::SEND | Rights::GRANT)),
+    ];
+    // Room for the disk cache and the open files.
+    require(spawn(image, size, 4096, 0, caps), 197);
+    let _ = cap_delete(endpoint);
+    let ok = root.mkdir(buffer, path, 0o755).is_ok() && root.mount(buffer, path, ext2_root).is_ok();
+    checks.check(ok, "mount a disk");
+    ext2_root.close();
+    ok
+}
+
+/// Works with files on the mounted data disk through the root's paths.
+fn check_mounted(buffer: &mut MessageBuffer, root: File, checks: &mut Checks) {
+    use jarvis_user::file::{CREATE, Kind, READ_ACCESS, TRUNCATE_ON_OPEN, WRITE_ACCESS};
+    let text = b"written to ext2 through the mount at /mnt/data";
+    let flags = CREATE | TRUNCATE_ON_OPEN | WRITE_ACCESS;
+    let wrote = root
+        .open(buffer, "mnt/data/jarvis-check.txt", flags, 0o644)
+        .and_then(|file| {
+            let written = file.write(buffer, text);
+            file.close();
+            written
+        });
+    checks.check(wrote.is_ok(), "write a file on the disk");
+    let mut back = [0u8; 64];
+    let read = root
+        .open(buffer, "mnt/data/jarvis-check.txt", READ_ACCESS, 0)
+        .and_then(|file| {
+            let n = file.read_full(buffer, &mut back);
+            file.close();
+            n
+        });
+    checks.check(
+        read.is_ok_and(|n| &back[..n] == text),
+        "read it back through a new open",
     );
-    // The last sectors of the disk, away from any file system, across a
-    // sector boundary and the 4 KiB a request moves.
+    checks.check(
+        root.stat_path(buffer, "mnt/data")
+            .is_ok_and(|s| s.kind == Kind::Directory as u32),
+        "the mount point is the disk's root directory",
+    );
+    checks.check(
+        root.rename(buffer, "mnt/data/jarvis-check.txt", "mnt/data/renamed.txt")
+            .is_ok()
+            && root.unlink(buffer, "mnt/data/renamed.txt", false).is_ok(),
+        "rename and remove on the disk",
+    );
+    checks.check(
+        root.rename(buffer, "etc/greeting", "mnt/data/greeting")
+            == Err(jarvis_user::file::Error::File(
+                jarvis_user::file::FileError::CrossDevice,
+            )),
+        "rename across file systems is refused",
+    );
+}
+
+/// Writes and reads back across sector and request boundaries on a disk
+/// without a file system.
+fn check_raw_disk(buffer: &mut MessageBuffer, disk: File, sectors: u64, checks: &mut Checks) {
     let at = (sectors * 512 - 8192 - 100) as i64;
     let text = b"written by init through the virtio block driver, across sectors";
     let mut data = [0u8; 5000];
@@ -534,11 +686,10 @@ fn check_disk(
         *byte = text[i % text.len()];
     }
     let wrote = disk.seek(buffer, at, 0).is_ok() && disk.write(buffer, &data).is_ok();
-    checks.check(wrote, "write to the disk");
+    checks.check(wrote, "write to the raw disk");
     let mut back = [0u8; 5000];
     let read = disk.seek(buffer, at, 0).is_ok() && disk.read_full(buffer, &mut back) == Ok(5000);
     checks.check(read && back == data, "read it back");
-    Some(disk)
 }
 
 /// Where init maps device registers while checking them.
@@ -1290,6 +1441,8 @@ no-such-program 2>/dev/null || echo \"missing program: $?\"
 X=42
 echo \"X is $X\"
 uname
+ls /mnt
+echo on disk > /mnt/data/shell.txt && cat /mnt/data/shell.txt && rm /mnt/data/shell.txt
 cd / && rmdir /tmp/work && pwd
 ";
 const SCRIPT_OUTPUT: &str = "\
@@ -1308,6 +1461,8 @@ true succeeded
 missing program: 127
 X is 42
 Jarvis
+data
+on disk
 /
 ";
 

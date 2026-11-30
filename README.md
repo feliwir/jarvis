@@ -44,6 +44,14 @@ shell prompt. There is no AI code yet.
   inheriting it means passing the capability. When the last copy is gone,
   the kernel tells the server, which closes the file: a pipe's reader sees
   the end once every writer has exited, crashed or not.
+- **Mount points.** Any directory of the root file system can stand for
+  a directory of another server. A path that crosses one is answered with
+  a redirect to the mounted directory and the rest of the path, which the
+  C library and the runtime follow. Every ext2 disk gets a driver and a
+  file system server of its own and appears at `/mnt/<label>`.
+- **Drivers in userspace.** A driver gets a device's registers as a memory
+  object and the physical addresses of its own memory for DMA, both
+  through a device authority that only init holds and hands on.
 - **Confined file system views.** An open directory reaches only what is
   below it, so a process given a directory cannot name anything outside it.
   The C library resolves `..` itself before asking.
@@ -82,6 +90,10 @@ shell prompt. There is no AI code yet.
 | `crates/console` | The terminal server |
 | `crates/pipe` | Pipes, the null device and random bytes |
 | `crates/procmgr` | The process manager: Unix processes, exits and signals |
+| `crates/pci` | PCI configuration space: devices, BARs, capabilities |
+| `crates/blk` | The virtio block driver: a disk as a file |
+| `crates/ext2` | The ext2 file system, over any byte-addressed device |
+| `crates/ext2fs` | The ext2 file system server |
 | `crates/demo` | Test program init starts in many roles |
 | `ports/relibc` | The Jarvis port of relibc: a patch and the platform layer |
 | `apps` | Unix programs in Rust: `jsh`, the shell, and `hello`, a test of `std` |
@@ -111,6 +123,13 @@ sudo apt install qemu-system-x86 ovmf
 | `cargo run-x86` | Boots them in QEMU and runs the boot checks; from a terminal, then opens a shell (Ctrl-D powers off) |
 | `cargo run-x86 -- checks` | Only the checks; exits 0 if every one passes |
 | `cargo run-x86 -- shell` | Always opens the shell after the checks |
+
+The machine has two virtio disks in `target/`. `disk-x86.img` holds an
+ext2 file system labelled `data`, made once from the files in `disk/`
+(which git ignores) and mounted at `/mnt/data`; it keeps what is written
+to it. Delete it to make a fresh one. `scratch-x86.img` has no file
+system; the boot checks write to it. With the e2fsprogs tools you can
+look inside the data disk from the host: `debugfs target/disk-x86.img`.
 
 The first run downloads pinned releases of Limine, relibc and the uutils
 coreutils into `target/`, and rustup fetches the nightly toolchain relibc
@@ -162,6 +181,13 @@ capabilities it needs, and verifies the outcome:
 - **hello**, a Rust `std` program, checks arguments, environment, files and
   directories, threads and a mutex, sleep, the clock, `fork`, and starting
   a child with `std::process::Command` and reading its output.
+- Init lists the **PCI devices**, maps a virtio register through device
+  memory, and checks that RAM cannot be mapped as a device and that DMA
+  addresses need the device authority.
+- Init starts a **disk driver** for each disk, writes and reads the raw
+  scratch disk across sector and request boundaries, and mounts the data
+  disk: files are written, read back, renamed and removed through
+  `/mnt/data`, and a rename across file systems is refused.
 - **jsh** runs a script of coreutils commands with pipes, redirections,
   `/dev/null` and `$?`, and its output must match exactly.
 
@@ -177,8 +203,12 @@ editing itself is tested on the host.
 - Drivers reach device registers only through I/O-port system calls; mapping
   device memory and DMA are not possible yet.
 - The file system server keeps serving when a request needs more memory than
-  it has left, but its tree itself can still run out of memory. Nothing is
-  stored on disk.
+  it has left, but its tree itself can still run out of memory.
+- The disk driver polls for completions instead of taking interrupts, and
+  moves at most 4 KiB per request. The ext2 server writes through and
+  keeps no journal: a crash mid-write can leave the disk needing
+  `e2fsck`. ext2 images must be made without directory indexes
+  (`mke2fs -O ^dir_index`).
 - Signals are not delivered asynchronously: `kill` ends the target, and
   handlers only run for signals a process raises itself. Ctrl-C does not
   interrupt a program yet.
@@ -206,8 +236,9 @@ editing itself is tested on the host.
 | 3 | Kernel for real userspace: system-wide revocation, call/reply IPC, memory objects, threads, floating-point state, interrupts to userspace, spawn (done) |
 | 4 | Core servers: init, syscall entry, information page, notifications, shared-memory queues and pipes, file system, terminal, programs from files (done) |
 | 5 | POSIX layer: data in messages, files as capabilities, pipe server, process manager, relibc port, Rust `std` programs, a shell, a first subset of uutils coreutils (done) |
-| 6 | Devices and networking: PCI, DMA, virtio block and network, a WebAssembly runtime with WASI |
-| 7 | AI daemon with a text frontend: audit consumer, model providers, data policy |
+| 6 | Devices and storage: PCI, DMA, AVX, virtio block, ext2 and mount points (done); then local inference with candle |
+| 7 | AI daemon with a text frontend: audit consumer, model providers (local first), data policy |
+| 7b | Networking: virtio network, TCP/IP, sockets, TLS, remote model providers; a WebAssembly runtime with WASI |
 | 8 | Just-in-time apps: generate, review, approve, launch |
 | 9 | Graphics: display server, input, UI toolkit, graphical AI frontend |
 | 10 | aarch64 and riscv64, real hardware |

@@ -80,6 +80,61 @@ impl File {
         self.call(buffer, op, args, length)
     }
 
+    /// A call with a path (or two) as data, following mount points: when
+    /// the server says the path crosses one, the call goes again to the
+    /// mounted directory with the rest of the path.
+    fn path_call(
+        self,
+        buffer: &mut MessageBuffer,
+        op: u64,
+        args: [u64; 3],
+        data: &[u8],
+    ) -> Result<Received, Error> {
+        let length = buffer
+            .put(data)
+            .map_err(|_| Error::File(FileError::TooLarge))?;
+        self.path_call_in_place(buffer, op, args, length)
+    }
+
+    /// [`path_call`](Self::path_call) with the path already in the buffer.
+    fn path_call_in_place(
+        self,
+        buffer: &mut MessageBuffer,
+        op: u64,
+        args: [u64; 3],
+        mut length: usize,
+    ) -> Result<Received, Error> {
+        let mut target = self;
+        let mut hops = 0;
+        let result = loop {
+            let words = [op, args[0], args[1], args[2]];
+            let reply = match buffer.call(target.cap, words, None, length) {
+                Ok(reply) => reply,
+                Err(error) => break Err(Error::Sys(error)),
+            };
+            match FileError::check(reply.words[0]) {
+                Ok(()) => break Ok(reply),
+                Err(FileError::Mounted) if hops < 8 => {
+                    let Some(mounted) = reply.cap else {
+                        break Err(Error::File(FileError::BadRequest));
+                    };
+                    if target != self {
+                        target.close();
+                    }
+                    // The rest of the path is already in the buffer.
+                    target = File::from_cap(mounted);
+                    length = reply.length;
+                    hops += 1;
+                }
+                Err(error) => break Err(Error::File(error)),
+            }
+        };
+        if target != self {
+            target.close();
+        }
+        result
+    }
+
     /// Reads at most [`IO_MAX`] bytes; 0 at the end.
     pub fn read(self, buffer: &mut MessageBuffer, out: &mut [u8]) -> Result<usize, Error> {
         let want = out.len().min(IO_MAX);
@@ -143,7 +198,7 @@ impl File {
         flags: u64,
         mode: u32,
     ) -> Result<File, Error> {
-        let reply = self.call_with(
+        let reply = self.path_call(
             buffer,
             proto::OPEN,
             [flags, mode as u64, 0],
@@ -156,7 +211,7 @@ impl File {
     }
 
     pub fn mkdir(self, buffer: &mut MessageBuffer, path: &str, mode: u32) -> Result<(), Error> {
-        self.call_with(buffer, proto::MKDIR, [mode as u64, 0, 0], path.as_bytes())
+        self.path_call(buffer, proto::MKDIR, [mode as u64, 0, 0], path.as_bytes())
             .map(drop)
     }
 
@@ -167,7 +222,7 @@ impl File {
         path: &str,
         directory: bool,
     ) -> Result<(), Error> {
-        self.call_with(
+        self.path_call(
             buffer,
             proto::UNLINK,
             [directory as u64, 0, 0],
@@ -191,7 +246,8 @@ impl File {
         data[..from.len()].copy_from_slice(from.as_bytes());
         data[from.len()] = 0;
         data[from.len() + 1..].copy_from_slice(to.as_bytes());
-        self.call(buffer, op, [0; 3], length).map(drop)
+        self.path_call_in_place(buffer, op, [0; 3], length)
+            .map(drop)
     }
 
     pub fn rename(self, buffer: &mut MessageBuffer, from: &str, to: &str) -> Result<(), Error> {
@@ -203,8 +259,20 @@ impl File {
     }
 
     pub fn stat_path(self, buffer: &mut MessageBuffer, path: &str) -> Result<Stat, Error> {
-        self.call_with(buffer, proto::STAT_PATH, [0; 3], path.as_bytes())?;
+        self.path_call(buffer, proto::STAT_PATH, [0; 3], path.as_bytes())?;
         Stat::from_bytes(buffer.data()).ok_or(Error::File(FileError::BadRequest))
+    }
+
+    /// Makes the directory `mounted` (of any server) appear at `path`, an
+    /// existing directory. Only on the root of the file system server.
+    pub fn mount(self, buffer: &mut MessageBuffer, path: &str, mounted: File) -> Result<(), Error> {
+        let length = buffer
+            .put(path.as_bytes())
+            .map_err(|_| Error::File(FileError::TooLarge))?;
+        let pass = Some((mounted.cap, Rights::SEND | Rights::GRANT));
+        let reply = buffer.call(self.cap, [proto::MOUNT, 0, 0, 0], pass, length)?;
+        FileError::check(reply.words[0])?;
+        Ok(())
     }
 
     /// Calls `each` for the entries of one batch from `index` on. Returns

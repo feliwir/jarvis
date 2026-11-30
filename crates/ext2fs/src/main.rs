@@ -1,0 +1,486 @@
+//! The ext2 file system server.
+//!
+//! Serves an ext2 file system on a disk through the file protocol
+//! (`jarvis_proto::file`), like the in-memory file system server serves
+//! its tree: every open file is a capability badged for it, and badge 1 is
+//! the root directory. The disk is a file too, from the block driver.
+//!
+//! Started by init with its endpoint (all rights) and the disk file.
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use jarvis_ext2::{Error as FsError, Ext2, Inode, Kind as NodeKind, ROOT};
+use jarvis_proto::file::{self as proto, DirEntry, Error, Kind, Stat};
+use jarvis_user::file::File;
+use jarvis_user::server::{Answer, serve};
+use jarvis_user::{CapId, MessageBuffer, Received, Rights, cap_derive, exit, set_name};
+
+const ROOT_BADGE: u64 = 1;
+const MESSAGE_BUFFER: u64 = 0x0000_0020_0000_0000;
+const MAX_OPEN: usize = 4096;
+/// Disk chunks kept in memory.
+const CACHE_CHUNKS: usize = 1024;
+const CHUNK: u64 = 4096;
+
+/// The disk, through the block driver, with a write-through cache of
+/// 4 KiB chunks.
+struct Disk {
+    file: File,
+    /// The server's message buffer. Disk calls reuse it; the server copies
+    /// a request's data out before touching the file system and puts the
+    /// reply's data in afterwards.
+    buffer: *mut MessageBuffer,
+    cache: BTreeMap<u64, Vec<u8>>,
+    /// Chunks in the order they were cached, oldest first.
+    order: alloc::collections::VecDeque<u64>,
+}
+
+impl Disk {
+    fn buffer(&mut self) -> &mut MessageBuffer {
+        // SAFETY: the buffer outlives the server and is only used from its
+        // one thread, never while a request's data is still needed.
+        unsafe { &mut *self.buffer }
+    }
+
+    fn chunk(&mut self, index: u64) -> Result<&mut Vec<u8>, FsError> {
+        if !self.cache.contains_key(&index) {
+            let mut data = vec![0u8; CHUNK as usize];
+            let file = self.file;
+            let buffer = self.buffer();
+            file.seek(buffer, (index * CHUNK) as i64, proto::SEEK_SET)
+                .map_err(|_| FsError::Io)?;
+            let n = file.read_full(buffer, &mut data).map_err(|_| FsError::Io)?;
+            if n != CHUNK as usize {
+                return Err(FsError::Io);
+            }
+            if self.cache.len() >= CACHE_CHUNKS
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.cache.remove(&oldest);
+            }
+            self.cache.insert(index, data);
+            self.order.push_back(index);
+        }
+        Ok(self.cache.get_mut(&index).expect("just cached"))
+    }
+}
+
+impl jarvis_ext2::Device for Disk {
+    fn read(&mut self, offset: u64, buffer: &mut [u8]) -> Result<(), FsError> {
+        let mut done = 0;
+        while done < buffer.len() {
+            let at = offset + done as u64;
+            let within = (at % CHUNK) as usize;
+            let n = (CHUNK as usize - within).min(buffer.len() - done);
+            let chunk = self.chunk(at / CHUNK)?;
+            buffer[done..done + n].copy_from_slice(&chunk[within..within + n]);
+            done += n;
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, offset: u64, data: &[u8]) -> Result<(), FsError> {
+        let mut done = 0;
+        while done < data.len() {
+            let at = offset + done as u64;
+            let index = at / CHUNK;
+            let within = (at % CHUNK) as usize;
+            let n = (CHUNK as usize - within).min(data.len() - done);
+            let chunk = self.chunk(index)?;
+            chunk[within..within + n].copy_from_slice(&data[done..done + n]);
+            let whole = chunk.clone();
+            let file = self.file;
+            let buffer = self.buffer();
+            file.seek(buffer, (index * CHUNK) as i64, proto::SEEK_SET)
+                .map_err(|_| FsError::Io)?;
+            file.write(buffer, &whole).map_err(|_| FsError::Io)?;
+            done += n;
+        }
+        Ok(())
+    }
+}
+
+struct Open {
+    inode: Inode,
+    position: u64,
+    flags: u64,
+}
+
+struct Server {
+    fs: Ext2<Disk>,
+    endpoint: CapId,
+    open: BTreeMap<u64, Open>,
+    /// How many open files each inode has, so an unlinked file lives until
+    /// the last is closed.
+    opens: BTreeMap<Inode, u32>,
+    next_badge: u64,
+}
+
+type Outcome = Result<Answer, Error>;
+
+fn fs_error(error: FsError) -> Error {
+    match error {
+        FsError::Io | FsError::Corrupt | FsError::Unsupported => Error::BadRequest,
+        FsError::NotFound => Error::NotFound,
+        FsError::Exists => Error::Exists,
+        FsError::NotDirectory => Error::NotDirectory,
+        FsError::IsDirectory => Error::IsDirectory,
+        FsError::NotEmpty => Error::NotEmpty,
+        FsError::InvalidName => Error::InvalidPath,
+        FsError::NoSpace => Error::NoSpace,
+        FsError::TooLarge => Error::TooLarge,
+    }
+}
+
+fn now() -> u32 {
+    let info = jarvis_user::system_info();
+    (info.boot_time + info.ticks / info.tick_hz.max(1) as u64) as u32
+}
+
+fn text(bytes: &[u8]) -> Result<String, Error> {
+    if bytes.len() > proto::PATH_MAX {
+        return Err(Error::InvalidPath);
+    }
+    core::str::from_utf8(bytes)
+        .map(String::from)
+        .map_err(|_| Error::InvalidPath)
+}
+
+/// The components of a path, without empty ones and `.`; `..` is refused,
+/// as everywhere in the file protocol.
+fn components(path: &str) -> Result<Vec<&str>, Error> {
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return Err(Error::InvalidPath),
+            name => parts.push(name),
+        }
+    }
+    Ok(parts)
+}
+
+impl Server {
+    fn walk(&mut self, base: Inode, parts: &[&str]) -> Result<Inode, Error> {
+        let mut current = base;
+        for part in parts {
+            current = self.fs.lookup(current, part.as_bytes()).map_err(fs_error)?;
+        }
+        Ok(current)
+    }
+
+    /// The directory holding a path's last component, and that name.
+    fn parent<'p>(&mut self, base: Inode, path: &'p str) -> Result<(Inode, &'p str), Error> {
+        let parts = components(path)?;
+        let (&name, ancestors) = parts.split_last().ok_or(Error::InvalidPath)?;
+        let directory = self.walk(base, ancestors)?;
+        Ok((directory, name))
+    }
+
+    fn stat(&mut self, inode: Inode) -> Result<Stat, Error> {
+        let stat = self.fs.stat(inode).map_err(fs_error)?;
+        Ok(Stat {
+            kind: match stat.kind {
+                NodeKind::Directory => Kind::Directory,
+                _ => Kind::File,
+            } as u32,
+            mode: stat.mode,
+            size: stat.size,
+            inode: inode as u64,
+            links: stat.links as u64,
+            modified: stat.modified,
+        })
+    }
+
+    fn close(&mut self, inode: Inode) {
+        if let Some(count) = self.opens.get_mut(&inode) {
+            *count -= 1;
+            if *count == 0 {
+                self.opens.remove(&inode);
+                // Frees it if it lost its last name while open.
+                let _ = self.fs.release(inode);
+            }
+        }
+    }
+
+    fn handle(&mut self, buffer: &mut MessageBuffer, request: Received) -> Answer {
+        if request.closed {
+            if let Some(open) = self.open.remove(&request.badge) {
+                self.close(open.inode);
+            }
+            return Answer::Later;
+        }
+        self.fs.now = now();
+        // The request's data, before disk calls reuse the buffer.
+        let data = buffer.data()[..request.length].to_vec();
+        match self.request(&request, &data) {
+            Ok((answer, reply)) => {
+                buffer.data_mut()[..reply.len()].copy_from_slice(&reply);
+                answer
+            }
+            Err(error) => Answer::status(error as u64),
+        }
+    }
+
+    fn request(&mut self, request: &Received, data: &[u8]) -> Result<(Answer, Vec<u8>), Error> {
+        let none = Vec::new();
+        let [op, a, b, _] = request.words;
+        let open = self.open.get(&request.badge).ok_or(Error::BadRequest)?;
+        let (inode, position, flags) = (open.inode, open.position, open.flags);
+        let done = |words: [u64; 3]| Answer::words([proto::OK, words[0], words[1], words[2]]);
+        let with_data = |bytes: Vec<u8>, word: u64| {
+            (
+                Answer::Reply {
+                    words: [proto::OK, word, 0, 0],
+                    cap: None,
+                    length: bytes.len(),
+                },
+                bytes,
+            )
+        };
+        match op {
+            proto::READ => {
+                if flags & proto::READ_ACCESS == 0 {
+                    return Err(Error::NotPermitted);
+                }
+                let mut bytes = vec![0u8; (a as usize).min(proto::IO_MAX)];
+                let n = self
+                    .fs
+                    .read(inode, position, &mut bytes)
+                    .map_err(fs_error)?;
+                bytes.truncate(n);
+                self.open.get_mut(&request.badge).unwrap().position += n as u64;
+                Ok(with_data(bytes, n as u64))
+            }
+            proto::WRITE => {
+                if flags & proto::WRITE_ACCESS == 0 {
+                    return Err(Error::NotPermitted);
+                }
+                let at = if flags & proto::APPEND != 0 {
+                    self.fs.stat(inode).map_err(fs_error)?.size
+                } else {
+                    position
+                };
+                let n = self.fs.write(inode, at, data).map_err(fs_error)?;
+                self.open.get_mut(&request.badge).unwrap().position = at + n as u64;
+                Ok((done([n as u64, 0, 0]), none))
+            }
+            proto::SEEK => {
+                let base = match b {
+                    proto::SEEK_SET => 0,
+                    proto::SEEK_CUR => position as i64,
+                    proto::SEEK_END => self.fs.stat(inode).map_err(fs_error)?.size as i64,
+                    _ => return Err(Error::BadRequest),
+                };
+                let new = base
+                    .checked_add(a as i64)
+                    .filter(|&p| p >= 0)
+                    .ok_or(Error::BadRequest)?;
+                self.open.get_mut(&request.badge).unwrap().position = new as u64;
+                Ok((done([new as u64, 0, 0]), none))
+            }
+            proto::STAT => {
+                let stat = self.stat(inode)?;
+                Ok(with_data(stat.to_bytes().to_vec(), 0))
+            }
+            proto::TRUNCATE => {
+                if flags & proto::WRITE_ACCESS == 0 {
+                    return Err(Error::NotPermitted);
+                }
+                self.fs.truncate(inode, a).map_err(fs_error)?;
+                Ok((done([0; 3]), none))
+            }
+            proto::GET_FLAGS => Ok((done([flags, 0, 0]), none)),
+            proto::SET_FLAGS => {
+                let changeable = proto::APPEND | proto::NONBLOCK;
+                self.open.get_mut(&request.badge).unwrap().flags =
+                    (flags & !changeable) | (a & changeable);
+                Ok((done([0; 3]), none))
+            }
+            proto::CHMOD => {
+                self.fs.set_mode(inode, a as u32).map_err(fs_error)?;
+                Ok((done([0; 3]), none))
+            }
+            proto::SET_TIME => {
+                self.fs.set_modified(inode, a as u32).map_err(fs_error)?;
+                Ok((done([0; 3]), none))
+            }
+            proto::READ_DIR => {
+                let mut bytes = Vec::new();
+                let mut index = a as usize;
+                while let Some((name, child, kind)) =
+                    self.fs.read_dir(inode, index).map_err(fs_error)?
+                {
+                    let entry = DirEntry {
+                        inode: child as u64,
+                        kind: match kind {
+                            NodeKind::Directory => Kind::Directory,
+                            _ => Kind::File,
+                        } as u8,
+                        name_len: name.len().min(255) as u8,
+                    };
+                    if bytes.len() + DirEntry::SIZE + name.len() > proto::IO_MAX {
+                        break;
+                    }
+                    bytes.extend_from_slice(&entry.to_bytes());
+                    bytes.extend_from_slice(&name[..entry.name_len as usize]);
+                    index += 1;
+                }
+                Ok(with_data(bytes, index as u64))
+            }
+            proto::OPEN => {
+                let path = text(data)?;
+                self.open_path(inode, &path, a, b as u32)
+                    .map(|answer| (answer, none))
+            }
+            proto::MKDIR => {
+                let path = text(data)?;
+                let (directory, name) = self.parent(inode, &path)?;
+                self.fs
+                    .mkdir(directory, name.as_bytes(), a as u32)
+                    .map_err(fs_error)?;
+                Ok((done([0; 3]), none))
+            }
+            proto::UNLINK => {
+                let path = text(data)?;
+                let (directory, name) = self.parent(inode, &path)?;
+                let (target, unused) = self
+                    .fs
+                    .unlink(directory, name.as_bytes(), a != 0)
+                    .map_err(fs_error)?;
+                if unused && !self.opens.contains_key(&target) {
+                    self.fs.release(target).map_err(fs_error)?;
+                }
+                Ok((done([0; 3]), none))
+            }
+            proto::RENAME | proto::LINK => {
+                let (from, to) = proto::split_paths(data).ok_or(Error::BadRequest)?;
+                let (from, to) = (text(from)?, text(to)?);
+                let (from_dir, from_name) = self.parent(inode, &from)?;
+                let (to_dir, to_name) = self.parent(inode, &to)?;
+                if op == proto::RENAME {
+                    let orphan = self
+                        .fs
+                        .rename(from_dir, from_name.as_bytes(), to_dir, to_name.as_bytes())
+                        .map_err(fs_error)?;
+                    if let Some(orphan) = orphan
+                        && !self.opens.contains_key(&orphan)
+                    {
+                        self.fs.release(orphan).map_err(fs_error)?;
+                    }
+                } else {
+                    let target = self
+                        .fs
+                        .lookup(from_dir, from_name.as_bytes())
+                        .map_err(fs_error)?;
+                    self.fs
+                        .link(to_dir, to_name.as_bytes(), target)
+                        .map_err(fs_error)?;
+                }
+                Ok((done([0; 3]), none))
+            }
+            proto::STAT_PATH => {
+                let path = text(data)?;
+                let parts = components(&path)?;
+                let target = self.walk(inode, &parts)?;
+                let stat = self.stat(target)?;
+                Ok(with_data(stat.to_bytes().to_vec(), 0))
+            }
+            _ => Err(Error::NotSupported),
+        }
+    }
+
+    fn open_path(&mut self, base: Inode, path: &str, flags: u64, mode: u32) -> Outcome {
+        if self.open.len() >= MAX_OPEN {
+            return Err(Error::NoSpace);
+        }
+        let parts = components(path)?;
+        let inode = match self.walk(base, &parts) {
+            Ok(_) if flags & proto::CREATE != 0 && flags & proto::EXCLUSIVE != 0 => {
+                return Err(Error::Exists);
+            }
+            Ok(inode) => inode,
+            Err(Error::NotFound) if flags & proto::CREATE != 0 && flags & proto::DIRECTORY == 0 => {
+                let (directory, name) = self.parent(base, path)?;
+                self.fs
+                    .create(directory, name.as_bytes(), mode)
+                    .map_err(fs_error)?
+            }
+            Err(error) => return Err(error),
+        };
+        let stat = self.fs.stat(inode).map_err(fs_error)?;
+        let directory = stat.kind == NodeKind::Directory;
+        if directory && flags & (proto::WRITE_ACCESS | proto::TRUNCATE_ON_OPEN) != 0 {
+            return Err(Error::IsDirectory);
+        }
+        if !directory && flags & proto::DIRECTORY != 0 {
+            return Err(Error::NotDirectory);
+        }
+        if flags & proto::TRUNCATE_ON_OPEN != 0 {
+            self.fs.truncate(inode, 0).map_err(fs_error)?;
+        }
+        let badge = self.next_badge;
+        let cap = cap_derive(self.endpoint, Rights::SEND | Rights::GRANT, badge)
+            .map_err(|_| Error::NoSpace)?;
+        self.next_badge += 1;
+        let keep = proto::READ_ACCESS | proto::WRITE_ACCESS | proto::APPEND | proto::NONBLOCK;
+        self.open.insert(
+            badge,
+            Open {
+                inode,
+                position: 0,
+                flags: flags & keep,
+            },
+        );
+        *self.opens.entry(inode).or_insert(0) += 1;
+        Ok(Answer::Reply {
+            words: [proto::OK, 0, 0, 0],
+            cap: Some(cap),
+            length: 0,
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn _start(_arg: u64, endpoint: u64, disk: u64) -> ! {
+    let _ = set_name("ext2");
+    let (Some(endpoint), Some(disk)) = (CapId::from_raw(endpoint), CapId::from_raw(disk)) else {
+        exit(1)
+    };
+    let Ok(mut buffer) = MessageBuffer::install(MESSAGE_BUFFER) else {
+        exit(2)
+    };
+    let device = Disk {
+        file: File::from_cap(disk),
+        buffer: &mut buffer,
+        cache: BTreeMap::new(),
+        order: Default::default(),
+    };
+    let Ok(fs) = Ext2::open(device) else { exit(3) };
+    let mut server = Server {
+        fs,
+        endpoint,
+        open: BTreeMap::new(),
+        opens: BTreeMap::new(),
+        next_badge: ROOT_BADGE + 1,
+    };
+    server.open.insert(
+        ROOT_BADGE,
+        Open {
+            inode: ROOT,
+            position: 0,
+            flags: proto::READ_ACCESS,
+        },
+    );
+    server.opens.insert(ROOT, 1);
+    serve(endpoint, &mut buffer, |buffer, request| {
+        server.handle(buffer, request)
+    })
+}
