@@ -356,11 +356,10 @@ fn check_devices(table: &BootTable, checks: &mut Checks) {
             function.subclass
         );
         // Modern virtio devices: vendor 1af4, device 1040 + type.
-        if function.vendor == 0x1af4 && function.device >= 0x1040 {
-            if let Some(slot) = virtio.iter_mut().find(|slot| slot.is_none()) {
+        if function.vendor == 0x1af4 && function.device >= 0x1040
+            && let Some(slot) = virtio.iter_mut().find(|slot| slot.is_none()) {
                 *slot = Some(function);
             }
-        }
     });
     checks.check(count > 0, "find PCI devices");
     let block = virtio
