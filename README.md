@@ -27,7 +27,9 @@ shell prompt. There is no AI code yet.
   few ports for a driver. When init exits, the system shuts down.
 - **Resource budgets.** Each process has a memory budget, handed down from
   the process that started it and returned when it ends, so no process can
-  exhaust memory for the others.
+  exhaust memory for the others. Unix programs start with 64 MiB and ask
+  the process manager for more when they run out; it gives up to a limit
+  per process.
 - **Audit stream.** The kernel records every security-relevant operation
   itself, so processes cannot opt out or forge records. The AI daemon will be
   the process holding the capability to read that stream; it observes and
@@ -96,11 +98,12 @@ shell prompt. There is no AI code yet.
 | `crates/ext2fs` | The ext2 file system server |
 | `crates/demo` | Test program init starts in many roles |
 | `ports/relibc` | The Jarvis port of relibc: a patch and the platform layer |
-| `apps` | Unix programs in Rust: `jsh`, the shell, and `hello`, a test of `std` |
+| `apps` | Unix programs in Rust: `jsh`, the shell; `infer`, local model inference with candle; `hello`, a test of `std` |
 | `tools/run-x86.sh` | Builds everything and boots it in QEMU via Limine and UEFI |
 | `tools/build-relibc.sh` | Fetches relibc at a pinned commit and builds it for Jarvis |
 | `tools/build-coreutils.sh` | Builds the uutils programs listed in `tools/coreutils.txt` |
 | `tools/jarvis-ld.sh` | Links a program against relibc for Jarvis |
+| `tools/fetch-model.sh` | Downloads the pinned language model into `disk/models` |
 
 The libraries without hardware or system-call dependencies (`abi`, `kcore`,
 `ipc`, `tmpfs`, `tty`, `proto`) are tested on the host, and so is the
@@ -123,6 +126,10 @@ sudo apt install qemu-system-x86 ovmf
 | `cargo run-x86` | Boots them in QEMU and runs the boot checks; from a terminal, then opens a shell (Ctrl-D powers off) |
 | `cargo run-x86 -- checks` | Only the checks; exits 0 if every one passes |
 | `cargo run-x86 -- shell` | Always opens the shell after the checks |
+
+Where this user may use `/dev/kvm`, QEMU runs with hardware
+virtualisation and the host's CPU (set `JARVIS_KVM=0` to emulate instead);
+the machine gets 4 GiB (`JARVIS_MEMORY`).
 
 The machine has two virtio disks in `target/`. `disk-x86.img` holds an
 ext2 file system labelled `data`, made once from the files in `disk/`
@@ -188,6 +195,9 @@ capabilities it needs, and verifies the outcome:
   scratch disk across sector and request boundaries, and mounts the data
   disk: files are written, read back, renamed and removed through
   `/mnt/data`, and a rename across file systems is refused.
+- If the model is on the data disk (`tools/fetch-model.sh`, then delete
+  `target/disk-x86.img` so it is made again), **infer** answers a short
+  prompt with SmolLM2-135M, a quantised model, on the CPU through candle.
 - **jsh** runs a script of coreutils commands with pipes, redirections,
   `/dev/null` and `$?`, and its output must match exactly.
 
@@ -236,7 +246,7 @@ editing itself is tested on the host.
 | 3 | Kernel for real userspace: system-wide revocation, call/reply IPC, memory objects, threads, floating-point state, interrupts to userspace, spawn (done) |
 | 4 | Core servers: init, syscall entry, information page, notifications, shared-memory queues and pipes, file system, terminal, programs from files (done) |
 | 5 | POSIX layer: data in messages, files as capabilities, pipe server, process manager, relibc port, Rust `std` programs, a shell, a first subset of uutils coreutils (done) |
-| 6 | Devices and storage: PCI, DMA, AVX, virtio block, ext2 and mount points (done); then local inference with candle |
+| 6 | Devices, storage and local inference: PCI, DMA, AVX, virtio block, ext2 and mount points, candle running a quantised model (done) |
 | 7 | AI daemon with a text frontend: audit consumer, model providers (local first), data policy |
 | 7b | Networking: virtio network, TCP/IP, sockets, TLS, remote model providers; a WebAssembly runtime with WASI |
 | 8 | Just-in-time apps: generate, review, approve, launch |

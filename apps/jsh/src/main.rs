@@ -80,10 +80,12 @@ fn split_list(line: &str) -> Result<Vec<(Joiner, String)>, SyntaxError> {
             current.push(c);
             if c == q {
                 quote = None;
-            } else if c == '\\' && q == '"'
-                && let Some(next) = chars.next() {
-                    current.push(next);
-                }
+            } else if c == '\\'
+                && q == '"'
+                && let Some(next) = chars.next()
+            {
+                current.push(next);
+            }
             continue;
         }
         let next = chars.peek().copied();

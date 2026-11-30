@@ -70,9 +70,11 @@ fn options() -> Result<Options, String> {
         }
     }
     if words.is_empty() {
-        return Err("usage: infer [--model PATH] [--tokenizer PATH] [--tokens N] \
+        return Err(
+            "usage: infer [--model PATH] [--tokenizer PATH] [--tokens N] \
                     [--temperature T] [--seed N] PROMPT"
-            .into());
+                .into(),
+        );
     }
     options.prompt = words.join(" ");
     Ok(options)
@@ -81,12 +83,14 @@ fn options() -> Result<Options, String> {
 fn run(options: Options) -> Result<(), String> {
     let device = Device::Cpu;
     let started = Instant::now();
-    let mut file = std::fs::File::open(&options.model)
-        .map_err(|e| format!("{}: {e}", options.model))?;
-    let content = gguf_file::Content::read(&mut file).map_err(|e| format!("{}: {e}", options.model))?;
-    let mut model = ModelWeights::from_gguf(content, &mut file, &device).map_err(|e| e.to_string())?;
-    let tokenizer =
-        Tokenizer::from_file(&options.tokenizer).map_err(|e| format!("{}: {e}", options.tokenizer))?;
+    let mut file =
+        std::fs::File::open(&options.model).map_err(|e| format!("{}: {e}", options.model))?;
+    let content =
+        gguf_file::Content::read(&mut file).map_err(|e| format!("{}: {e}", options.model))?;
+    let mut model =
+        ModelWeights::from_gguf(content, &mut file, &device).map_err(|e| e.to_string())?;
+    let tokenizer = Tokenizer::from_file(&options.tokenizer)
+        .map_err(|e| format!("{}: {e}", options.tokenizer))?;
     let loaded = started.elapsed();
 
     let prompt = format!(
@@ -127,7 +131,7 @@ fn run(options: Options) -> Result<(), String> {
             && text.len() > printed
             && text.is_char_boundary(printed)
         {
-            let _ = out.write_all(text[printed..].as_bytes());
+            let _ = out.write_all(&text.as_bytes()[printed..]);
             let _ = out.flush();
             printed = text.len();
         }
