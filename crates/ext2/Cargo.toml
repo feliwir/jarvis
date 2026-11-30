@@ -1,0 +1,6 @@
+[package]
+name = "jarvis-ext2"
+description = "The ext2 file system over any byte-addressed device"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
