@@ -244,6 +244,59 @@ fn spinner(variant: u64) {
     let value = 0x1111_1111_1111_1111 * (variant + 1);
     let (first, last) = hold_vector_registers(value, 60_000_000);
     check(first == value && last == value, 2);
+    if avx_enabled() {
+        // The upper halves of the AVX registers are saved too.
+        let (first, last) = hold_avx_registers(value, 30_000_000);
+        check(first == value && last == value, 3);
+    }
+}
+
+/// Whether the CPU has AVX and the kernel turned it on for programs.
+fn avx_enabled() -> bool {
+    let features = core::arch::x86_64::__cpuid_count(1, 0);
+    let os_saves = features.ecx & (1 << 27) != 0;
+    let avx = features.ecx & (1 << 28) != 0;
+    if !(os_saves && avx) {
+        return false;
+    }
+    let enabled: u32;
+    // SAFETY: `xgetbv` with ecx 0 is allowed once the OS set OSXSAVE.
+    unsafe { asm!("xgetbv", in("ecx") 0, out("eax") enabled, out("edx") _) };
+    enabled & 0b110 == 0b110
+}
+
+/// Like [`hold_vector_registers`], with the value in the upper 128 bits
+/// of two AVX registers, which only `xsave` preserves.
+fn hold_avx_registers(value: u64, iterations: u64) -> (u64, u64) {
+    let (first, last): (u64, u64);
+    // SAFETY: called only when AVX is enabled; the block restores both
+    // registers it uses before it ends.
+    unsafe {
+        asm!(
+            "sub rsp, 64",
+            "vmovdqu [rsp], ymm0",
+            "vmovdqu [rsp + 32], ymm15",
+            "vmovq xmm0, {value}",
+            "vinsertf128 ymm0, ymm0, xmm0, 1",
+            "vmovq xmm15, {value}",
+            "vinsertf128 ymm15, ymm15, xmm15, 1",
+            "2:",
+            "dec {count}",
+            "jnz 2b",
+            "vextractf128 xmm0, ymm0, 1",
+            "vmovq {first}, xmm0",
+            "vextractf128 xmm15, ymm15, 1",
+            "vmovq {last}, xmm15",
+            "vmovdqu ymm0, [rsp]",
+            "vmovdqu ymm15, [rsp + 32]",
+            "add rsp, 64",
+            value = in(reg) value,
+            count = inout(reg) iterations => _,
+            first = lateout(reg) first,
+            last = lateout(reg) last,
+        );
+    }
+    (first, last)
 }
 
 /// Puts `value` in two vector registers, counts down `iterations`, and

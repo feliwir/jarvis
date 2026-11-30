@@ -128,7 +128,8 @@ capabilities it needs, and verifies the outcome:
   direction on the endpoint, adding rights or changing a badge when copying a
   capability, pointers into kernel memory) and must be refused.
 - **spinner-a** and **spinner-b** compute without calling the kernel, each
-  with its own values in vector registers. Both finish only if the timer
+  with its own values in vector registers, the upper halves of the AVX
+  registers included where the CPU has AVX. Both finish only if the timer
   preempts them, and both fail if the kernel mixes up their floating-point
   state.
 - **intruder** reads kernel memory, and **old-entry** tries the closed
@@ -170,8 +171,7 @@ editing itself is tested on the host.
 ## Known limits
 
 - One CPU, with the legacy timer and interrupt controller.
-- System calls enter through `syscall` but return through `iretq`. Only SSE
-  state is saved; AVX stays disabled.
+- System calls enter through `syscall` but return through `iretq`.
 - Page tables are not charged to a process's budget; the number of mappings
   per process is capped instead.
 - Drivers reach device registers only through I/O-port system calls; mapping

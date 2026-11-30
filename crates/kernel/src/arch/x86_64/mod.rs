@@ -263,7 +263,7 @@ extern "C" fn _start() -> ! {
     trap::init();
     syscall::init();
     pic::init();
-    fpu::init();
+    let vectors = fpu::init();
     let protections = harden();
     if !limine::supported() {
         panic!(
@@ -314,6 +314,12 @@ extern "C" fn _start() -> ! {
         }
     }
     crate::kprintln!("cpu: protections:{}", Protections(protections));
+    crate::kprintln!(
+        "cpu: vector registers for programs: sse{}{}, {} bytes saved per thread",
+        if vectors.avx { " avx" } else { "" },
+        if vectors.avx512 { " avx-512" } else { "" },
+        vectors.size
+    );
     crate::kmain(&boot)
 }
 
