@@ -1,0 +1,15 @@
+[package]
+name = "jarvis-blk"
+description = "The virtio block driver: a disk as a file"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "jarvis-blk"
+test = false
+bench = false
+
+[dependencies]
+jarvis-user = { path = "../user", features = ["heap"] }
+jarvis-proto = { path = "../proto" }

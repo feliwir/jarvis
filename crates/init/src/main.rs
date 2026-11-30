@@ -28,6 +28,8 @@ const CONSOLE_SERVER: &str = "jarvis-console";
 const PIPE_SERVER: &str = "jarvis-pipe";
 /// The process manager.
 const PROCESS_MANAGER: &str = "jarvis-procmgr";
+/// The virtio block driver.
+const BLOCK_DRIVER: &str = "jarvis-blk";
 const PAGE: u64 = 4096;
 
 /// Role numbers, as the test program knows them.
@@ -282,9 +284,13 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
 
     let mut buffer = require(MessageBuffer::install(MESSAGE_BUFFER), 109);
     check_messages(&mut buffer, image, image_size, checks);
-    check_devices(table, checks);
+    let block_layout = check_devices(table, checks);
     check_notifications(image, image_size, checks);
     check_pipe(image, image_size, checks);
+    let disk = check_disk(table, &mut buffer, block_layout, checks);
+    if let Some(disk) = disk {
+        disk.close();
+    }
     let root = check_files(table, &mut buffer, image, image_size, checks);
     let terminal = check_terminal(table, &mut buffer, checks);
     let pipes = check_pipes(table, &mut buffer, image, image_size, checks);
@@ -336,7 +342,51 @@ fn config_address(address: jarvis_pci::Address, offset: u8) -> u32 {
 
 /// Lists the PCI devices, maps a virtio device's registers through the
 /// device authority, and checks what that authority refuses.
-fn check_devices(table: &BootTable, checks: &mut Checks) {
+/// Where a modern virtio device's register areas are, from its PCI
+/// capabilities: BAR address and size, and the layout word the virtio
+/// drivers take (offsets of the common, notify and device areas, and the
+/// notify multiplier). All three must be in the same BAR. Turns on memory
+/// decoding and bus mastering, which DMA needs.
+fn virtio_layout(config: &mut PortConfig, address: jarvis_pci::Address) -> Option<(u64, u64, u64)> {
+    use jarvis_pci::ConfigSpace as _;
+    let mut areas = [None; 5];
+    let mut multiplier = 0;
+    jarvis_pci::capabilities(config, address, |config, offset, id| {
+        if id != 0x09 {
+            return;
+        }
+        let kind = config.read8(address, offset + 3) as usize;
+        let bar = config.read8(address, offset + 4);
+        let at = config.read32(address, offset + 8);
+        if kind == 2 {
+            multiplier = config.read32(address, offset + 16);
+        }
+        if let Some(slot) = areas.get_mut(kind)
+            && slot.is_none()
+        {
+            *slot = Some((bar, at));
+        }
+    });
+    let (bar, common) = areas[1]?;
+    let (notify_bar, notify) = areas[2]?;
+    let (device_bar, device) = areas[4]?;
+    if notify_bar != bar || device_bar != bar {
+        return None;
+    }
+    let jarvis_pci::Bar::Memory { base, size, .. } = jarvis_pci::bar(config, address, bar)? else {
+        return None;
+    };
+    jarvis_pci::enable(
+        config,
+        address,
+        jarvis_pci::COMMAND_MEMORY | jarvis_pci::COMMAND_BUS_MASTER,
+    );
+    let layout =
+        common as u64 | (notify as u64) << 16 | (device as u64) << 32 | (multiplier as u64) << 48;
+    Some((base, size, layout))
+}
+
+fn check_devices(table: &BootTable, checks: &mut Checks) -> Option<(u64, u64, u64)> {
     use jarvis_pci::ConfigSpace as _;
     let (devices, _) = initial(table, boot::DEVICES);
     let (io_ports, _) = initial(table, boot::IO_PORTS);
@@ -432,7 +482,63 @@ fn check_devices(table: &BootTable, checks: &mut Checks) {
         "physical addresses need the device authority",
     );
     let _ = cap_delete(page);
+    let layout = block.and_then(|block| virtio_layout(&mut config, block.address));
     let _ = cap_delete(ports);
+    layout
+}
+
+/// Starts the virtio block driver for the disk and checks reading and
+/// writing through it. Returns the disk file.
+fn check_disk(
+    table: &BootTable,
+    buffer: &mut MessageBuffer,
+    layout: Option<(u64, u64, u64)>,
+    checks: &mut Checks,
+) -> Option<File> {
+    let Some((bar, size, layout)) = layout else {
+        checks.check(false, "find where the disk's registers are");
+        return None;
+    };
+    let (devices, _) = initial(table, boot::DEVICES);
+    let (driver_image, driver_size) = initial(table, BLOCK_DRIVER);
+    let endpoint = require(jarvis_user::endpoint_create_watching(), 192);
+    let disk = File::from_cap(require(
+        cap_derive(endpoint, Rights::SEND | Rights::GRANT, 1),
+        193,
+    ));
+    let caps = [
+        Some((endpoint, Rights::SEND | Rights::RECV | Rights::GRANT)),
+        Some((devices, Rights::READ | Rights::WRITE)),
+    ];
+    require(spawn(driver_image, driver_size, 256, 0, caps), 194);
+    let _ = cap_delete(endpoint);
+    let configured = jarvis_user::call_endpoint(disk.cap(), [100, bar, size, layout], None);
+    let sectors = match configured {
+        Ok(reply) if reply.words[0] == 0 => reply.words[1],
+        _ => {
+            checks.check(false, "start the disk driver");
+            return None;
+        }
+    };
+    let _ = println!(
+        checks.console,
+        "disk: {} MiB",
+        sectors * 512 / (1024 * 1024)
+    );
+    // The last sectors of the disk, away from any file system, across a
+    // sector boundary and the 4 KiB a request moves.
+    let at = (sectors * 512 - 8192 - 100) as i64;
+    let text = b"written by init through the virtio block driver, across sectors";
+    let mut data = [0u8; 5000];
+    for (i, byte) in data.iter_mut().enumerate() {
+        *byte = text[i % text.len()];
+    }
+    let wrote = disk.seek(buffer, at, 0).is_ok() && disk.write(buffer, &data).is_ok();
+    checks.check(wrote, "write to the disk");
+    let mut back = [0u8; 5000];
+    let read = disk.seek(buffer, at, 0).is_ok() && disk.read_full(buffer, &mut back) == Ok(5000);
+    checks.check(read && back == data, "read it back");
+    Some(disk)
 }
 
 /// Where init maps device registers while checking them.
