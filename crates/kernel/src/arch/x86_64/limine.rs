@@ -37,6 +37,8 @@ struct File {
     revision: u64,
     address: *const u8,
     size: u64,
+    /// Where the file was loaded from, as a C string.
+    path: *const core::ffi::c_char,
 }
 
 #[repr(C)]
@@ -149,7 +151,8 @@ pub fn direct_map_offset() -> Option<u64> {
 }
 
 /// Contents of the files the boot configuration lists as modules, in order.
-pub fn modules() -> impl Iterator<Item = &'static [u8]> {
+/// Each item is the file name (without directories) and the contents.
+pub fn modules() -> impl Iterator<Item = (&'static str, &'static [u8])> {
     // SAFETY: as in `memory_map`. Module contents are in memory the
     // bootloader reserved for them, mapped in the direct map and never
     // handed to the frame allocator.
@@ -161,9 +164,14 @@ pub fn modules() -> impl Iterator<Item = &'static [u8]> {
             Some(r) => core::slice::from_raw_parts(r.modules.cast(), r.module_count as usize),
             None => &[],
         };
-        files
-            .iter()
-            .map(|file| core::slice::from_raw_parts(file.address, file.size as usize))
+        files.iter().map(|file| {
+            let path = core::ffi::CStr::from_ptr(file.path).to_str().unwrap_or("");
+            let name = path.rsplit('/').next().unwrap_or(path);
+            (
+                name,
+                core::slice::from_raw_parts(file.address, file.size as usize),
+            )
+        })
     }
 }
 

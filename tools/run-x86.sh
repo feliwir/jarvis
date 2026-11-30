@@ -11,12 +11,16 @@ set -euo pipefail
 kernel=$(realpath "$1")
 root=$(cd "$(dirname "$0")/.." && pwd)
 
-# The program the kernel runs at boot, built with the kernel's profile.
+# The programs loaded alongside the kernel, built with the kernel's
+# profile. The kernel starts jarvis-init; the rest are for init to use.
+programs="jarvis-init jarvis-demo"
 profile=$(basename "$(dirname "$kernel")")
 profile_flag=
 if [ "$profile" = release ]; then profile_flag=--release; fi
-(cd "$root" && cargo build --quiet -p jarvis-demo --target x86_64-unknown-none $profile_flag)
-demo=$(dirname "$kernel")/jarvis-demo
+packages=
+for program in $programs; do packages="$packages -p $program"; done
+# shellcheck disable=SC2086
+(cd "$root" && cargo build --quiet $packages --target x86_64-unknown-none $profile_flag)
 
 # Limine binary release, pinned to a commit so a moved tag cannot swap the
 # bootloader underneath us.
@@ -61,15 +65,13 @@ rm -rf "$esp"
 mkdir -p "$esp/EFI/BOOT" "$esp/boot"
 cp "$limine/BOOTX64.EFI" "$esp/EFI/BOOT/"
 cp "$kernel" "$esp/boot/jarvis-kernel"
-cp "$demo" "$esp/boot/jarvis-demo"
-cat > "$esp/limine.conf" <<CONF
-timeout: 0
-
-/Jarvis
-    protocol: limine
-    path: boot():/boot/jarvis-kernel
-    module_path: boot():/boot/jarvis-demo
-CONF
+{
+    printf 'timeout: 0\n\n/Jarvis\n    protocol: limine\n    path: boot():/boot/jarvis-kernel\n'
+    for program in $programs; do
+        cp "$(dirname "$kernel")/$program" "$esp/boot/$program"
+        printf '    module_path: boot():/boot/%s\n' "$program"
+    done
+} > "$esp/limine.conf"
 
 status=0
 # shellcheck disable=SC2086

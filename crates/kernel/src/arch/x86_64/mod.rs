@@ -84,6 +84,27 @@ pub fn irq_unmask(line: u8) {
     pic::unmask(line);
 }
 
+/// Number of I/O ports.
+pub const PORT_COUNT: u32 = 0x1_0000;
+
+/// Ports the kernel drives itself, which no capability may reach.
+const RESERVED_PORTS: [(u16, u16); 6] = [
+    (0x20, 2), // primary interrupt controller
+    (0x40, 4), // interval timer
+    (0xa0, 2), // secondary interrupt controller
+    (DEBUG_EXIT, 4),
+    (COM1, 8),  // kernel console
+    (0x4d0, 2), // interrupt trigger mode
+];
+
+/// Whether any of `width` ports from `port` belongs to the kernel.
+pub fn port_reserved(port: u16, width: u8) -> bool {
+    let (start, end) = (port as u32, port as u32 + width as u32);
+    RESERVED_PORTS
+        .iter()
+        .any(|&(base, count)| start < base as u32 + count as u32 && (base as u32) < end)
+}
+
 /// Reads `width` bytes (1, 2 or 4) from an I/O port.
 ///
 /// # Safety
@@ -224,7 +245,7 @@ extern "C" fn _start() -> ! {
         usable: [MemRegion::default(); BootInfo::MAX_REGIONS],
         usable_count: 0,
         direct_map_offset,
-        modules: [&[]; BootInfo::MAX_MODULES],
+        modules: [("", &[]); BootInfo::MAX_MODULES],
         module_count: 0,
     };
     for module in limine::modules().take(BootInfo::MAX_MODULES) {

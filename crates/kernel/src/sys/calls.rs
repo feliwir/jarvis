@@ -10,7 +10,8 @@ use jarvis_abi::syscall::{self as sc, NAME_MAX, NO_CAP, OK, SysError};
 use jarvis_abi::{AuditKind, CapId, ObjectId, ObjectKind, Rights};
 
 use super::{
-    CAPS_PER_PROCESS, Endpoint, Exit, Message, Name, Object, Pid, State, System, Tid, cap_error,
+    CAPS_PER_PROCESS, Endpoint, Exit, Irq, Message, Name, Object, Pid, State, System, Tid,
+    cap_error,
 };
 use crate::arch::{self, Context, MapFlags};
 use crate::{kprintln, mm};
@@ -72,6 +73,9 @@ impl System {
             sc::SPAWN => self.spawn_call(pid, args),
             sc::WAIT => self.wait(tid, pid, args[0]),
             sc::SET_NAME => self.set_name(pid, args[0], args[1]),
+            sc::AUDIT_READ => self.audit_read(tid, pid, args[0], args[1] != 0),
+            sc::IRQ_CREATE => self.irq_create(pid, args[0], args[1]),
+            sc::PORTS_CREATE => self.ports_create(pid, args[0], args[1], args[2]),
             sc::IRQ_WAIT => self.irq_wait(tid, pid, args[0]),
             sc::PORT_IN => self.port_in(pid, args[0], args[1], args[2]),
             sc::PORT_OUT => self.port_out(pid, args[0], args[1], args[2], args[3]),
@@ -425,7 +429,7 @@ impl System {
             return Err(SysError::OutOfMemory);
         }
         parent.budget -= budget;
-        let child = match self.create_process(Name::new("child"), Some(pid), budget, false) {
+        let child = match self.create_process(Name::new("child"), Some(pid), budget) {
             Ok(child) => child,
             Err(error) => {
                 self.processes.get_mut(&pid).expect("live process").budget += budget;
@@ -472,7 +476,108 @@ impl System {
         }
     }
 
+    // ---- audit ----
+
+    fn audit_read(
+        &mut self,
+        tid: Tid,
+        pid: Pid,
+        handle: u64,
+        wait: bool,
+    ) -> Result<Flow, SysError> {
+        self.lookup(pid, handle, ObjectKind::AuditStream, Rights::OBSERVE)?;
+        if let Some(event) = self.audit.pop() {
+            return Ok(Flow::Done(super::audit_values(event)));
+        }
+        if !wait {
+            return Err(SysError::TryAgain);
+        }
+        if self.audit_reader.is_some() {
+            return Err(SysError::InvalidArgument);
+        }
+        self.audit_reader = Some(tid);
+        self.thread(tid).state = State::WaitAudit;
+        Ok(Flow::Handled)
+    }
+
     // ---- devices ----
+
+    fn irq_create(&mut self, pid: Pid, control: u64, line: u64) -> Result<Flow, SysError> {
+        let cap = self.lookup(pid, control, ObjectKind::IrqControl, Rights::GRANT)?;
+        let line = u8::try_from(line)
+            .ok()
+            .filter(|&line| arch::irq_line_assignable(line))
+            .ok_or(SysError::InvalidArgument)?;
+        let taken = self
+            .objects
+            .values()
+            .any(|object| matches!(object, Object::Irq(irq) if irq.line == line));
+        if taken {
+            return Err(SysError::InvalidArgument);
+        }
+        let object = self.add_object(Object::Irq(Irq {
+            line,
+            pending: false,
+            waiter: None,
+        }));
+        self.carve(
+            pid,
+            control,
+            cap.object,
+            object,
+            Rights::READ | Rights::GRANT,
+        )
+    }
+
+    fn ports_create(
+        &mut self,
+        pid: Pid,
+        handle: u64,
+        first: u64,
+        count: u64,
+    ) -> Result<Flow, SysError> {
+        let cap = self.lookup(pid, handle, ObjectKind::IoPorts, Rights::GRANT)?;
+        let Some(&Object::IoPorts {
+            base,
+            count: available,
+        }) = self.objects.get(&cap.object.0)
+        else {
+            unreachable!("capability kind was checked against the object");
+        };
+        let end = first.checked_add(count).ok_or(SysError::InvalidArgument)?;
+        if count == 0 || first < base as u64 || end > base as u64 + available as u64 {
+            return Err(SysError::InvalidArgument);
+        }
+        let object = self.add_object(Object::IoPorts {
+            base: first as u16,
+            count: count as u32,
+        });
+        self.carve(pid, handle, cap.object, object, cap.rights)
+    }
+
+    /// Gives `pid` a capability for `object`, which was carved out of the
+    /// one `source` names and is revoked with it.
+    fn carve(
+        &mut self,
+        pid: Pid,
+        source: u64,
+        from: ObjectId,
+        object: ObjectId,
+        rights: Rights,
+    ) -> Result<Flow, SysError> {
+        let source = CapId::from_raw(source).expect("looked up above");
+        let kind = self.objects[&object.0].kind();
+        match self.caps.derive_object(pid, source, object, kind, rights) {
+            Ok(handle) => {
+                self.audit(pid, AuditKind::CapDerive, from, rights.bits() as u64);
+                done(handle.to_raw())
+            }
+            Err(error) => {
+                self.objects.remove(&object.0);
+                Err(cap_error(error))
+            }
+        }
+    }
 
     fn irq_wait(&mut self, tid: Tid, pid: Pid, handle: u64) -> Result<Flow, SysError> {
         let cap = self.lookup(pid, handle, ObjectKind::Irq, Rights::READ)?;
@@ -509,7 +614,8 @@ impl System {
         if !matches!(width, 1 | 2 | 4) {
             return Err(SysError::InvalidArgument);
         }
-        if port < base as u64 || port + width > base as u64 + count as u64 {
+        let outside = port < base as u64 || port + width > base as u64 + count as u64;
+        if outside || arch::port_reserved(port as u16, width as u8) {
             self.audit(pid, AuditKind::CapDenied, cap.object, port);
             return Err(SysError::Denied);
         }

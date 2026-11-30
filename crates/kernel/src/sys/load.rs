@@ -2,6 +2,8 @@
 
 use alloc::vec::Vec;
 
+use jarvis_abi::boot::{self, BootEntry, BootTable};
+use jarvis_abi::info;
 use jarvis_abi::syscall::{NO_CAP, SysError};
 use jarvis_abi::{AuditKind, Capability, ObjectId};
 use jarvis_kcore::elf::{Elf, Segment};
@@ -11,36 +13,63 @@ use crate::arch::paging::AddressSpace;
 use crate::arch::{self, Context, MapFlags, PAGE_SIZE};
 use crate::mm;
 
+/// A capability init starts with, as its boot table lists it.
+pub struct InitialCap<'a> {
+    pub name: &'a str,
+    pub cap: Capability,
+    /// For a boot program, its length in bytes.
+    pub size: u64,
+}
+
 /// Size of a new process's stack.
 const STACK_PAGES: u64 = 32;
 const STACK_BOTTOM: u64 = arch::USER_STACK_TOP - STACK_PAGES * PAGE_SIZE;
 
 impl System {
-    /// Starts a process the kernel itself runs, from `image`. Its entry
-    /// point is called with `arg` and handles to the first four of `caps`.
-    /// It may charge up to `budget` frames, including its image and stack.
-    pub fn spawn(
+    /// Starts init from `image`. It holds every capability in `caps`, and
+    /// its entry point is called with the address of a read-only table
+    /// listing them. It may charge up to `budget` frames.
+    pub fn start_init(
         &mut self,
-        name: &str,
         image: &[u8],
-        arg: u64,
-        caps: &[Capability],
+        caps: &[InitialCap],
         budget: u64,
     ) -> Result<Pid, SysError> {
-        let pid = self.create_process(Name::new(name), None, budget, true)?;
+        let pid = self.create_process(Name::new("init"), None, budget)?;
         let result = (|| {
             let entry = self.load(pid, image)?;
-            let mut handles = [NO_CAP; 4];
-            for (index, cap) in caps.iter().enumerate() {
-                let id = self.caps.insert_root(pid, *cap).map_err(cap_error)?;
-                if let Some(handle) = handles.get_mut(index) {
-                    *handle = id.to_raw();
-                }
+            let mut table = BootTable {
+                count: 0,
+                entries: [BootEntry::EMPTY; boot::MAX_ENTRIES],
+            };
+            for initial in caps.iter().take(boot::MAX_ENTRIES) {
+                let id = self.caps.insert_root(pid, initial.cap).map_err(cap_error)?;
+                table.entries[table.count as usize] =
+                    BootEntry::new(initial.name, initial.cap.kind, id, initial.size);
+                table.count += 1;
             }
-            let [first, second, third, fourth] = handles;
-            self.start_thread(pid, entry, [arg, first, second, third, fourth])
+            // The table gets a page of its own, charged to init.
+            let page = self.create_memory(pid, 1)?;
+            let frame = self.memory(page).frames[0];
+            // SAFETY: the frame belongs to the new memory object, which
+            // nothing has mapped yet, and the table fits a page.
+            unsafe { mm::phys_to_virt(frame).cast::<BootTable>().write(table) };
+            let flags = MapFlags {
+                writable: false,
+                executable: false,
+                user: true,
+            };
+            self.map(pid, page, boot::TABLE_ADDRESS, flags, None)
+                .inspect_err(|_| self.collect(page))?;
+            self.start_thread(
+                pid,
+                entry,
+                [boot::TABLE_ADDRESS, NO_CAP, NO_CAP, NO_CAP, NO_CAP],
+            )
         })();
-        self.finish_spawn(pid, result)
+        let pid = self.finish_spawn(pid, result)?;
+        self.init = Some(pid);
+        Ok(pid)
     }
 
     /// Creates an empty process. Its budget must already have been taken
@@ -50,9 +79,21 @@ impl System {
         name: Name,
         parent: Option<Pid>,
         budget: u64,
-        kernel_held: bool,
     ) -> Result<Pid, SysError> {
         let space = AddressSpace::new_user().ok_or(SysError::OutOfMemory)?;
+        let flags = MapFlags {
+            writable: false,
+            executable: false,
+            user: true,
+        };
+        // SAFETY: the information page is the kernel's; user code can only
+        // read it. Being outside every memory object, it is never freed with
+        // the process.
+        if unsafe { space.map_page(info::ADDRESS, self.info_frame, flags) }.is_err() {
+            // SAFETY: the space was never used.
+            unsafe { space.destroy() };
+            return Err(SysError::OutOfMemory);
+        }
         let pid = self.fresh_id() as Pid;
         let object = self.add_object(Object::Process(pid));
         let process = Process {
@@ -65,7 +106,6 @@ impl System {
             threads: 0,
             exit: None,
             waiters: Vec::new(),
-            kernel_held,
         };
         self.processes.insert(pid, process);
         Ok(pid)
@@ -95,8 +135,8 @@ impl System {
             }
             Err(error) => {
                 self.terminate(pid, Exit::Code(0), true);
-                // Nothing refers to the process yet, so terminating it may
-                // already have removed the record; a kernel-held one stays.
+                // Nothing refers to the process yet, so terminating it has
+                // usually removed the record already.
                 if let Some(process) = self.processes.remove(&pid) {
                     self.objects.remove(&process.object.0);
                 }

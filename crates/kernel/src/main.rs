@@ -5,8 +5,8 @@
 extern crate alloc;
 
 mod arch;
+mod boot;
 mod console;
-mod demo;
 mod mm;
 mod sys;
 mod time;
@@ -29,11 +29,7 @@ fn kmain(boot: &BootInfo) -> ! {
     );
     self_check();
 
-    let Some(image) = boot.modules().first() else {
-        panic!("the bootloader passed no program to run");
-    };
-    arch::start_timer(time::TICK_HZ);
-    demo::run(image)
+    boot::run(boot)
 }
 
 /// Checks memory management and trap handling on the real target, before

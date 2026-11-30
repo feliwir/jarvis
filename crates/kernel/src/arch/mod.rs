@@ -11,7 +11,8 @@
 //!   [`crate::sys::on_irq`]
 //! - `irq_line_assignable`, `irq_mask`, `irq_unmask`: interrupt lines for
 //!   userspace drivers
-//! - `port_read`, `port_write`: I/O ports, where the architecture has them
+//! - `port_read`, `port_write`, `port_reserved`, `PORT_COUNT`: I/O ports,
+//!   where the architecture has them
 //! - `Context`: saved registers of a thread, with `user`, `idle`,
 //!   `syscall` and `set_result`
 //! - `FpuState`: saved floating-point registers, with `save` and `restore`
@@ -51,7 +52,8 @@ pub struct BootInfo {
     /// Physical address `p` in usable RAM is mapped at `direct_map_offset + p`.
     pub direct_map_offset: u64,
     /// Files loaded with the kernel, in boot-configuration order.
-    pub modules: [&'static [u8]; BootInfo::MAX_MODULES],
+    /// File name and contents of each.
+    pub modules: [(&'static str, &'static [u8]); BootInfo::MAX_MODULES],
     pub module_count: usize,
 }
 
@@ -59,7 +61,7 @@ impl BootInfo {
     pub const MAX_REGIONS: usize = 64;
     pub const MAX_MODULES: usize = 8;
 
-    pub fn modules(&self) -> &[&'static [u8]] {
+    pub fn modules(&self) -> &[(&'static str, &'static [u8])] {
         &self.modules[..self.module_count]
     }
 

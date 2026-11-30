@@ -1,5 +1,8 @@
 fn main() {
-    let script = format!("{}/link.ld", std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let script = format!(
+        "{}/../user/link-x86_64.ld",
+        std::env::var("CARGO_MANIFEST_DIR").unwrap()
+    );
     println!("cargo:rerun-if-changed={script}");
     if std::env::var("CARGO_CFG_TARGET_OS").unwrap() == "none" {
         println!("cargo:rustc-link-arg-bins=-T{script}");

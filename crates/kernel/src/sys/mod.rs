@@ -19,10 +19,13 @@
 mod calls;
 mod load;
 
+pub use load::InitialCap;
+
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
+use jarvis_abi::info::{self, SystemInfo};
 use jarvis_abi::syscall::{EXITED, FAULTED, NAME_MAX, OK, SysError};
 use jarvis_abi::{AuditEvent, AuditKind, CapId, Capability, ObjectId, ObjectKind, Rights, TaskId};
 use jarvis_kcore::audit::AuditRing;
@@ -104,8 +107,6 @@ pub struct Process {
     pub exit: Option<Exit>,
     /// Threads waiting for this process to exit.
     waiters: Vec<Tid>,
-    /// Started by the kernel, which keeps the record for its own report.
-    kernel_held: bool,
 }
 
 struct Mapping {
@@ -146,6 +147,8 @@ enum State {
     WaitProcess,
     /// Waiting for an interrupt.
     WaitIrq,
+    /// Waiting for the next audit event.
+    WaitAudit,
 }
 
 /// A message on its way from a sender to a receiver.
@@ -162,21 +165,25 @@ struct Message {
 
 enum Object {
     Console,
+    AuditStream,
     Endpoint(Endpoint),
     Memory(Memory),
     Process(Pid),
     Irq(Irq),
-    IoPorts { base: u16, count: u16 },
+    IrqControl,
+    IoPorts { base: u16, count: u32 },
 }
 
 impl Object {
     fn kind(&self) -> ObjectKind {
         match self {
             Object::Console => ObjectKind::Console,
+            Object::AuditStream => ObjectKind::AuditStream,
             Object::Endpoint(_) => ObjectKind::Endpoint,
             Object::Memory(_) => ObjectKind::Memory,
             Object::Process(_) => ObjectKind::Task,
             Object::Irq(_) => ObjectKind::Irq,
+            Object::IrqControl => ObjectKind::IrqControl,
             Object::IoPorts { .. } => ObjectKind::IoPorts,
         }
     }
@@ -204,11 +211,11 @@ struct Irq {
 }
 
 #[derive(Default)]
-pub struct Stats {
+struct Stats {
     /// Times the timer took the CPU from one thread to give it to another.
-    pub preemptions: u64,
+    preemptions: u64,
     /// Times the CPU had nothing to run and waited for an interrupt.
-    pub idle: u64,
+    idle: u64,
 }
 
 pub struct System {
@@ -219,6 +226,10 @@ pub struct System {
     /// Threads waiting on futexes, oldest first.
     futexes: Vec<(u64, Tid)>,
     audit: AuditRing,
+    /// The thread waiting in `AUDIT_READ`, if any.
+    audit_reader: Option<Tid>,
+    /// The frame behind the information page, mapped into every process.
+    info_frame: u64,
     /// The address space to run in while no process's own applies.
     kernel_space: AddressSpace,
     /// The thread on the CPU; `None` while idle or before the first runs.
@@ -228,9 +239,9 @@ pub struct System {
     /// The thread whose floating-point state is in the CPU.
     fpu_owner: Option<Tid>,
     next_id: u64,
-    pub stats: Stats,
-    /// Called when no thread can run any more. Decides the boot's outcome.
-    on_finish: fn(&mut System) -> bool,
+    stats: Stats,
+    /// The first process. When it ends, the system shuts down.
+    init: Option<Pid>,
 }
 
 /// Converts a capability-store refusal into what the caller sees.
@@ -247,7 +258,8 @@ fn cap_error(error: CapError) -> SysError {
 
 impl System {
     /// Must be called in the address space the kernel booted in.
-    pub fn new(on_finish: fn(&mut System) -> bool) -> Self {
+    pub fn new() -> Self {
+        let info_frame = mm::alloc_zeroed_frame().expect("memory for the information page");
         let mut system = Self {
             processes: BTreeMap::new(),
             threads: BTreeMap::new(),
@@ -255,6 +267,8 @@ impl System {
             caps: CapStore::new(CAPS_TOTAL, CAPS_PER_PROCESS),
             futexes: Vec::new(),
             audit: AuditRing::new(AUDIT_EVENTS),
+            audit_reader: None,
+            info_frame,
             kernel_space: AddressSpace::active(),
             current: None,
             last_ran: 0,
@@ -262,10 +276,29 @@ impl System {
             // Id 0 is the kernel itself.
             next_id: 1,
             stats: Stats::default(),
-            on_finish,
+            init: None,
         };
         system.add_object(Object::Console);
+        system.add_object(Object::AuditStream);
+        system.update_info();
         system
+    }
+
+    /// Refreshes the information page. Cheap enough to do on every return
+    /// to user mode.
+    fn update_info(&self) {
+        let page = mm::phys_to_virt(self.info_frame).cast::<SystemInfo>();
+        let info = SystemInfo {
+            layout: info::LAYOUT,
+            tick_hz: crate::time::TICK_HZ,
+            ticks: crate::time::ticks(),
+            free_frames: mm::free_frames() as u64,
+            preemptions: self.stats.preemptions,
+            idle_waits: self.stats.idle,
+        };
+        // SAFETY: the frame belongs to the kernel and is in the direct map;
+        // user code can only read it.
+        unsafe { page.write_volatile(info) };
     }
 
     fn fresh_id(&mut self) -> u64 {
@@ -285,6 +318,11 @@ impl System {
     /// The console object, created with the system.
     pub fn console(&self) -> ObjectId {
         ObjectId(1)
+    }
+
+    /// The audit stream, created with the system.
+    pub fn audit_stream(&self) -> ObjectId {
+        ObjectId(2)
     }
 
     pub fn create_endpoint(&mut self) -> ObjectId {
@@ -308,20 +346,12 @@ impl System {
         })))
     }
 
-    /// An interrupt line for a userspace driver.
-    pub fn create_irq(&mut self, line: u8) -> ObjectId {
-        assert!(
-            arch::irq_line_assignable(line),
-            "line {line} is not for drivers"
-        );
-        self.add_object(Object::Irq(Irq {
-            line,
-            pending: false,
-            waiter: None,
-        }))
+    /// Authority to create interrupt objects for single lines.
+    pub fn create_irq_control(&mut self) -> ObjectId {
+        self.add_object(Object::IrqControl)
     }
 
-    pub fn create_io_ports(&mut self, base: u16, count: u16) -> ObjectId {
+    pub fn create_io_ports(&mut self, base: u16, count: u32) -> ObjectId {
         self.add_object(Object::IoPorts { base, count })
     }
 
@@ -338,20 +368,12 @@ impl System {
 
     // ---- reports ----
 
-    /// Processes the kernel started, in order, with their exit status.
-    pub fn kernel_processes(&self) -> impl Iterator<Item = (&str, Option<Exit>)> + '_ {
-        self.processes
-            .values()
-            .filter(|process| process.kernel_held)
-            .map(|process| (process.name.as_str(), process.exit))
-    }
-
-    pub fn next_audit_event(&mut self) -> Option<AuditEvent> {
-        self.audit.pop()
-    }
-
     fn audit(&mut self, pid: Pid, kind: AuditKind, object: ObjectId, detail: u64) {
         self.audit.record(TaskId(pid), kind, object, detail);
+        if let Some(reader) = self.audit_reader.take() {
+            let event = self.audit.pop().expect("an event was just recorded");
+            self.wake(reader, OK, audit_values(event));
+        }
     }
 
     // ---- capabilities ----
@@ -490,13 +512,26 @@ impl System {
             }
             Some(Object::Process(pid)) => {
                 let pid = *pid;
-                let process = &self.processes[&pid];
-                if process.exit.is_some() && !process.kernel_held {
+                if self.processes[&pid].exit.is_some() {
                     self.objects.remove(&id.0);
                     self.processes.remove(&pid);
                 }
             }
-            // Console, interrupts and ports belong to the kernel.
+            Some(Object::Irq(_)) => {
+                let Some(Object::Irq(irq)) = self.objects.remove(&id.0) else {
+                    unreachable!()
+                };
+                // The line is free for a new interrupt object.
+                arch::irq_mask(irq.line);
+                if let Some(tid) = irq.waiter {
+                    self.wake(tid, SysError::PeerGone as u64, [0; 6]);
+                }
+            }
+            Some(Object::IoPorts { .. }) => {
+                self.objects.remove(&id.0);
+            }
+            // The console, the audit stream and interrupt control exist as
+            // long as the system.
             _ => {}
         }
     }
@@ -553,6 +588,9 @@ impl System {
             .ok_or(SysError::BadAddress)?;
         if !start.is_multiple_of(PAGE_SIZE) || start < PAGE_SIZE || end > arch::USER_END {
             return Err(SysError::BadAddress);
+        }
+        if start <= info::ADDRESS && info::ADDRESS < end {
+            return Err(SysError::InvalidArgument);
         }
         let process = self.processes.get_mut(&pid).expect("live process");
         if process.mappings.len() >= MAPPINGS_PER_PROCESS {
@@ -725,6 +763,7 @@ impl System {
                     process.waiters.retain(|&t| t != tid);
                 }
             }
+            State::WaitAudit => self.audit_reader = None,
             State::WaitIrq => {
                 for object in self.objects.values_mut() {
                     if let Object::Irq(irq) = object
@@ -829,6 +868,13 @@ impl System {
             }
         }
         self.collect(object);
+        if self.init == Some(pid) {
+            match exit {
+                Exit::Code(code) => kprintln!("init exited with code {code}"),
+                Exit::Fault(fault) => kprintln!("init was stopped by fault {}", fault.number),
+            }
+            arch::shutdown(matches!(exit, Exit::Code(0)));
+        }
     }
 
     // ---- scheduling ----
@@ -863,10 +909,9 @@ impl System {
                 .any(|t| matches!(t.state, State::WaitIrq));
             if !interrupt_may_help {
                 // Nothing can run, and nothing but a thread could change
-                // that: every process has ended, or the rest wait on each
-                // other.
-                let success = (self.on_finish)(self);
-                arch::shutdown(success)
+                // that: the remaining threads wait on each other.
+                kprintln!("no thread can continue; shutting down");
+                arch::shutdown(false)
             }
             self.kernel_space.activate();
             self.current = None;
@@ -895,9 +940,22 @@ impl System {
         space.activate();
         arch::set_thread_pointer(thread.thread_pointer);
         *context = thread.context;
+        self.update_info();
         self.current = Some(tid);
         self.last_ran = tid;
     }
+}
+
+/// The values `AUDIT_READ` returns for an event.
+fn audit_values(event: AuditEvent) -> [u64; 6] {
+    [
+        event.seq,
+        event.subject.0 as u64,
+        event.kind as u64,
+        event.object.0,
+        event.detail,
+        0,
+    ]
 }
 
 /// Allocates `pages` zero-filled frames, or none at all.

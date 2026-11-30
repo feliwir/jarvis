@@ -38,8 +38,12 @@ pub enum ObjectKind {
     Irq = 5,
     /// A range of I/O ports.
     IoPorts = 6,
+    /// Authority to create interrupt capabilities for single lines.
+    IrqControl = 7,
 }
 
+pub mod boot;
+pub mod info;
 pub mod syscall;
 
 /// What a capability lets its holder do.
@@ -156,6 +160,24 @@ pub enum AuditKind {
     TaskFault = 7,
 }
 
+impl AuditKind {
+    const ALL: [Self; 8] = [
+        Self::TaskSpawn,
+        Self::TaskExit,
+        Self::IpcSend,
+        Self::IpcRecv,
+        Self::CapDerive,
+        Self::CapRevoke,
+        Self::CapDenied,
+        Self::TaskFault,
+    ];
+
+    /// The kind with this number, as the kernel reports it.
+    pub fn from_raw(raw: u64) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| *kind as u64 == raw)
+    }
+}
+
 /// One record in the kernel audit stream.
 ///
 /// The kernel emits these itself on every security-relevant operation, so a
@@ -200,6 +222,14 @@ mod tests {
         assert_eq!(CapId::from_raw(id.to_raw()), Some(id));
         assert_eq!(CapId::from_raw(syscall::NO_CAP), None);
         assert_eq!(CapId::from_raw(1 << 32), None);
+    }
+
+    #[test]
+    fn audit_kinds_round_trip() {
+        for kind in AuditKind::ALL {
+            assert_eq!(AuditKind::from_raw(kind as u64), Some(kind));
+        }
+        assert_eq!(AuditKind::from_raw(99), None);
     }
 
     #[test]

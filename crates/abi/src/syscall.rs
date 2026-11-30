@@ -108,6 +108,16 @@ pub const WAIT: u64 = 21;
 /// (at most [`NAME_MAX`] bytes of UTF-8).
 pub const SET_NAME: u64 = 22;
 
+// ---- audit ----
+
+/// Take the oldest unread event from the audit stream. Arguments: audit
+/// stream ([`Rights::OBSERVE`]), and whether to wait for an event if there
+/// is none (otherwise the call fails with [`SysError::TryAgain`]). Values:
+/// sequence number, process, kind, object, detail. A gap in the sequence
+/// numbers means events were overwritten before they were read. One
+/// thread at a time may wait.
+pub const AUDIT_READ: u64 = 26;
+
 // ---- devices ----
 
 /// Wait for an interrupt. Argument: interrupt ([`Rights::READ`]). The line
@@ -119,6 +129,15 @@ pub const PORT_IN: u64 = 24;
 /// Write an I/O port. Arguments: port range ([`Rights::WRITE`]), port,
 /// width, value.
 pub const PORT_OUT: u64 = 25;
+/// Create the interrupt capability for one line. Arguments: interrupt
+/// control ([`Rights::READ`] and [`Rights::GRANT`]), line. Value: handle with read and grant
+/// rights. A line has at most one interrupt object at a time; it is
+/// revoked with the control capability.
+pub const IRQ_CREATE: u64 = 27;
+/// Create a capability for part of a port range. Arguments: port range
+/// ([`Rights::GRANT`]), first port, number of ports. Value: handle with the
+/// source's rights, revoked with it.
+pub const PORTS_CREATE: u64 = 28;
 
 /// Longest buffer [`DEBUG_WRITE`] accepts.
 pub const DEBUG_WRITE_MAX: usize = 256;

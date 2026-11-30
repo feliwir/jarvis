@@ -1,0 +1,325 @@
+//! The first process.
+//!
+//! The kernel starts init with every capability the system begins with and
+//! shuts down when it exits. For now, init runs the boot checks: it starts
+//! the test program (`jarvis-demo`) in its different roles, hands each
+//! exactly the capabilities that role needs, and verifies how they end,
+//! what the audit stream recorded, and that all memory came back. It exits
+//! with 0 if everything held.
+#![no_std]
+#![no_main]
+
+use jarvis_user::{
+    AuditKind, BootTable, CapId, Exit, Rights, SysError, audit_read, boot, cap_derive,
+    endpoint_create, exit, irq_create, ports_create, println, spawn, system_info, wait,
+};
+
+/// The test program among the boot programs.
+const DEMO: &str = "jarvis-demo";
+const PAGE: u64 = 4096;
+
+/// Role numbers, as the test program knows them.
+mod role {
+    pub const CLIENT: u64 = 0;
+    pub const SERVER: u64 = 1;
+    pub const SPINNER: u64 = 2;
+    pub const INTRUDER: u64 = 3;
+    pub const LAUNCHER: u64 = 4;
+    pub const RTC: u64 = 6;
+    pub const QUICK: u64 = 7;
+}
+
+/// Badge on the client's endpoint capability; the server checks it.
+const CLIENT_BADGE: u64 = 7;
+/// The real-time clock's interrupt line and ports.
+const RTC_LINE: u8 = 8;
+const RTC_PORTS: (u16, u16) = (0x70, 2);
+/// Processes the launcher starts: a worker, a crasher, one using the old
+/// system-call gate, and two that exit right away.
+const LAUNCHED: usize = 5;
+const LAUNCHED_FAULTS: usize = 2;
+
+/// How a process is expected to end.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Expect {
+    Exit(u64),
+    Fault(u64),
+}
+
+/// A process init starts for the checks.
+struct Role {
+    name: &'static str,
+    /// What its entry point receives: role number and details.
+    arg: u64,
+    budget: u64,
+    /// Capabilities to copy into it, with the rights to copy them with.
+    caps: [Option<(CapId, Rights)>; 2],
+    expect: Expect,
+}
+
+struct Checks {
+    console: CapId,
+    failures: u32,
+}
+
+impl Checks {
+    fn check(&mut self, condition: bool, what: &str) {
+        if !condition {
+            let _ = println!(self.console, "FAILED: {what}");
+            self.failures += 1;
+        }
+    }
+}
+
+/// The capability named `name` in the boot table, or exit.
+fn initial(table: &BootTable, name: &str) -> (CapId, u64) {
+    match table
+        .find(name)
+        .and_then(|entry| Some((entry.cap()?, entry.size)))
+    {
+        Some(found) => found,
+        None => exit(100),
+    }
+}
+
+fn require<T>(result: Result<T, SysError>, code: u64) -> T {
+    result.unwrap_or_else(|_| exit(code))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn _start(table: u64) -> ! {
+    // SAFETY: the kernel passes init the address of its boot table.
+    let table = unsafe { jarvis_user::boot_table(table) };
+    let (console, _) = initial(table, boot::CONSOLE);
+    let _ = println!(
+        console,
+        "started with {} capabilities",
+        table.entries().len()
+    );
+    let mut checks = Checks {
+        console,
+        failures: 0,
+    };
+    run_boot_checks(table, &mut checks);
+    let verdict = if checks.failures == 0 {
+        "all checks passed"
+    } else {
+        "CHECKS FAILED"
+    };
+    let _ = println!(console, "{verdict}");
+    exit(checks.failures as u64)
+}
+
+fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
+    let console = checks.console;
+    let (image, image_size) = initial(table, DEMO);
+    let (audit, _) = initial(table, boot::AUDIT);
+    let (io_ports, _) = initial(table, boot::IO_PORTS);
+    let (irq_control, _) = initial(table, boot::IRQ_CONTROL);
+    let frames_before = system_info().free_frames;
+
+    // Wire up the roles. Each gets only what it needs.
+    let endpoint = require(endpoint_create(), 101);
+    let client_endpoint = require(
+        cap_derive(endpoint, Rights::SEND | Rights::GRANT, CLIENT_BADGE),
+        102,
+    );
+    let rtc_irq = require(irq_create(irq_control, RTC_LINE), 103);
+    let rtc_ports = require(ports_create(io_ports, RTC_PORTS.0, RTC_PORTS.1), 104);
+    // Ports the kernel keeps are out of reach even of the full range.
+    checks.check(
+        jarvis_user::port_in(io_ports, 0x3f8, 1) == Err(SysError::Denied),
+        "the kernel's console ports are reserved",
+    );
+    let lend_console = Some((console, Rights::WRITE | Rights::GRANT));
+    let image_pages = image_size.div_ceil(PAGE);
+
+    let role = |name, arg, budget, caps, expect| Role {
+        name,
+        arg,
+        budget,
+        caps,
+        expect,
+    };
+    let roles = [
+        role(
+            "client",
+            role::CLIENT,
+            64,
+            [Some((client_endpoint, Rights::SEND)), lend_console],
+            Expect::Exit(0),
+        ),
+        role(
+            "server",
+            role::SERVER,
+            64,
+            [Some((endpoint, Rights::RECV)), None],
+            Expect::Exit(0),
+        ),
+        role(
+            "spinner-a",
+            role::SPINNER,
+            64,
+            [None, None],
+            Expect::Exit(0),
+        ),
+        role(
+            "spinner-b",
+            role::SPINNER | 1 << 8,
+            64,
+            [None, None],
+            Expect::Exit(0),
+        ),
+        role(
+            "intruder",
+            role::INTRUDER,
+            64,
+            [None, None],
+            Expect::Fault(14),
+        ),
+        role(
+            "launcher",
+            role::LAUNCHER | image_pages << 8,
+            512,
+            [Some((image, Rights::READ | Rights::GRANT)), lend_console],
+            Expect::Exit(0),
+        ),
+        role(
+            "rtc",
+            role::RTC,
+            64,
+            [
+                Some((rtc_irq, Rights::READ)),
+                Some((rtc_ports, Rights::READ | Rights::WRITE)),
+            ],
+            Expect::Exit(0),
+        ),
+    ];
+    let mut started = [None; 7];
+    for (slot, role) in started.iter_mut().zip(&roles) {
+        match spawn(image, image_size, role.budget, role.arg, role.caps) {
+            Ok(process) => *slot = Some(process),
+            Err(error) => {
+                let _ = println!(console, "starting {}: {error:?}", role.name);
+                checks.failures += 1;
+            }
+        }
+    }
+    for (process, role) in started.iter().zip(&roles) {
+        let Some(process) = process else { continue };
+        let ended = match wait(*process) {
+            Ok(Exit::Code(code)) => Expect::Exit(code),
+            Ok(Exit::Fault(number)) => Expect::Fault(number),
+            Err(_) => Expect::Exit(u64::MAX),
+        };
+        match ended {
+            Expect::Exit(code) => {
+                let _ = println!(console, "{}: exit code {code}", role.name);
+            }
+            Expect::Fault(number) => {
+                let _ = println!(console, "{}: stopped, fault {number}", role.name);
+            }
+        }
+        checks.check(
+            ended == role.expect,
+            "process ended differently than expected",
+        );
+    }
+
+    let info = system_info();
+    let _ = println!(
+        console,
+        "scheduler: {} preemptions, {} idle waits, {} ticks at {} Hz",
+        info.preemptions,
+        info.idle_waits,
+        info.ticks,
+        info.tick_hz
+    );
+    checks.check(info.preemptions > 0, "the timer never preempted a thread");
+    checks.check(
+        info.idle_waits > 0,
+        "the CPU never idled while a driver waited",
+    );
+
+    check_audit(
+        audit,
+        roles.len(),
+        roles
+            .iter()
+            .filter(|r| matches!(r.expect, Expect::Fault(_)))
+            .count(),
+        checks,
+    );
+
+    // Everything the children used is back once they are gone. Init's own
+    // capabilities to them hold no memory.
+    let leaked = frames_before as i64 - system_info().free_frames as i64;
+    let _ = println!(console, "memory: {leaked} frames not returned");
+    checks.check(leaked == 0, "frames leaked");
+
+    // A blocking audit read wakes up when an event arrives.
+    let quick = require(spawn(image, image_size, 64, role::QUICK, [None, None]), 105);
+    let mut saw_exit = false;
+    while !saw_exit {
+        match audit_read(audit, true) {
+            Ok(event) => saw_exit = event.kind == AuditKind::TaskExit,
+            Err(_) => break,
+        }
+    }
+    checks.check(saw_exit, "a blocking audit read saw the next exit");
+    checks.check(wait(quick) == Ok(Exit::Code(0)), "the quick process exited");
+}
+
+/// Reads everything the audit stream holds and checks it against what the
+/// roles did.
+fn check_audit(audit: CapId, roles: usize, role_faults: usize, checks: &mut Checks) {
+    let mut counts = [0usize; 8];
+    let mut next_seq = 0;
+    let mut gaps = 0;
+    while let Ok(event) = audit_read(audit, false) {
+        if event.seq != next_seq {
+            gaps += 1;
+        }
+        next_seq = event.seq + 1;
+        counts[event.kind as usize] += 1;
+    }
+    let count = |kind: AuditKind| counts[kind as usize];
+    let _ = println!(
+        checks.console,
+        "audit: {} spawns, {} exits, {} faults, {} sends, {} receives, {} grants, {} revocations, {} refusals",
+        count(AuditKind::TaskSpawn),
+        count(AuditKind::TaskExit),
+        count(AuditKind::TaskFault),
+        count(AuditKind::IpcSend),
+        count(AuditKind::IpcRecv),
+        count(AuditKind::CapDerive),
+        count(AuditKind::CapRevoke),
+        count(AuditKind::CapDenied),
+    );
+    checks.check(gaps == 0, "no audit events were lost");
+    // Init itself, the roles, and what the launcher starts.
+    let processes = 1 + roles + LAUNCHED;
+    let faults = role_faults + LAUNCHED_FAULTS;
+    checks.check(
+        count(AuditKind::TaskSpawn) == processes,
+        "one spawn event per process",
+    );
+    checks.check(count(AuditKind::TaskFault) == faults, "faults are audited");
+    // Init is still running.
+    checks.check(
+        count(AuditKind::TaskExit) == processes - 1 - faults,
+        "exits are audited",
+    );
+    checks.check(
+        count(AuditKind::IpcSend) == count(AuditKind::IpcRecv),
+        "every message sent was received",
+    );
+    checks.check(
+        count(AuditKind::CapRevoke) >= 1,
+        "the client's revocation is audited",
+    );
+    checks.check(
+        count(AuditKind::CapDenied) >= 8,
+        "refused operations are audited",
+    );
+}

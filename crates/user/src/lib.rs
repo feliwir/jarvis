@@ -7,9 +7,11 @@
 
 use core::fmt;
 
+pub use jarvis_abi::boot::{self, BootTable};
+pub use jarvis_abi::info::{self, SystemInfo};
 pub use jarvis_abi::syscall::{self, SysError};
 use jarvis_abi::syscall::{MESSAGE_WORDS, NO_CAP};
-pub use jarvis_abi::{CapId, Rights};
+pub use jarvis_abi::{AuditEvent, AuditKind, CapId, ObjectId, ObjectKind, Rights, TaskId};
 
 /// Makes a system call: number and six arguments in, status and six values
 /// out.
@@ -288,7 +290,64 @@ pub fn wait(process: CapId) -> Result<Exit, SysError> {
     })
 }
 
+// ---- system information ----
+
+/// A snapshot of the information page the kernel keeps in every process.
+pub fn system_info() -> SystemInfo {
+    // SAFETY: the kernel maps the page read-only at this address in every
+    // process, and only ever writes whole valid values to it.
+    unsafe { (info::ADDRESS as *const SystemInfo).read_volatile() }
+}
+
+/// The table of initial capabilities, for init, whose entry point gets
+/// its address.
+///
+/// # Safety
+/// `address` must be the one the kernel passed to init.
+pub unsafe fn boot_table(address: u64) -> &'static BootTable {
+    // SAFETY: forwarded to the caller; the kernel maps the table read-only
+    // for the life of the process.
+    unsafe { &*(address as *const BootTable) }
+}
+
+// ---- audit ----
+
+/// Takes the oldest unread audit event. Without `wait`, fails with
+/// [`SysError::TryAgain`] when there is none.
+pub fn audit_read(stream: CapId, wait: bool) -> Result<AuditEvent, SysError> {
+    let [seq, subject, kind, object, detail, _] = call(
+        syscall::AUDIT_READ,
+        [stream.to_raw(), wait as u64, 0, 0, 0, 0],
+    )?;
+    let kind = AuditKind::from_raw(kind).ok_or(SysError::InvalidArgument)?;
+    Ok(AuditEvent {
+        seq,
+        subject: TaskId(subject as u32),
+        kind,
+        object: ObjectId(object),
+        detail,
+    })
+}
+
 // ---- devices ----
+
+/// Creates the capability for one interrupt line.
+pub fn irq_create(control: CapId, line: u8) -> Result<CapId, SysError> {
+    call(
+        syscall::IRQ_CREATE,
+        [control.to_raw(), line as u64, 0, 0, 0, 0],
+    )
+    .map(|v| handle(v[0]))
+}
+
+/// Creates a capability for `count` ports from `first`, out of `ports`.
+pub fn ports_create(ports: CapId, first: u16, count: u16) -> Result<CapId, SysError> {
+    call(
+        syscall::PORTS_CREATE,
+        [ports.to_raw(), first as u64, count as u64, 0, 0, 0],
+    )
+    .map(|v| handle(v[0]))
+}
 
 /// Waits for the interrupt `irq` stands for.
 pub fn irq_wait(irq: CapId) -> Result<(), SysError> {

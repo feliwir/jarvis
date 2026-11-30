@@ -51,6 +51,19 @@ fn expect<T>(result: Result<T, SysError>, code: u64) -> T {
 extern "C" fn _start(arg: u64, first: u64, second: u64) -> ! {
     let (first, second) = (CapId::from_raw(first), CapId::from_raw(second));
     let detail = arg >> 8;
+    let name = match arg & 0xff {
+        role::CLIENT => "client",
+        role::SERVER => "server",
+        role::SPINNER if detail == 0 => "spinner-a",
+        role::SPINNER => "spinner-b",
+        role::LAUNCHER => "launcher",
+        role::WORKER => "worker",
+        role::RTC => "rtc",
+        role::QUICK => "quick",
+        role::OLD_ENTRY => "old-entry",
+        _ => "intruder",
+    };
+    check(set_name(name).is_ok(), 99);
     match arg & 0xff {
         role::CLIENT => client(first, second),
         role::SERVER => server(first),
@@ -351,7 +364,6 @@ fn claim_thread_block(index: u64, value: u64) {
 
 fn worker(console: Option<CapId>) {
     let Some(console) = console else { exit(1) };
-    check(set_name("worker").is_ok(), 2);
 
     let stacks = expect(memory_create(THREADS as u64 * STACK_PAGES), 3);
     check(map(stacks, STACKS, MAP_WRITE).is_ok(), 4);
