@@ -440,7 +440,8 @@ fn check_files(table: &BootTable, image: CapId, image_size: u64, checks: &mut Ch
         Some((endpoint, Rights::SEND | Rights::RECV | Rights::GRANT)),
         Some((console, Rights::WRITE)),
     ];
-    require(spawn(fs_image, fs_size, 1024, 0, caps), 131);
+    // Room for copies of the boot programs, which are large in debug builds.
+    require(spawn(fs_image, fs_size, 16384, 0, caps), 131);
     let Ok(session) = Session::connect(endpoint, FS_AREA) else {
         exit(132)
     };
@@ -534,6 +535,23 @@ fn check_files(table: &BootTable, image: CapId, image_size: u64, checks: &mut Ch
         session.open("home/docs", DIRECTORY).is_ok(),
         "its directory landed in /home",
     );
+    install_programs(table, &session, checks);
+    // Programs now start from the file system, not only from boot images.
+    let quick = jarvis_user::fs::spawn_file(
+        &session,
+        "bin/jarvis-demo",
+        SCRATCH,
+        64,
+        role::QUICK,
+        [None, None],
+    );
+    match quick {
+        Ok(process) => checks.check(
+            wait(process) == Ok(Exit::Code(0)),
+            "a program started from /bin ran",
+        ),
+        Err(_) => checks.check(false, "start a program from /bin"),
+    }
     let _ = println!(console, "files: server, sessions and a confined child work");
     fs(session.disconnect(), "disconnect", checks);
 }
@@ -582,4 +600,44 @@ fn check_terminal(table: &BootTable, checks: &mut Checks) {
         terminal.disconnect().is_ok(),
         "disconnect from the terminal",
     );
+}
+
+/// Free address range for mapping boot programs and images while copying.
+const SCRATCH: u64 = 0x7000_0000;
+
+/// Copies every boot program into /bin, so programs can be started by
+/// path.
+fn install_programs(table: &BootTable, session: &jarvis_user::fs::Session, checks: &mut Checks) {
+    use jarvis_user::fs::{CREATE, TRUNCATE_ON_OPEN};
+    checks.check(session.mkdir("bin").is_ok(), "make /bin");
+    let mut installed = 0;
+    for entry in table
+        .entries()
+        .iter()
+        .filter(|entry| entry.kind == jarvis_user::ObjectKind::Memory)
+    {
+        let Some(image) = entry.cap() else { continue };
+        let mut path = [0u8; 4 + boot::NAME_LEN];
+        path[..4].copy_from_slice(b"bin/");
+        let name = entry.name().as_bytes();
+        path[4..4 + name.len()].copy_from_slice(name);
+        let Ok(path) = core::str::from_utf8(&path[..4 + name.len()]) else {
+            continue;
+        };
+        let copied = (|| {
+            map(image, SCRATCH, 0).ok()?;
+            // SAFETY: the image is mapped here read-only and is at least
+            // `size` bytes long.
+            let bytes =
+                unsafe { core::slice::from_raw_parts(SCRATCH as *const u8, entry.size as usize) };
+            let file = session.open(path, CREATE | TRUNCATE_ON_OPEN).ok()?;
+            let written = session.write(file, 0, bytes);
+            let _ = session.close(file);
+            written.ok()
+        })();
+        let _ = unmap(SCRATCH);
+        checks.check(copied.is_some(), "copy a boot program into /bin");
+        installed += 1;
+    }
+    let _ = println!(checks.console, "installed {installed} programs in /bin");
 }

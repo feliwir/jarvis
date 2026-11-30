@@ -78,6 +78,15 @@ fn fs_error(error: jarvis_tmpfs::Error) -> Error {
     }
 }
 
+/// A zeroed buffer, or [`Error::NoSpace`] if memory runs out: the server
+/// must keep serving others when one request is too big.
+fn buffer(len: usize) -> Result<Vec<u8>, Error> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).map_err(|_| Error::NoSpace)?;
+    bytes.resize(len, 0);
+    Ok(bytes)
+}
+
 impl Session {
     /// Copies `len` bytes from the shared area. The client may change the
     /// area at any moment, so the server only ever works on copies.
@@ -86,7 +95,7 @@ impl Session {
             .checked_add(len)
             .filter(|&end| end <= proto::AREA_SIZE)
             .ok_or(Error::BadRequest)?;
-        let mut bytes = vec![0u8; end - offset];
+        let mut bytes = buffer(end - offset)?;
         // SAFETY: the area is mapped here for the session's lifetime, and
         // the range lies within it.
         unsafe {
@@ -219,7 +228,7 @@ impl Server {
                     .ok()
                     .filter(|&len| len <= proto::AREA_SIZE)
                     .ok_or(Error::BadRequest)?;
-                let mut bytes = vec![0u8; len];
+                let mut bytes = buffer(len)?;
                 let n = fs.read(node, b, &mut bytes).map_err(fs_error)?;
                 session.put(&bytes[..n]);
                 success([n as u64, 0, 0])

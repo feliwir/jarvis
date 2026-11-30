@@ -197,3 +197,42 @@ impl Session {
         result
     }
 }
+
+/// Starts the program stored at `path`. The image is read into a memory
+/// object mapped at `scratch` (which must be free for the file's size),
+/// handed to the kernel, and released again; the new process runs from
+/// its own copy. Arguments are as for [`crate::spawn`].
+pub fn spawn_file(
+    session: &Session,
+    path: &str,
+    scratch: u64,
+    budget: u64,
+    arg: u64,
+    caps: [Option<(CapId, Rights)>; 2],
+) -> Result<CapId, Error> {
+    let file = session.open(path, 0)?;
+    let result = (|| {
+        let (kind, size) = session.stat(file)?;
+        if kind != FILE || size == 0 {
+            return Err(Error::Fs(FsError::BadRequest));
+        }
+        let memory = crate::memory_create(size.div_ceil(4096))?;
+        let loaded = (|| {
+            crate::map(memory, scratch, MAP_WRITE)?;
+            // SAFETY: the memory was just mapped here, writable, and holds
+            // at least `size` bytes.
+            let image =
+                unsafe { core::slice::from_raw_parts_mut(scratch as *mut u8, size as usize) };
+            let read = session.read(file, 0, image);
+            let _ = crate::unmap(scratch);
+            if read? != size as usize {
+                return Err(Error::Fs(FsError::BadRequest));
+            }
+            Ok(crate::spawn(memory, size, budget, arg, caps)?)
+        })();
+        let _ = crate::cap_delete(memory);
+        loaded
+    })();
+    let _ = session.close(file);
+    result
+}
