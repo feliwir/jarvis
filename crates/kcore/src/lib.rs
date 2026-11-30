@@ -4,6 +4,8 @@
 //! plain `cargo test`. The `jarvis-kernel` binary supplies the arch glue.
 #![no_std]
 
+extern crate alloc;
+
 pub mod audit;
 pub mod cspace;
 pub mod elf;
