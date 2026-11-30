@@ -24,8 +24,10 @@
 pub const SPAWN_BEGIN: u64 = 1;
 /// Data: the next piece of the start block.
 pub const SPAWN_BLOCK: u64 = 2;
-/// `[slot]`, capability: a file the child gets in that slot (a file
-/// descriptor number, or one of the `SLOT_` values).
+/// `[slot, rights]`, capability: a file the child gets in that slot (a
+/// file descriptor number, or one of the `SLOT_` values), passed on with
+/// those rights (the bits of `Rights`; 0 for send and grant, as files
+/// have).
 pub const SPAWN_FILE: u64 = 3;
 /// `[flags, memory]` ([`REPLACE`]; memory in pages, 0 for the default),
 /// capability: the program file (read access) → `[process id]`.
@@ -66,6 +68,9 @@ pub const KILL: u64 = 21;
 pub const GROW: u64 = 26;
 /// → `[parent's process id]`.
 pub const PARENT: u64 = 22;
+/// `[index]` → `[next index]`, data: [`ProcessEntry`] records from that
+/// index on. No data means no more processes.
+pub const LIST: u64 = 27;
 /// `[process id or 0 for the caller, group or 0 for its own id]`.
 pub const SET_GROUP: u64 = 23;
 /// `[process id or 0 for the caller]` → `[group]`.
@@ -86,6 +91,18 @@ pub const SLOT_SPECIAL: u64 = 1 << 32;
 pub const SLOT_ROOT: u64 = SLOT_SPECIAL;
 /// The pipe server's factory.
 pub const SLOT_PIPES: u64 = SLOT_SPECIAL + 1;
+/// The assistant (the AI daemon), for asking it.
+pub const SLOT_ASSISTANT: u64 = SLOT_SPECIAL + 2;
+/// The kernel's audit stream (observe right). Not inherited.
+pub const SLOT_AUDIT: u64 = SLOT_SPECIAL + 3;
+/// An endpoint to serve requests on, for servers started as Unix
+/// programs. Not inherited.
+pub const SLOT_SERVE: u64 = SLOT_SPECIAL + 4;
+
+/// Whether a process passes a slot on to the processes it starts.
+pub fn inherited(slot: u64) -> bool {
+    slot < SLOT_SPECIAL || matches!(slot, SLOT_ROOT | SLOT_PIPES | SLOT_ASSISTANT)
+}
 
 /// Largest start block.
 pub const BLOCK_MAX: usize = 256 * 1024;
@@ -126,6 +143,43 @@ impl Error {
             .into_iter()
             .find(|error| *error as u64 == status)
             .unwrap_or(Self::BadRequest))
+    }
+}
+
+/// One process in a [`LIST`] answer: a fixed header, then the name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessEntry {
+    pub pid: u64,
+    pub parent: u64,
+    /// Ended but not yet waited for.
+    pub ended: bool,
+    pub name_len: u8,
+}
+
+impl ProcessEntry {
+    pub const SIZE: usize = 18;
+
+    pub fn to_bytes(self) -> [u8; Self::SIZE] {
+        let mut bytes = [0; Self::SIZE];
+        bytes[..8].copy_from_slice(&self.pid.to_le_bytes());
+        bytes[8..16].copy_from_slice(&self.parent.to_le_bytes());
+        bytes[16] = self.ended as u8;
+        bytes[17] = self.name_len;
+        bytes
+    }
+
+    /// Splits the first entry off `data`: header, name, rest.
+    pub fn parse(data: &[u8]) -> Option<(Self, &[u8], &[u8])> {
+        let header = data.get(..Self::SIZE)?;
+        let entry = Self {
+            pid: u64::from_le_bytes(header[..8].try_into().ok()?),
+            parent: u64::from_le_bytes(header[8..16].try_into().ok()?),
+            ended: header[16] != 0,
+            name_len: header[17],
+        };
+        let rest = &data[Self::SIZE..];
+        let len = entry.name_len as usize;
+        Some((entry, rest.get(..len)?, &rest[len..]))
     }
 }
 

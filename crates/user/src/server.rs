@@ -15,6 +15,12 @@ pub enum Answer {
     /// No reply now: the call was saved for later, or the message was a
     /// notice that needs none.
     Later,
+    /// Like `Reply`, passing the capability with exactly `rights`.
+    ReplyWith {
+        words: [u64; 4],
+        cap: CapId,
+        rights: Rights,
+    },
 }
 
 impl Answer {
@@ -58,6 +64,11 @@ pub fn serve(
                 if let Some(cap) = cap {
                     let _ = cap_delete(cap);
                 }
+                next
+            }
+            Answer::ReplyWith { words, cap, rights } => {
+                let next = buffer.reply_recv(endpoint, words, Some((cap, rights)), 0);
+                let _ = cap_delete(cap);
                 next
             }
             Answer::Later => buffer.recv(endpoint),

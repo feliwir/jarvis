@@ -53,13 +53,14 @@ const SIGFPE: u64 = 8;
 #[derive(Default)]
 struct Startup {
     block: Vec<u8>,
-    /// Slot and file; `None` once the child has fetched it.
-    files: Vec<(u64, Option<CapId>)>,
+    /// Slot, rights to pass it on with, and the capability; `None` once
+    /// the child has fetched it.
+    files: Vec<(u64, Rights, Option<CapId>)>,
 }
 
 impl Startup {
     fn release(self) {
-        for cap in self.files.into_iter().filter_map(|(_, cap)| cap) {
+        for cap in self.files.into_iter().filter_map(|(_, _, cap)| cap) {
             let _ = cap_delete(cap);
         }
     }
@@ -86,6 +87,8 @@ struct Process {
     waiting: Option<(CapId, i64)>,
     /// Pages given beyond its start, through `GROW`.
     grown: u64,
+    /// The program's name: its first argument, without directories.
+    name: Vec<u8>,
 }
 
 impl Process {
@@ -100,6 +103,7 @@ impl Process {
             building: None,
             waiting: None,
             grown: 0,
+            name: Vec::new(),
         }
     }
 }
@@ -204,7 +208,11 @@ impl Manager {
                 if building.files.len() >= proto::FILES_MAX {
                     return Err(Error::NoSpace);
                 }
-                building.files.push((a, Some(cap)));
+                let rights = match b {
+                    0 => Rights::SEND | Rights::GRANT,
+                    bits => Rights::from_bits_truncate(bits as u32),
+                };
+                building.files.push((a, rights, Some(cap)));
                 done([0; 3])
             }
             proto::SPAWN_START => {
@@ -238,15 +246,15 @@ impl Manager {
             }
             proto::STARTUP_FILE => {
                 let startup = self.process(pid).startup.as_mut().ok_or(Error::NotFound)?;
-                let (slot, cap) = startup.files.get_mut(a as usize).ok_or(Error::NotFound)?;
+                let (slot, rights, cap) =
+                    startup.files.get_mut(a as usize).ok_or(Error::NotFound)?;
                 // The reply moves the capability: it is deleted here once
                 // sent. Its place stays, so indexes do not shift.
                 let cap = cap.take().ok_or(Error::BadRequest)?;
-                let slot = *slot;
-                Ok(Answer::Reply {
-                    words: [0, slot, 0, 0],
-                    cap: Some(cap),
-                    length: 0,
+                Ok(Answer::ReplyWith {
+                    words: [0, *slot, 0, 0],
+                    cap,
+                    rights: *rights,
                 })
             }
             proto::STARTUP_DONE => {
@@ -269,6 +277,33 @@ impl Manager {
                 done([pages, 0, 0])
             }
             proto::PARENT => done([self.process(pid).parent, 0, 0]),
+            proto::LIST => {
+                let mut length = 0;
+                let mut next = a as usize;
+                for (&id, process) in self.processes.iter().skip(a as usize) {
+                    let name = &process.name[..process.name.len().min(64)];
+                    let size = proto::ProcessEntry::SIZE + name.len();
+                    if length + size > jarvis_user::syscall::MESSAGE_DATA_MAX {
+                        break;
+                    }
+                    let entry = proto::ProcessEntry {
+                        pid: id,
+                        parent: process.parent,
+                        ended: matches!(process.state, State::Ended(..)),
+                        name_len: name.len() as u8,
+                    };
+                    let out = &mut buffer.data_mut()[length..length + size];
+                    out[..proto::ProcessEntry::SIZE].copy_from_slice(&entry.to_bytes());
+                    out[proto::ProcessEntry::SIZE..].copy_from_slice(name);
+                    length += size;
+                    next += 1;
+                }
+                Ok(Answer::Reply {
+                    words: [0, next as u64, 0, 0],
+                    cap: None,
+                    length,
+                })
+            }
             proto::SET_GROUP => {
                 let target = if a == 0 { pid } else { a };
                 let group = if b == 0 { target } else { b };
@@ -311,6 +346,16 @@ impl Manager {
             .take()
             .ok_or(Error::BadRequest)?;
         let pid = if replace { parent } else { self.next_pid };
+        let name = proto::Block::parse(&startup.block)
+            .and_then(|block| block.arguments().next())
+            .map(|first| {
+                first
+                    .rsplit(|&b| b == b'/')
+                    .next()
+                    .unwrap_or(first)
+                    .to_vec()
+            })
+            .unwrap_or_default();
         let release = |startup: Startup| {
             startup.release();
             let _ = cap_delete(program);
@@ -347,6 +392,7 @@ impl Manager {
         if replace {
             // The old program ends; the process lives on in the new one.
             let process = self.process(parent);
+            process.name = name;
             let old = process.task.replace(task);
             if let Some(old_startup) = process.startup.replace(startup) {
                 old_startup.release();
@@ -365,6 +411,7 @@ impl Manager {
         };
         let mut process = Process::new(parent, group, session);
         process.task = Some(task);
+        process.name = name;
         process.startup = Some(startup);
         self.processes.insert(pid, process);
         done([pid, 0, 0])
@@ -507,6 +554,7 @@ extern "C" fn _start(_arg: u64, endpoint: u64, console: u64) -> ! {
     manager
         .processes
         .insert(INIT, Process::new(NO_PARENT, INIT, INIT));
+    manager.process(INIT).name = b"init".to_vec();
     if let Some(console) = CapId::from_raw(console) {
         let _ = jarvis_user::println!(console, "managing processes");
     }

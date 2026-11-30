@@ -4,7 +4,8 @@
 
 use jarvis_proto::process::{self as proto, Block};
 pub use jarvis_proto::process::{
-    EXITED, Error as ProcessError, NO_HANG, SIGNALED, SLOT_PIPES, SLOT_ROOT, STARTED,
+    EXITED, Error as ProcessError, NO_HANG, SIGNALED, SLOT_ASSISTANT, SLOT_AUDIT, SLOT_PIPES,
+    SLOT_ROOT, SLOT_SERVE, STARTED,
 };
 
 use crate::file::File;
@@ -56,7 +57,23 @@ impl Manager {
         pass: Option<CapId>,
         length: usize,
     ) -> Result<Received, Error> {
-        let pass = pass.map(|cap| (cap, Rights::SEND | Rights::GRANT));
+        self.call_passing(
+            buffer,
+            op,
+            args,
+            pass.map(|cap| (cap, Rights::SEND | Rights::GRANT)),
+            length,
+        )
+    }
+
+    fn call_passing(
+        self,
+        buffer: &mut MessageBuffer,
+        op: u64,
+        args: [u64; 3],
+        pass: Option<(CapId, Rights)>,
+        length: usize,
+    ) -> Result<Received, Error> {
         let reply = buffer.call(self.cap, [op, args[0], args[1], args[2]], pass, length)?;
         ProcessError::check(reply.words[0])?;
         Ok(reply)
@@ -74,7 +91,23 @@ impl Manager {
         directory: &str,
         files: &[(u64, CapId)],
     ) -> Result<u64, Error> {
-        self.prepare(buffer, args, env, directory, files)?;
+        self.spawn_with(buffer, program, args, env, directory, files, &[])
+    }
+
+    /// [`spawn`](Self::spawn), also passing `special` capabilities with
+    /// the given rights (such as an endpoint to serve on).
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with(
+        self,
+        buffer: &mut MessageBuffer,
+        program: File,
+        args: &[&str],
+        env: &[&str],
+        directory: &str,
+        files: &[(u64, CapId)],
+        special: &[(u64, CapId, Rights)],
+    ) -> Result<u64, Error> {
+        self.prepare(buffer, args, env, directory, files, special)?;
         let reply = self.call(buffer, proto::SPAWN_START, [0; 3], Some(program.cap()), 0)?;
         Ok(reply.words[1])
     }
@@ -86,6 +119,7 @@ impl Manager {
         env: &[&str],
         directory: &str,
         files: &[(u64, CapId)],
+        special: &[(u64, CapId, Rights)],
     ) -> Result<(), Error> {
         self.call(buffer, proto::SPAWN_BEGIN, [0; 3], None, 0)?;
         // The block goes in message-sized pieces.
@@ -108,6 +142,16 @@ impl Manager {
         for &(slot, cap) in files {
             self.call(buffer, proto::SPAWN_FILE, [slot, 0, 0], Some(cap), 0)?;
         }
+        for &(slot, cap, rights) in special {
+            let pass = Some((cap, rights | Rights::GRANT));
+            self.call_passing(
+                buffer,
+                proto::SPAWN_FILE,
+                [slot, rights.bits() as u64, 0],
+                pass,
+                0,
+            )?;
+        }
         Ok(())
     }
 
@@ -122,7 +166,7 @@ impl Manager {
         directory: &str,
         files: &[(u64, CapId)],
     ) -> Error {
-        match self.prepare(buffer, args, env, directory, files) {
+        match self.prepare(buffer, args, env, directory, files, &[]) {
             Ok(()) => match self.call(
                 buffer,
                 proto::SPAWN_START,

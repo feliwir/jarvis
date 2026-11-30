@@ -49,6 +49,7 @@ mod fd;
 mod fork;
 mod ipc;
 mod kernel;
+mod native;
 pub mod process;
 mod ptrace;
 mod signal;

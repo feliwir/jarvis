@@ -44,6 +44,11 @@ pub extern "C" fn relibc_jarvis_set_start(arg: u64, manager: u64) -> usize {
     }
 }
 
+/// The process's capability to the process manager, as a raw handle.
+pub fn manager_handle() -> u64 {
+    MANAGER.load(Ordering::Relaxed)
+}
+
 pub fn pid() -> pid_t {
     PID.load(Ordering::Relaxed) as pid_t
 }
@@ -125,7 +130,7 @@ pub fn startup() -> (Vec<*mut c_char>, Vec<*mut c_char>) {
                 };
                 let _ = fd::place(entry, slot as c_int);
             }
-            _ => kernel::cap_delete(cap),
+            slot => STATE.lock().slots.push((slot, cap)),
         }
     }
     let _ = call(proto::STARTUP_DONE, [0; 3], &[], None);
@@ -225,6 +230,13 @@ fn inherited() -> (Vec<ChildFile>, String) {
                 owned: false,
             });
         }
+    }
+    for &(slot, cap) in state.slots.iter().filter(|(slot, _)| proto::inherited(*slot)) {
+        files.push(ChildFile {
+            slot,
+            cap,
+            owned: false,
+        });
     }
     (files, state.cwd.clone())
 }

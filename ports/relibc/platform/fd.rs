@@ -29,6 +29,8 @@ pub struct State {
     pub table: Vec<Option<Fd>>,
     pub root: Option<CapId>,
     pub pipes: Option<CapId>,
+    /// Other capabilities the process started with, by slot.
+    pub slots: Vec<(u64, CapId)>,
     pub cwd: String,
     pub umask: u32,
 }
@@ -37,6 +39,7 @@ pub static STATE: spin::Mutex<State> = spin::Mutex::new(State {
     table: Vec::new(),
     root: None,
     pipes: None,
+    slots: Vec::new(),
     cwd: String::new(),
     umask: 0o022,
 });
