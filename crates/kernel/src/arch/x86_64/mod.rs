@@ -1,14 +1,19 @@
 mod gdt;
 mod limine;
+pub mod paging;
 mod pic;
 mod port;
 mod trap;
 
 use core::arch::asm;
 
-use super::BootInfo;
+use super::{BootInfo, MemRegion};
 
 pub const NAME: &str = "x86_64";
+
+/// The heap's virtual range. Far from both the direct map at the bottom of
+/// the kernel half and the kernel image in the top 2 GiB.
+pub const KERNEL_HEAP_BASE: u64 = 0xffff_c000_0000_0000;
 
 const COM1: u16 = 0x3f8;
 /// QEMU `isa-debug-exit` device; absent on real hardware, where writes to it
@@ -88,16 +93,32 @@ extern "C" fn _start() -> ! {
     gdt::init();
     trap::init();
     pic::init();
-    let Some(regions) = limine::memory_map() else {
+    if !limine::supported() {
         panic!(
             "bootloader does not speak Limine base revision {}",
             limine::BASE_REVISION
         );
+    }
+    let (Some(regions), Some(direct_map_offset)) =
+        (limine::memory_map(), limine::direct_map_offset())
+    else {
+        panic!("bootloader did not provide a memory map and direct map");
     };
-    let usable = regions.iter().filter(|r| r.kind == limine::MEMMAP_USABLE);
-    let boot = BootInfo {
-        usable_bytes: usable.clone().map(|r| r.length).sum(),
-        usable_regions: usable.count(),
+
+    let mut boot = BootInfo {
+        usable: [MemRegion::default(); BootInfo::MAX_REGIONS],
+        usable_count: 0,
+        direct_map_offset,
     };
+    for region in regions.iter().filter(|r| r.kind == limine::MEMMAP_USABLE) {
+        // Regions beyond the table are left unused rather than failing boot.
+        if let Some(slot) = boot.usable.get_mut(boot.usable_count) {
+            *slot = MemRegion {
+                base: region.base,
+                length: region.length,
+            };
+            boot.usable_count += 1;
+        }
+    }
     crate::kmain(&boot)
 }

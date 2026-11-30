@@ -25,10 +25,27 @@ struct MemmapResponse {
 }
 
 #[repr(C)]
-struct MemmapRequest {
+struct HhdmResponse {
+    revision: u64,
+    offset: u64,
+}
+
+/// Layout shared by every request; only the response type differs.
+#[repr(C)]
+struct Request<Response> {
     id: [u64; 4],
     revision: u64,
-    response: *mut MemmapResponse,
+    response: *mut Response,
+}
+
+impl<Response> Request<Response> {
+    const fn new(id: [u64; 2]) -> Self {
+        Self {
+            id: [0xc7b1dd30df4c8b88, 0x0a82e883a194f07b, id[0], id[1]],
+            revision: 0,
+            response: null_mut(),
+        }
+    }
 }
 
 /// Everything the bootloader scans for, in the order the protocol wants.
@@ -37,7 +54,8 @@ struct Requests {
     start_marker: [u64; 4],
     /// The bootloader zeroes the last word if it supports the revision.
     base_revision: [u64; 3],
-    memmap: MemmapRequest,
+    memmap: Request<MemmapResponse>,
+    hhdm: Request<HhdmResponse>,
     end_marker: [u64; 2],
 }
 
@@ -58,21 +76,33 @@ static REQUESTS: BootloaderWritten = BootloaderWritten(UnsafeCell::new(Requests 
         0x181e920a7852b9d9,
     ],
     base_revision: [0xf9562b2d5c95a6c8, 0x6a7b384944536bdc, BASE_REVISION],
-    memmap: MemmapRequest {
-        id: [
-            0xc7b1dd30df4c8b88,
-            0x0a82e883a194f07b,
-            0x67cf3d9d378a806f,
-            0xe304acdfc50c3c62,
-        ],
-        revision: 0,
-        response: null_mut(),
-    },
+    memmap: Request::new([0x67cf3d9d378a806f, 0xe304acdfc50c3c62]),
+    hhdm: Request::new([0x48dcf1cb8ad2b852, 0x63984e959a98244b]),
     end_marker: [0xadc0e0531bb10d03, 0x9572709f31764c62],
 }));
 
-/// The physical memory map, or `None` if the bootloader did not honour the
-/// base revision or the request.
+/// Whether the bootloader honoured [`BASE_REVISION`]. If not, no response
+/// can be trusted.
+pub fn supported() -> bool {
+    // SAFETY: as in `memory_map`.
+    unsafe { (&raw const (*REQUESTS.0.get()).base_revision[2]).read_volatile() == 0 }
+}
+
+/// Virtual address at which the bootloader mapped physical address 0. All
+/// usable RAM is mapped from there, in order.
+pub fn direct_map_offset() -> Option<u64> {
+    // SAFETY: as in `memory_map`.
+    unsafe {
+        Some(
+            (&raw const (*REQUESTS.0.get()).hhdm.response)
+                .read_volatile()
+                .as_ref()?
+                .offset,
+        )
+    }
+}
+
+/// The physical memory map, or `None` if the bootloader did not answer.
 pub fn memory_map() -> Option<&'static [&'static MemmapEntry]> {
     let requests = REQUESTS.0.get();
     // SAFETY: the bootloader finished writing before the kernel started, and
@@ -80,9 +110,6 @@ pub fn memory_map() -> Option<&'static [&'static MemmapEntry]> {
     // in the initial values. The response and the entries it points to live in
     // bootloader-reclaimable memory, which the kernel does not reuse yet.
     unsafe {
-        if (&raw const (*requests).base_revision[2]).read_volatile() != 0 {
-            return None;
-        }
         let response = (&raw const (*requests).memmap.response)
             .read_volatile()
             .as_ref()?;
