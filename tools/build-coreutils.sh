@@ -35,6 +35,7 @@ if [ "$(git -C "$src" rev-parse HEAD)" != "$commit" ]; then
 fi
 
 unset RUSTUP_TOOLCHAIN RUSTFLAGS CARGO_TARGET_DIR CARGO_BUILD_TARGET
+echo "build-coreutils: building the coreutils" >&2
 cd "$src"
 CARGO_TARGET_X86_64_UNKNOWN_REDOX_LINKER="$root/tools/jarvis-ld.sh" \
 RUSTFLAGS="-C relocation-model=static -C target-feature=+crt-static" \

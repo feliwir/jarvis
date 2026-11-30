@@ -44,7 +44,6 @@ for program in $programs; do packages="$packages -p $program"; done
 # Unix programs: Rust `std` programs linked against relibc for Jarvis. They
 # are always release builds, which are far smaller.
 apps="hello jsh jarvis"
-echo "run-x86: building the C library and Unix programs" >&2
 "$root/tools/build-relibc.sh" >/dev/null
 apps_dir=$root/apps/target/x86_64-unknown-redox/release
 # Cargo does not see the C library change; a program older than it is

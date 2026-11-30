@@ -29,6 +29,7 @@ if [ -f "$lib/libc.a" ] && [ -z "$(find "$port" "$root/crates/abi" "$root/crates
     exit 0
 fi
 
+echo "build-relibc: building the C library" >&2
 if [ ! -d "$src/.git" ]; then
     mkdir -p "$(dirname "$src")"
     git clone --quiet "$repo" "$src"
