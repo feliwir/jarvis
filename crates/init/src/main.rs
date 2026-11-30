@@ -36,6 +36,8 @@ mod role {
     pub const SIGNALLER: u64 = 9;
     pub const PIPE_WRITER: u64 = 10;
     pub const FS_CLIENT: u64 = 11;
+    pub const MESSENGER: u64 = 12;
+    pub const BLOCKER: u64 = 13;
 }
 
 /// Badge on the client's endpoint capability; the server checks it.
@@ -219,7 +221,7 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
         let ended = match wait(*process) {
             Ok(Exit::Code(code)) => Expect::Exit(code),
             Ok(Exit::Fault(number)) => Expect::Fault(number),
-            Err(_) => Expect::Exit(u64::MAX),
+            Ok(Exit::Killed(_)) | Err(_) => Expect::Exit(u64::MAX),
         };
         match ended {
             Expect::Exit(code) => {
@@ -266,12 +268,15 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
     let _ = println!(console, "memory: {leaked} frames not returned");
     checks.check(leaked == 0, "frames leaked");
 
+    check_messages(image, image_size, checks);
     check_notifications(image, image_size, checks);
     check_pipe(image, image_size, checks);
     check_files(table, image, image_size, checks);
     check_terminal(table, checks);
 
-    // A blocking audit read wakes up when an event arrives.
+    // A blocking audit read wakes up when an event arrives. Older events
+    // are taken first, so only a new one can end the wait.
+    while audit_read(audit, false).is_ok() {}
     let quick = require(spawn(image, image_size, 64, role::QUICK, [None, None]), 105);
     let mut saw_exit = false;
     while !saw_exit {
@@ -282,6 +287,118 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
     }
     checks.check(saw_exit, "a blocking audit read saw the next exit");
     checks.check(wait(quick) == Ok(Exit::Code(0)), "the quick process exited");
+}
+
+/// Where init keeps its message buffer.
+const MESSAGE_BUFFER: u64 = 0x4800_0000;
+const MESSENGER_BADGE: u64 = 5;
+const BLOCKER_BADGE: u64 = 6;
+/// Requests of the message check, as the demo knows them.
+mod message_op {
+    pub const ECHO: u64 = 1;
+    pub const LATER: u64 = 2;
+}
+
+/// Serves two children over an endpoint that watches badges: echoes data,
+/// saves both their calls for later, answers one with a full page of data,
+/// kills the other, and expects to hear when each child's badge is gone.
+fn check_messages(image: CapId, image_size: u64, checks: &mut Checks) {
+    let mut buffer = require(jarvis_user::MessageBuffer::install(MESSAGE_BUFFER), 110);
+    let endpoint = require(jarvis_user::endpoint_create_watching(), 111);
+    let badged = |badge| {
+        require(
+            cap_derive(endpoint, Rights::SEND | Rights::GRANT, badge),
+            112,
+        )
+    };
+    let (messenger_cap, blocker_cap) = (badged(MESSENGER_BADGE), badged(BLOCKER_BADGE));
+    let start = |role, cap| {
+        let caps = [Some((cap, Rights::SEND)), None];
+        require(spawn(image, image_size, 64, role, caps), 113)
+    };
+    let messenger = start(role::MESSENGER, messenger_cap);
+    let blocker = start(role::BLOCKER, blocker_cap);
+    // Init's own copies go, so only the children hold the badges.
+    let _ = cap_delete(messenger_cap);
+    let _ = cap_delete(blocker_cap);
+
+    let mut saved = [None, None];
+    let mut echoed = false;
+    while saved.iter().any(Option::is_none) {
+        let request = require(buffer.recv(endpoint), 114);
+        let slot = match request.badge {
+            MESSENGER_BADGE => 0,
+            BLOCKER_BADGE => 1,
+            _ => exit(115),
+        };
+        match request.words[0] {
+            message_op::ECHO => {
+                let length = request.length;
+                buffer.data_mut()[..length].reverse();
+                echoed = buffer.reply([0; 4], None, length).is_ok();
+            }
+            message_op::LATER => saved[slot] = Some(require(jarvis_user::reply_save(), 116)),
+            _ => exit(117),
+        }
+    }
+    checks.check(echoed, "a reply carried data back");
+
+    let pattern = |i: usize| (i * 7 % 251) as u8;
+    for (i, byte) in buffer.data_mut().iter_mut().enumerate() {
+        *byte = pattern(i);
+    }
+    let [Some(for_messenger), Some(for_blocker)] = saved else {
+        exit(118)
+    };
+    checks.check(
+        buffer
+            .reply_to(
+                for_messenger,
+                [99, 0, 0, 0],
+                None,
+                jarvis_user::syscall::MESSAGE_DATA_MAX,
+            )
+            .is_ok(),
+        "a saved reply carried a page of data",
+    );
+    checks.check(
+        jarvis_user::kill(blocker, 77).is_ok(),
+        "a process can be killed",
+    );
+    checks.check(
+        wait(blocker) == Ok(Exit::Killed(77)),
+        "waiting sees the kill and its code",
+    );
+    checks.check(
+        jarvis_user::reply_to(for_blocker, [0; 4], None) == Err(SysError::PeerGone),
+        "answering a killed caller fails",
+    );
+    checks.check(
+        wait(messenger) == Ok(Exit::Code(0)),
+        "the messenger got its data right",
+    );
+    // Both children are gone, and with them the last copies of their
+    // badges.
+    let mut closed = [false, false];
+    for _ in 0..2 {
+        let notice = require(buffer.recv(endpoint), 119);
+        if notice.closed {
+            match notice.badge {
+                MESSENGER_BADGE => closed[0] = true,
+                BLOCKER_BADGE => closed[1] = true,
+                _ => {}
+            }
+        }
+    }
+    checks.check(
+        closed == [true, true],
+        "the endpoint reported both badges released",
+    );
+    let _ = cap_delete(endpoint);
+    let _ = println!(
+        checks.console,
+        "messages: data, saved replies, kill and released badges work"
+    );
 }
 
 /// Reads everything the audit stream holds and checks it against what the

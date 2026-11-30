@@ -4,6 +4,7 @@ mod limine;
 pub mod paging;
 mod pic;
 mod port;
+mod rtc;
 mod syscall;
 mod trap;
 
@@ -72,6 +73,11 @@ pub fn console_putc(byte: u8) {
         }
         port::outb(COM1, byte);
     }
+}
+
+/// Unix time from the hardware clock, if it can be read.
+pub fn wall_clock() -> Option<u64> {
+    rtc::now()
 }
 
 pub fn shutdown(success: bool) -> ! {

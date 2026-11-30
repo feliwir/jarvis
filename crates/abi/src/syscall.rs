@@ -12,6 +12,17 @@
 //! Capabilities are named by handles ([`CapId::to_raw`]), valid only in the
 //! process that holds them. Where a call can pass a capability along, the
 //! argument is a transfer ([`pack_transfer`]) or [`NO_CAP`].
+//!
+//! # Messages
+//!
+//! A message is four words, optionally a capability, and optionally up to
+//! [`MESSAGE_DATA_MAX`] bytes of data. The data travels between the
+//! threads' message buffers ([`SET_IPC_BUFFER`]): the kernel copies it from
+//! the sender's buffer when the message is sent and into the receiver's
+//! buffer when it is delivered. The last argument of a sending call is a
+//! message description ([`pack_message`]): the capability to pass, if any,
+//! and the length of the data. The last value of a receiving call
+//! describes what arrived the same way ([`unpack_received`]).
 
 use crate::{CapId, Rights};
 
@@ -28,22 +39,28 @@ pub const EXIT: u64 = 2;
 // ---- messages ----
 
 /// Send a message and wait until a receiver has taken it.
-/// Arguments: endpoint ([`Rights::SEND`]), four words, transfer.
+/// Arguments: endpoint ([`Rights::SEND`]), four words, message description.
 pub const SEND: u64 = 3;
 /// Wait for a message. Argument: endpoint ([`Rights::RECV`]).
-/// Values: sender's badge, four words, received capability or [`NO_CAP`].
+/// Values: sender's badge, four words, description of what arrived.
+///
+/// On an endpoint created with [`WATCH_BADGES`], a receiver also learns
+/// when the last capability carrying some badge is gone: it gets a message
+/// with that badge, zero words and the [`CLOSED`] flag, which only the
+/// kernel can set.
 ///
 /// If the thread still owes a reply to an earlier [`CALL`], that caller is
 /// released with [`SysError::PeerGone`].
 pub const RECV: u64 = 4;
-/// Send a message and wait for the receiver's [`REPLY`]. Arguments as for
-/// [`SEND`]. Values: 0, four words, received capability or [`NO_CAP`].
+/// Send a message and wait for the receiver's reply. Arguments as for
+/// [`SEND`]. Values: 0, four words, description of what arrived.
 pub const CALL: u64 = 5;
 /// Answer the last [`CALL`] this thread received, without waiting.
-/// Arguments: four words, transfer.
+/// Arguments: four words, message description.
 pub const REPLY: u64 = 6;
 /// [`REPLY`], ignoring whether that succeeded, then [`RECV`].
-/// Arguments: endpoint, four words, transfer. Values as for [`RECV`].
+/// Arguments: endpoint, four words, message description. Values as for
+/// [`RECV`].
 pub const REPLY_RECV: u64 = 7;
 
 // ---- capabilities ----
@@ -61,7 +78,8 @@ pub const CAP_DELETE: u64 = 10;
 
 // ---- objects ----
 
-/// Create an endpoint. Value: handle with send, receive and grant rights.
+/// Create an endpoint. Argument: flags ([`WATCH_BADGES`] or 0). Value:
+/// handle with send, receive and grant rights.
 pub const ENDPOINT_CREATE: u64 = 11;
 /// Create a zero-filled memory object, charged to the caller's budget.
 /// Argument: size in pages. Value: handle with read, write and grant rights.
@@ -101,8 +119,8 @@ pub const FUTEX_WAKE: u64 = 19;
 /// capabilities. Value: process handle with read and grant rights.
 pub const SPAWN: u64 = 20;
 /// Wait for a process to end. Argument: process ([`Rights::READ`]).
-/// Values: [`EXITED`] and the exit code, or [`FAULTED`] and the fault
-/// number.
+/// Values: [`EXITED`] and the exit code, [`FAULTED`] and the fault
+/// number, or [`KILLED`] and the code given to [`KILL`].
 pub const WAIT: u64 = 21;
 /// Name the calling process in kernel messages. Arguments: pointer, length
 /// (at most [`NAME_MAX`] bytes of UTF-8).
@@ -168,10 +186,44 @@ pub const MEMORY_SIZE: u64 = 33;
 /// pointer, length (at most [`DEBUG_WRITE_MAX`]).
 pub const CONSOLE_WRITE: u64 = 34;
 
+// ---- messages, continued ----
+
+/// Use a page of the caller's memory as the calling thread's message
+/// buffer. Argument: page-aligned address, or 0 for none. The page must be
+/// mapped writable when a message is sent from or delivered to it. A
+/// thread without a buffer can only send and receive messages without
+/// data.
+pub const SET_IPC_BUFFER: u64 = 35;
+/// Keep the last [`CALL`] this thread received for answering later, from
+/// any thread of the process. Value: a reply capability
+/// ([`Rights::SEND`]), used once with [`REPLY_TO`]. If it is deleted
+/// unused, the caller is released with [`SysError::PeerGone`].
+pub const REPLY_SAVE: u64 = 36;
+/// Answer a saved call. Arguments: reply capability, four words, message
+/// description. The capability is used up either way. Fails with
+/// [`SysError::PeerGone`] if the caller is gone.
+pub const REPLY_TO: u64 = 37;
+
+/// End another process. Arguments: process ([`Rights::WRITE`]), a code
+/// that [`WAIT`] reports with [`KILLED`].
+pub const KILL: u64 = 38;
+
 /// Longest buffer [`DEBUG_WRITE`] accepts.
 pub const DEBUG_WRITE_MAX: usize = 256;
 pub const NAME_MAX: usize = 16;
 pub const MESSAGE_WORDS: usize = 4;
+/// Most data bytes a message carries: one page, the size of a message
+/// buffer.
+pub const MESSAGE_DATA_MAX: usize = 4096;
+/// [`ENDPOINT_CREATE`] flag: tell receivers when a badge is no longer held
+/// by anyone.
+pub const WATCH_BADGES: u64 = 1;
+/// Received-message flag: the last capability with the message's badge
+/// is gone. Set only by the kernel.
+pub const CLOSED: u16 = 1;
+/// Received-message flag: the data did not fit the receiver's buffer (it
+/// has none) and was dropped.
+pub const TRUNCATED: u16 = 2;
 /// Register value meaning "no capability".
 pub const NO_CAP: u64 = u64::MAX;
 pub const MAP_WRITE: u64 = 1;
@@ -180,6 +232,8 @@ pub const MAP_EXECUTE: u64 = 2;
 pub const EXITED: u64 = 0;
 /// [`WAIT`] result: the kernel stopped the process.
 pub const FAULTED: u64 = 1;
+/// [`WAIT`] result: another process ended it with [`KILL`].
+pub const KILLED: u64 = 2;
 /// Status of a successful call.
 pub const OK: u64 = 0;
 
@@ -254,9 +308,89 @@ pub const fn unpack_transfer(raw: u64) -> Option<(CapId, Rights)> {
     }
 }
 
+/// Low 32 bits of a message description: no capability.
+const NO_HANDLE: u64 = u32::MAX as u64;
+
+/// Describes a message to send: the capability to pass on, reduced to the
+/// given rights, and the number of data bytes in the sender's message
+/// buffer. `None` if the length is too large.
+pub const fn pack_message(transfer: Option<(CapId, Rights)>, length: usize) -> Option<u64> {
+    if length > MESSAGE_DATA_MAX {
+        return None;
+    }
+    let low = match transfer {
+        Some((cap, rights)) => pack_transfer(cap, rights),
+        None => NO_HANDLE,
+    };
+    Some(low | (length as u64) << 48)
+}
+
+/// What a sender's message description asks for. [`NO_CAP`] means no
+/// capability and no data. `None` if the description is malformed.
+pub const fn unpack_message(raw: u64) -> Option<(Option<(CapId, Rights)>, usize)> {
+    if raw == NO_CAP {
+        return Some((None, 0));
+    }
+    let length = (raw >> 48) as usize;
+    if length > MESSAGE_DATA_MAX {
+        return None;
+    }
+    let low = raw & 0xffff_ffff_ffff;
+    if low & NO_HANDLE == NO_HANDLE {
+        return if low == NO_HANDLE {
+            Some((None, length))
+        } else {
+            None
+        };
+    }
+    match unpack_transfer(low) {
+        Some(transfer) => Some((Some(transfer), length)),
+        None => None,
+    }
+}
+
+/// How the kernel describes a delivered message: the handle of the
+/// received capability, flags ([`CLOSED`], [`TRUNCATED`]) and the number
+/// of data bytes now in the receiver's message buffer.
+pub const fn pack_received(cap: Option<CapId>, flags: u16, length: usize) -> u64 {
+    let low = match cap {
+        Some(cap) => cap.to_raw(),
+        None => NO_HANDLE,
+    };
+    low | (flags as u64) << 32 | (length as u64) << 48
+}
+
+/// The parts of a delivered message's description.
+pub const fn unpack_received(raw: u64) -> (Option<CapId>, u16, usize) {
+    let cap = match raw & NO_HANDLE {
+        NO_HANDLE => None,
+        handle => CapId::from_raw(handle),
+    };
+    (cap, (raw >> 32) as u16, (raw >> 48) as usize)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn message_descriptions_round_trip() {
+        let cap = CapId {
+            index: 7,
+            generation: 2,
+        };
+        let transfer = Some((cap, Rights::SEND | Rights::GRANT));
+        let raw = pack_message(transfer, 4096).unwrap();
+        assert_eq!(unpack_message(raw), Some((transfer, 4096)));
+        let raw = pack_message(None, 12).unwrap();
+        assert_eq!(unpack_message(raw), Some((None, 12)));
+        assert_eq!(unpack_message(NO_CAP), Some((None, 0)));
+        assert_eq!(pack_message(None, MESSAGE_DATA_MAX + 1), None);
+        assert_eq!(unpack_message(u64::MAX - 1), None);
+        let received = pack_received(Some(cap), CLOSED, 99);
+        assert_eq!(unpack_received(received), (Some(cap), CLOSED, 99));
+        assert_eq!(unpack_received(pack_received(None, 0, 0)), (None, 0, 0));
+    }
 
     #[test]
     fn transfer_round_trips() {

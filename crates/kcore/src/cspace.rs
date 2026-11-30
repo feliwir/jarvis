@@ -80,6 +80,14 @@ impl CapStore {
             .any(|slot| slot.entry.is_some_and(|e| e.cap.object == object))
     }
 
+    /// Whether any capability refers to `object` with `badge`.
+    pub fn refers_to_badge(&self, object: ObjectId, badge: u64) -> bool {
+        self.slots.iter().any(|slot| {
+            slot.entry
+                .is_some_and(|e| e.cap.object == object && e.cap.badge == badge)
+        })
+    }
+
     /// Number of capabilities `space` holds.
     pub fn count(&self, space: SpaceId) -> usize {
         self.slots
@@ -534,6 +542,22 @@ mod tests {
         assert!(!caps.refers_to(ObjectId(8)));
         caps.delete(A, root).ok().unwrap();
         assert!(!caps.refers_to(ObjectId(7)));
+    }
+
+    #[test]
+    fn tracks_badges_until_the_last_copy_is_gone() {
+        let mut caps = store();
+        let root = caps.insert_root(A, endpoint(Rights::ALL)).unwrap();
+        let badged = caps
+            .derive(A, root, Rights::SEND | Rights::GRANT, 3)
+            .unwrap();
+        let theirs = caps.grant(A, badged, Rights::SEND, B).unwrap();
+        caps.delete(A, badged).ok().unwrap();
+        assert!(caps.refers_to_badge(ObjectId(7), 3));
+        assert!(!caps.refers_to_badge(ObjectId(7), 4));
+        caps.delete(B, theirs).ok().unwrap();
+        assert!(!caps.refers_to_badge(ObjectId(7), 3));
+        assert!(caps.refers_to_badge(ObjectId(7), 0));
     }
 
     #[test]

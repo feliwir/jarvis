@@ -31,6 +31,8 @@ mod role {
     pub const SIGNALLER: u64 = 9;
     pub const PIPE_WRITER: u64 = 10;
     pub const FS_CLIENT: u64 = 11;
+    pub const MESSENGER: u64 = 12;
+    pub const BLOCKER: u64 = 13;
 }
 
 const PAGE: u64 = 4096;
@@ -67,6 +69,8 @@ extern "C" fn _start(arg: u64, first: u64, second: u64) -> ! {
         role::SIGNALLER => "signaller",
         role::PIPE_WRITER => "pipe-writer",
         role::FS_CLIENT => "fs-client",
+        role::MESSENGER => "messenger",
+        role::BLOCKER => "blocker",
         _ => "intruder",
     };
     check(set_name(name).is_ok(), 99);
@@ -80,6 +84,8 @@ extern "C" fn _start(arg: u64, first: u64, second: u64) -> ! {
         role::QUICK => {}
         role::PIPE_WRITER => pipe_writer(first, detail),
         role::FS_CLIENT => fs_client(first, second),
+        role::MESSENGER => messenger(first),
+        role::BLOCKER => blocker(first),
         role::SIGNALLER => {
             let Some(notification) = first else { exit(1) };
             check(jarvis_user::signal(notification).is_ok(), 2);
@@ -566,4 +572,57 @@ fn fs_client(connect: Option<CapId>, console: Option<CapId>) {
 
 fn expect_fs<T>(result: Result<T, jarvis_user::fs::Error>, code: u64) -> T {
     result.unwrap_or_else(|_| exit(code))
+}
+
+// ---- messenger and blocker: data in messages, saved replies, kill ----
+
+/// Where these roles keep their message buffer.
+const MESSAGE_BUFFER: u64 = 0x5000_0000;
+/// Requests init answers in its message check.
+mod message_op {
+    /// Init replies with the data reversed.
+    pub const ECHO: u64 = 1;
+    /// Init answers later, from a saved reply.
+    pub const LATER: u64 = 2;
+}
+
+/// Sends data to init, gets it back reversed, then a full page in a
+/// saved reply. Exits without cleaning up: init must learn its badge is
+/// gone.
+fn messenger(endpoint: Option<CapId>) {
+    let Some(endpoint) = endpoint else { exit(1) };
+    let mut buffer = expect(jarvis_user::MessageBuffer::install(MESSAGE_BUFFER), 2);
+    let text = b"hello, jarvis";
+    let length = expect(buffer.put(text), 3);
+    let answer = expect(
+        buffer.call(endpoint, [message_op::ECHO, 0, 0, 0], None, length),
+        4,
+    );
+    check(answer.length == text.len(), 5);
+    let mut reversed = *text;
+    reversed.reverse();
+    check(buffer.data()[..answer.length] == reversed, 6);
+
+    let answer = expect(
+        buffer.call(endpoint, [message_op::LATER, 0, 0, 0], None, 0),
+        7,
+    );
+    check(answer.words[0] == 99, 8);
+    check(answer.length == syscall::MESSAGE_DATA_MAX, 9);
+    let pattern = |i: usize| (i * 7 % 251) as u8;
+    check(
+        buffer
+            .data()
+            .iter()
+            .enumerate()
+            .all(|(i, &byte)| byte == pattern(i)),
+        10,
+    );
+}
+
+/// Calls init and waits for an answer that never comes: init kills it.
+fn blocker(endpoint: Option<CapId>) {
+    let Some(endpoint) = endpoint else { exit(1) };
+    let _ = call_endpoint(endpoint, [message_op::LATER, 0, 0, 0], None);
+    exit(2)
 }

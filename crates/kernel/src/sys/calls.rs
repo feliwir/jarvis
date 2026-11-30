@@ -27,6 +27,9 @@ enum Flow {
     Handled,
 }
 
+/// A message's capability transfer, checked, and its data.
+type Outgoing = (Option<(CapId, Rights)>, Vec<u8>);
+
 const DONE: Result<Flow, SysError> = Ok(Flow::Done([0; 6]));
 
 fn done(value: u64) -> Result<Flow, SysError> {
@@ -58,10 +61,14 @@ impl System {
                 let _ = self.reply(tid, pid, words(&args[1..5]), args[5]);
                 self.recv(tid, pid, args[0])
             }
+            sc::SET_IPC_BUFFER => self.set_ipc_buffer(tid, args[0]),
+            sc::REPLY_SAVE => self.reply_save(tid, pid),
+            sc::REPLY_TO => self.reply_to(tid, pid, args[0], words(&args[1..5]), args[5]),
+            sc::KILL => self.kill(pid, args[0], args[1]),
             sc::CAP_DERIVE => self.cap_derive(pid, args[0], args[1], args[2]),
             sc::CAP_REVOKE => self.cap_revoke(pid, args[0]),
             sc::CAP_DELETE => self.cap_delete(pid, args[0]),
-            sc::ENDPOINT_CREATE => self.endpoint_create(pid),
+            sc::ENDPOINT_CREATE => self.endpoint_create(pid, args[0]),
             sc::MEMORY_CREATE => self.memory_create(pid, args[0]),
             sc::MEMORY_SIZE => self.memory_size(pid, args[0]),
             sc::MAP => self.map_call(pid, args[0], args[1], args[2]),
@@ -160,15 +167,13 @@ impl System {
 
     fn send(&mut self, tid: Tid, pid: Pid, args: [u64; 6], call: bool) -> Result<Flow, SysError> {
         let via = self.lookup(pid, args[0], ObjectKind::Endpoint, Rights::SEND)?;
-        let transfer = match args[5] {
-            NO_CAP => None,
-            raw => Some(self.check_transfer(pid, raw)?),
-        };
+        let (transfer, data) = self.outgoing(tid, pid, args[5])?;
         let message = Message {
             endpoint: via.object,
             badge: via.badge,
             words: words(&args[1..5]),
             transfer,
+            data,
         };
         match self.endpoint(via.object).receivers.pop_front() {
             Some(receiver) => {
@@ -190,6 +195,12 @@ impl System {
     fn recv(&mut self, tid: Tid, pid: Pid, handle: u64) -> Result<Flow, SysError> {
         let via = self.lookup(pid, handle, ObjectKind::Endpoint, Rights::RECV)?;
         self.drop_pending_reply(tid);
+        let endpoint = self.endpoint(via.object);
+        if endpoint.senders.is_empty()
+            && let Some(badge) = endpoint.closed.pop_front()
+        {
+            return Ok(Flow::Done(super::closed_values(badge)));
+        }
         match self.endpoint(via.object).senders.pop_front() {
             Some(sender) => {
                 let State::Sending { message, call, .. } =
@@ -223,11 +234,12 @@ impl System {
         );
         // A capability that went away since the message was sent is not
         // delivered; the refusal is audited.
-        let handle = message.transfer.map_or(NO_CAP, |transfer| {
-            self.grant(from, transfer, to).map_or(NO_CAP, CapId::to_raw)
-        });
+        let handle = message
+            .transfer
+            .and_then(|transfer| self.grant(from, transfer, to).ok());
+        let info = self.incoming(receiver, handle, &message.data);
         let [a, b, c, d] = message.words;
-        self.wake(receiver, OK, [message.badge, a, b, c, d, handle]);
+        self.wake(receiver, OK, [message.badge, a, b, c, d, info]);
         if call {
             self.thread(receiver).reply_to = Some(sender);
             self.thread(sender).state = State::AwaitingReply;
@@ -236,31 +248,141 @@ impl System {
         self.audit(to, AuditKind::IpcRecv, message.endpoint, message.badge);
     }
 
+    /// Checks a message description from `tid` and copies the data it
+    /// names out of the thread's message buffer.
+    fn outgoing(&mut self, tid: Tid, pid: Pid, description: u64) -> Result<Outgoing, SysError> {
+        let (transfer, length) =
+            sc::unpack_message(description).ok_or(SysError::InvalidArgument)?;
+        let transfer = match transfer {
+            Some((cap, rights)) => Some(self.check_transfer(pid, sc::pack_transfer(cap, rights))?),
+            None => None,
+        };
+        let mut data = Vec::new();
+        if length > 0 {
+            let buffer = self.threads[&tid].ipc_buffer;
+            if buffer == 0 {
+                return Err(SysError::BadAddress);
+            }
+            data.try_reserve_exact(length)
+                .map_err(|_| SysError::OutOfMemory)?;
+            data.resize(length, 0);
+            self.read_user(pid, buffer, &mut data)?;
+        }
+        Ok((transfer, data))
+    }
+
+    /// Puts message data into `receiver`'s buffer and returns the
+    /// description of what arrived.
+    fn incoming(&mut self, receiver: Tid, cap: Option<CapId>, data: &[u8]) -> u64 {
+        let mut flags = 0;
+        let mut length = 0;
+        if !data.is_empty() {
+            let thread = &self.threads[&receiver];
+            let pid = thread.process;
+            match thread.ipc_buffer {
+                0 => flags |= sc::TRUNCATED,
+                buffer => match self.write_user(pid, buffer, data) {
+                    Ok(()) => length = data.len(),
+                    Err(_) => flags |= sc::TRUNCATED,
+                },
+            }
+        }
+        sc::pack_received(cap, flags, length)
+    }
+
+    /// Answers `caller` on behalf of `pid`.
+    fn answer(
+        &mut self,
+        pid: Pid,
+        caller: Tid,
+        words: [u64; 4],
+        transfer: Option<(CapId, Rights)>,
+        data: &[u8],
+    ) {
+        let to = self.threads[&caller].process;
+        let handle = transfer.and_then(|transfer| self.grant(pid, transfer, to).ok());
+        let info = self.incoming(caller, handle, data);
+        let [a, b, c, d] = words;
+        self.wake(caller, OK, [0, a, b, c, d, info]);
+        self.audit(pid, AuditKind::IpcSend, ObjectId::NONE, a);
+        self.audit(to, AuditKind::IpcRecv, ObjectId::NONE, 0);
+    }
+
     fn reply(
         &mut self,
         tid: Tid,
         pid: Pid,
         words: [u64; 4],
-        transfer: u64,
+        description: u64,
     ) -> Result<Flow, SysError> {
-        let transfer = match transfer {
-            NO_CAP => None,
-            raw => Some(self.check_transfer(pid, raw)?),
-        };
-        let caller = self
-            .thread(tid)
-            .reply_to
-            .take()
-            .ok_or(SysError::InvalidArgument)?;
-        let to = self.threads[&caller].process;
-        let handle = transfer.map_or(NO_CAP, |transfer| {
-            self.grant(pid, transfer, to).map_or(NO_CAP, CapId::to_raw)
-        });
-        let [a, b, c, d] = words;
-        self.wake(caller, OK, [0, a, b, c, d, handle]);
-        self.audit(pid, AuditKind::IpcSend, ObjectId::NONE, a);
-        self.audit(to, AuditKind::IpcRecv, ObjectId::NONE, 0);
+        if self.thread(tid).reply_to.is_none() {
+            return Err(SysError::InvalidArgument);
+        }
+        let (transfer, data) = self.outgoing(tid, pid, description)?;
+        let caller = self.thread(tid).reply_to.take().expect("checked above");
+        self.answer(pid, caller, words, transfer, &data);
         DONE
+    }
+
+    fn set_ipc_buffer(&mut self, tid: Tid, address: u64) -> Result<Flow, SysError> {
+        if !address.is_multiple_of(arch::PAGE_SIZE) || address >= arch::USER_END {
+            return Err(SysError::BadAddress);
+        }
+        self.thread(tid).ipc_buffer = address;
+        DONE
+    }
+
+    fn reply_save(&mut self, tid: Tid, pid: Pid) -> Result<Flow, SysError> {
+        let caller = self.thread(tid).reply_to.ok_or(SysError::InvalidArgument)?;
+        let object = self.add_object(Object::Reply(Some(caller)));
+        // On failure the reply object is collected, which releases the
+        // caller: the call cannot be answered.
+        self.thread(tid).reply_to = None;
+        let handle = self.insert_root(pid, object, Rights::SEND | Rights::GRANT)?;
+        done(handle.to_raw())
+    }
+
+    fn reply_to(
+        &mut self,
+        tid: Tid,
+        pid: Pid,
+        handle: u64,
+        words: [u64; 4],
+        description: u64,
+    ) -> Result<Flow, SysError> {
+        let cap = self.lookup(pid, handle, ObjectKind::Reply, Rights::SEND)?;
+        let (transfer, data) = self.outgoing(tid, pid, description)?;
+        let caller = match self.objects.get_mut(&cap.object.0) {
+            Some(Object::Reply(caller)) => caller.take(),
+            _ => unreachable!("capability kind was checked against the object"),
+        };
+        if let Some(caller) = caller {
+            self.answer(pid, caller, words, transfer, &data);
+        }
+        let id = CapId::from_raw(handle).expect("looked up above");
+        if let Ok(removed) = self.caps.delete(pid, id) {
+            self.after_removal(vec![removed]);
+        }
+        if caller.is_some() {
+            DONE
+        } else {
+            Err(SysError::PeerGone)
+        }
+    }
+
+    fn kill(&mut self, pid: Pid, handle: u64, code: u64) -> Result<Flow, SysError> {
+        let cap = self.lookup(pid, handle, ObjectKind::Task, Rights::WRITE)?;
+        let Some(&Object::Process(target)) = self.objects.get(&cap.object.0) else {
+            unreachable!("capability kind was checked against the object");
+        };
+        if self.processes[&target].exit.is_none() {
+            self.terminate(target, super::Exit::Killed(code), false);
+        }
+        if target == pid {
+            Ok(Flow::Handled)
+        } else {
+            DONE
+        }
     }
 
     // ---- capabilities ----
@@ -319,8 +441,11 @@ impl System {
 
     // ---- objects ----
 
-    fn endpoint_create(&mut self, pid: Pid) -> Result<Flow, SysError> {
-        let object = self.create_endpoint();
+    fn endpoint_create(&mut self, pid: Pid, flags: u64) -> Result<Flow, SysError> {
+        if flags & !sc::WATCH_BADGES != 0 {
+            return Err(SysError::InvalidArgument);
+        }
+        let object = self.create_endpoint(flags & sc::WATCH_BADGES != 0);
         let handle = self.insert_root(pid, object, Rights::SEND | Rights::RECV | Rights::GRANT)?;
         done(handle.to_raw())
     }
@@ -481,7 +606,7 @@ impl System {
         // to the parent.
         let child = self.finish_spawn(child, result)?;
         let object = self.processes[&child].object;
-        let handle = self.insert_root(pid, object, Rights::READ | Rights::GRANT)?;
+        let handle = self.insert_root(pid, object, Rights::READ | Rights::WRITE | Rights::GRANT)?;
         done(handle.to_raw())
     }
 

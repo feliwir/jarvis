@@ -26,7 +26,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
 use jarvis_abi::info::{self, SystemInfo};
-use jarvis_abi::syscall::{EXITED, FAULTED, NAME_MAX, OK, SysError};
+use jarvis_abi::syscall::{self as sc, EXITED, FAULTED, KILLED, NAME_MAX, OK, SysError};
 use jarvis_abi::{AuditEvent, AuditKind, CapId, Capability, ObjectId, ObjectKind, Rights, TaskId};
 use jarvis_kcore::audit::AuditRing;
 use jarvis_kcore::cspace::{CapError, CapStore, Removed};
@@ -43,12 +43,12 @@ const AUDIT_EVENTS: usize = 512;
 /// Console input kept until someone reads it.
 const CONSOLE_BACKLOG: usize = 4096;
 /// Capabilities in the whole system, and in any one process.
-const CAPS_TOTAL: usize = 8192;
-const CAPS_PER_PROCESS: usize = 256;
+const CAPS_TOTAL: usize = 16384;
+const CAPS_PER_PROCESS: usize = 1024;
 const THREADS_PER_PROCESS: u32 = 32;
 /// Bounds the page tables a process can make the kernel allocate, which
 /// are not charged to its budget.
-const MAPPINGS_PER_PROCESS: usize = 256;
+const MAPPINGS_PER_PROCESS: usize = 1024;
 
 // Locked for the duration of each trap. Uncontended: one CPU, no nesting.
 static SYSTEM: SpinLock<Option<System>> = SpinLock::new(None);
@@ -59,6 +59,8 @@ pub enum Exit {
     Code(u64),
     /// The kernel stopped the process.
     Fault(Fault),
+    /// Another process ended it, with this code.
+    Killed(u64),
 }
 
 impl Exit {
@@ -67,6 +69,7 @@ impl Exit {
         match self {
             Exit::Code(code) => [EXITED, code, 0, 0, 0, 0],
             Exit::Fault(fault) => [FAULTED, fault.number, 0, 0, 0, 0],
+            Exit::Killed(code) => [KILLED, code, 0, 0, 0, 0],
         }
     }
 }
@@ -128,6 +131,8 @@ struct Thread {
     state: State,
     /// A caller waiting for this thread's reply.
     reply_to: Option<Tid>,
+    /// Page-aligned address of the thread's message buffer, or 0.
+    ipc_buffer: u64,
 }
 
 enum State {
@@ -167,6 +172,8 @@ struct Message {
     /// the rights to copy it with. Checked when the message was sent; the
     /// copy is made on delivery.
     transfer: Option<(CapId, Rights)>,
+    /// Copied from the sender's message buffer when the message was sent.
+    data: Vec<u8>,
 }
 
 enum Object {
@@ -177,8 +184,14 @@ enum Object {
     Process(Pid),
     Irq(Irq),
     IrqControl,
-    IoPorts { base: u16, count: u32 },
+    IoPorts {
+        base: u16,
+        count: u32,
+    },
     Notification(Notification),
+    /// A saved call: the caller waiting for the answer, until it comes or
+    /// the caller goes.
+    Reply(Option<Tid>),
 }
 
 impl Object {
@@ -193,6 +206,7 @@ impl Object {
             Object::IrqControl => ObjectKind::IrqControl,
             Object::Notification(_) => ObjectKind::Notification,
             Object::IoPorts { .. } => ObjectKind::IoPorts,
+            Object::Reply(_) => ObjectKind::Reply,
         }
     }
 }
@@ -203,6 +217,10 @@ impl Object {
 struct Endpoint {
     senders: VecDeque<Tid>,
     receivers: VecDeque<Tid>,
+    /// Whether receivers learn when a badge is no longer held.
+    watch: bool,
+    /// Badges whose last capability went while no receiver was waiting.
+    closed: VecDeque<u64>,
 }
 
 struct Memory {
@@ -266,6 +284,8 @@ pub struct System {
     stats: Stats,
     /// The first process. When it ends, the system shuts down.
     init: Option<Pid>,
+    /// Unix time at tick 0, or 0 if unknown.
+    boot_time: u64,
 }
 
 /// Converts a capability-store refusal into what the caller sees.
@@ -303,6 +323,9 @@ impl System {
             next_id: 1,
             stats: Stats::default(),
             init: None,
+            boot_time: arch::wall_clock().map_or(0, |now| {
+                now.saturating_sub(crate::time::ticks() / crate::time::TICK_HZ as u64)
+            }),
         };
         system.add_object(Object::Console);
         system.add_object(Object::AuditStream);
@@ -321,6 +344,7 @@ impl System {
             free_frames: mm::free_frames() as u64,
             preemptions: self.stats.preemptions,
             idle_waits: self.stats.idle,
+            boot_time: self.boot_time,
         };
         // SAFETY: the frame belongs to the kernel and is in the direct map;
         // user code can only read it.
@@ -351,8 +375,11 @@ impl System {
         ObjectId(2)
     }
 
-    pub fn create_endpoint(&mut self) -> ObjectId {
-        self.add_object(Object::Endpoint(Endpoint::default()))
+    pub fn create_endpoint(&mut self, watch: bool) -> ObjectId {
+        self.add_object(Object::Endpoint(Endpoint {
+            watch,
+            ..Endpoint::default()
+        }))
     }
 
     /// A memory object holding a copy of `bytes`, charged to nobody.
@@ -490,8 +517,14 @@ impl System {
     }
 
     /// Cleans up after capabilities were removed: unmaps what was mapped
-    /// with them, and frees objects nothing refers to any more.
+    /// with them, tells receivers about badges nobody holds any more, and
+    /// frees objects nothing refers to any more.
     fn after_removal(&mut self, removed: Vec<Removed>) {
+        for Removed { cap, .. } in &removed {
+            if cap.kind == ObjectKind::Endpoint && cap.badge != 0 {
+                self.badge_released(cap.object, cap.badge);
+            }
+        }
         for Removed { space, id, .. } in &removed {
             while let Some(index) = self
                 .processes
@@ -503,6 +536,24 @@ impl System {
         }
         for Removed { cap, .. } in removed {
             self.collect(cap.object);
+        }
+    }
+
+    /// If no capability carries `badge` for `endpoint` any more and the
+    /// endpoint watches badges, tells a receiver, now or when one comes.
+    fn badge_released(&mut self, endpoint: ObjectId, badge: u64) {
+        if self.caps.refers_to_badge(endpoint, badge) {
+            return;
+        }
+        let Some(Object::Endpoint(queues)) = self.objects.get_mut(&endpoint.0) else {
+            return;
+        };
+        if !queues.watch || queues.closed.contains(&badge) {
+            return;
+        }
+        match queues.receivers.pop_front() {
+            Some(receiver) => self.wake(receiver, OK, closed_values(badge)),
+            None => queues.closed.push_back(badge),
         }
     }
 
@@ -555,6 +606,15 @@ impl System {
             }
             Some(Object::IoPorts { .. }) => {
                 self.objects.remove(&id.0);
+            }
+            Some(Object::Reply(_)) => {
+                let Some(Object::Reply(caller)) = self.objects.remove(&id.0) else {
+                    unreachable!()
+                };
+                // Nobody can answer the call any more.
+                if let Some(caller) = caller {
+                    self.wake(caller, SysError::PeerGone as u64, [0; 6]);
+                }
             }
             Some(Object::Notification(_)) => {
                 let Some(Object::Notification(notification)) = self.objects.remove(&id.0) else {
@@ -785,6 +845,7 @@ impl System {
             thread_pointer: 0,
             state: State::Ready,
             reply_to: None,
+            ipc_buffer: 0,
         };
         self.threads.insert(tid, thread);
         Ok(tid)
@@ -827,6 +888,13 @@ impl System {
                 for server in self.threads.values_mut() {
                     if server.reply_to == Some(tid) {
                         server.reply_to = None;
+                    }
+                }
+                for object in self.objects.values_mut() {
+                    if let Object::Reply(caller) = object
+                        && *caller == Some(tid)
+                    {
+                        *caller = None;
                     }
                 }
             }
@@ -948,6 +1016,7 @@ impl System {
                 Exit::Fault(fault) => {
                     self.audit(pid, AuditKind::TaskFault, ObjectId::NONE, fault.number)
                 }
+                Exit::Killed(code) => self.audit(pid, AuditKind::TaskExit, ObjectId::NONE, code),
             }
         }
         self.collect(object);
@@ -955,6 +1024,7 @@ impl System {
             match exit {
                 Exit::Code(code) => kprintln!("init exited with code {code}"),
                 Exit::Fault(fault) => kprintln!("init was stopped by fault {}", fault.number),
+                Exit::Killed(code) => kprintln!("init was killed with code {code}"),
             }
             arch::shutdown(matches!(exit, Exit::Code(0)));
         }
@@ -1039,6 +1109,11 @@ fn audit_values(event: AuditEvent) -> [u64; 6] {
         event.detail,
         0,
     ]
+}
+
+/// What a receiver sees when the last capability with `badge` is gone.
+fn closed_values(badge: u64) -> [u64; 6] {
+    [badge, 0, 0, 0, 0, sc::pack_received(None, sc::CLOSED, 0)]
 }
 
 /// Allocates `pages` zero-filled frames, or none at all.

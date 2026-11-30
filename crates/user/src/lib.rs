@@ -15,7 +15,7 @@ use core::fmt;
 pub use jarvis_abi::boot::{self, BootTable};
 pub use jarvis_abi::info::{self, SystemInfo};
 pub use jarvis_abi::syscall::{self, SysError};
-use jarvis_abi::syscall::{MESSAGE_WORDS, NO_CAP};
+use jarvis_abi::syscall::{MESSAGE_DATA_MAX, MESSAGE_WORDS, NO_CAP};
 pub use jarvis_abi::{AuditEvent, AuditKind, CapId, ObjectId, ObjectKind, Rights, TaskId};
 
 /// Makes a system call: number and six arguments in, status and six values
@@ -122,16 +122,166 @@ pub struct Received {
     pub badge: u64,
     pub words: [u64; MESSAGE_WORDS],
     pub cap: Option<CapId>,
+    /// Data bytes now at the start of the receiving thread's message
+    /// buffer.
+    pub length: usize,
+    /// Not a message: the kernel reports that the last capability with
+    /// this badge is gone (endpoints created with
+    /// [`syscall::WATCH_BADGES`]).
+    pub closed: bool,
+    /// The message had data, but this thread has no message buffer.
+    pub truncated: bool,
 }
 
 impl Received {
-    fn from_values([badge, a, b, c, d, cap]: [u64; 6]) -> Self {
+    fn from_values([badge, a, b, c, d, info]: [u64; 6]) -> Self {
+        let (cap, flags, length) = syscall::unpack_received(info);
         Self {
             badge,
             words: [a, b, c, d],
-            cap: CapId::from_raw(cap),
+            cap,
+            length,
+            closed: flags & syscall::CLOSED != 0,
+            truncated: flags & syscall::TRUNCATED != 0,
         }
     }
+}
+
+fn describe(pass: Option<(CapId, Rights)>, length: usize) -> Result<u64, SysError> {
+    syscall::pack_message(pass, length).ok_or(SysError::InvalidArgument)
+}
+
+/// A thread's message buffer: the page message data is sent from and
+/// received into. Each thread that exchanges data installs its own; the
+/// type cannot leave the thread.
+pub struct MessageBuffer {
+    address: u64,
+    _not_send: core::marker::PhantomData<*mut u8>,
+}
+
+impl MessageBuffer {
+    /// Maps a fresh page at `address` (page-aligned, free) and makes it the
+    /// calling thread's message buffer.
+    pub fn install(address: u64) -> Result<Self, SysError> {
+        let page = memory_create(1)?;
+        map(page, address, syscall::MAP_WRITE)?;
+        call(syscall::SET_IPC_BUFFER, [address, 0, 0, 0, 0, 0])?;
+        Ok(Self {
+            address,
+            _not_send: core::marker::PhantomData,
+        })
+    }
+
+    pub fn data(&self) -> &[u8; MESSAGE_DATA_MAX] {
+        // SAFETY: the page is mapped for as long as `self` lives (its
+        // memory capability is never deleted) and only this thread uses it.
+        unsafe { &*(self.address as *const [u8; MESSAGE_DATA_MAX]) }
+    }
+
+    pub fn data_mut(&mut self) -> &mut [u8; MESSAGE_DATA_MAX] {
+        // SAFETY: as in `data`; `&mut self` makes the access exclusive.
+        unsafe { &mut *(self.address as *mut [u8; MESSAGE_DATA_MAX]) }
+    }
+
+    /// Copies `bytes` to the start of the buffer, for a message of that
+    /// length. Fails if they do not fit.
+    pub fn put(&mut self, bytes: &[u8]) -> Result<usize, SysError> {
+        self.data_mut()
+            .get_mut(..bytes.len())
+            .ok_or(SysError::InvalidArgument)?
+            .copy_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    /// [`send`] with the first `length` bytes of the buffer as data.
+    pub fn send(
+        &mut self,
+        endpoint: CapId,
+        words: [u64; MESSAGE_WORDS],
+        pass: Option<(CapId, Rights)>,
+        length: usize,
+    ) -> Result<(), SysError> {
+        let [a, b, c, d] = words;
+        let info = describe(pass, length)?;
+        call(syscall::SEND, [endpoint.to_raw(), a, b, c, d, info]).map(drop)
+    }
+
+    /// [`recv`]; data arrives in the buffer.
+    pub fn recv(&mut self, endpoint: CapId) -> Result<Received, SysError> {
+        recv(endpoint)
+    }
+
+    /// [`call_endpoint`] with data both ways.
+    pub fn call(
+        &mut self,
+        endpoint: CapId,
+        words: [u64; MESSAGE_WORDS],
+        pass: Option<(CapId, Rights)>,
+        length: usize,
+    ) -> Result<Received, SysError> {
+        let [a, b, c, d] = words;
+        let info = describe(pass, length)?;
+        call(syscall::CALL, [endpoint.to_raw(), a, b, c, d, info]).map(Received::from_values)
+    }
+
+    /// [`reply`] with data.
+    pub fn reply(
+        &mut self,
+        words: [u64; MESSAGE_WORDS],
+        pass: Option<(CapId, Rights)>,
+        length: usize,
+    ) -> Result<(), SysError> {
+        let [a, b, c, d] = words;
+        let info = describe(pass, length)?;
+        call(syscall::REPLY, [a, b, c, d, info, 0]).map(drop)
+    }
+
+    /// [`reply_recv`] with data both ways.
+    pub fn reply_recv(
+        &mut self,
+        endpoint: CapId,
+        words: [u64; MESSAGE_WORDS],
+        pass: Option<(CapId, Rights)>,
+        length: usize,
+    ) -> Result<Received, SysError> {
+        let [a, b, c, d] = words;
+        let info = describe(pass, length)?;
+        call(syscall::REPLY_RECV, [endpoint.to_raw(), a, b, c, d, info]).map(Received::from_values)
+    }
+
+    /// [`reply_to`] with data.
+    pub fn reply_to(
+        &mut self,
+        reply: CapId,
+        words: [u64; MESSAGE_WORDS],
+        pass: Option<(CapId, Rights)>,
+        length: usize,
+    ) -> Result<(), SysError> {
+        let [a, b, c, d] = words;
+        let info = describe(pass, length)?;
+        call(syscall::REPLY_TO, [reply.to_raw(), a, b, c, d, info]).map(drop)
+    }
+}
+
+/// Keeps the call this thread just received for answering later, with
+/// [`reply_to`]. Deleting the returned capability unanswered releases the
+/// caller with [`SysError::PeerGone`].
+pub fn reply_save() -> Result<CapId, SysError> {
+    call(syscall::REPLY_SAVE, [0; 6]).map(|v| handle(v[0]))
+}
+
+/// Answers a saved call; uses up `reply`.
+pub fn reply_to(
+    reply: CapId,
+    words: [u64; MESSAGE_WORDS],
+    pass: Option<(CapId, Rights)>,
+) -> Result<(), SysError> {
+    let [a, b, c, d] = words;
+    call(
+        syscall::REPLY_TO,
+        [reply.to_raw(), a, b, c, d, transfer(pass)],
+    )
+    .map(drop)
 }
 
 /// Sends `words` over `endpoint` and waits until a receiver has taken them.
@@ -212,6 +362,16 @@ pub fn cap_delete(cap: CapId) -> Result<(), SysError> {
 }
 
 // ---- objects and memory ----
+
+/// Creates an endpoint whose receivers learn when the last capability with
+/// some badge is gone ([`Received::closed`]).
+pub fn endpoint_create_watching() -> Result<CapId, SysError> {
+    call(
+        syscall::ENDPOINT_CREATE,
+        [syscall::WATCH_BADGES, 0, 0, 0, 0, 0],
+    )
+    .map(|v| handle(v[0]))
+}
 
 pub fn endpoint_create() -> Result<CapId, SysError> {
     call(syscall::ENDPOINT_CREATE, [0; 6]).map(|v| handle(v[0]))
@@ -304,6 +464,8 @@ pub enum Exit {
     Code(u64),
     /// Stopped by the kernel, with the architecture's fault number.
     Fault(u64),
+    /// Ended by another process with [`kill`], with the code it gave.
+    Killed(u64),
 }
 
 /// Starts a program from the ELF image in `image`, giving it `budget`
@@ -326,11 +488,16 @@ pub fn spawn(
 /// Waits for a process to end.
 pub fn wait(process: CapId) -> Result<Exit, SysError> {
     let values = call(syscall::WAIT, [process.to_raw(), 0, 0, 0, 0, 0])?;
-    Ok(if values[0] == syscall::FAULTED {
-        Exit::Fault(values[1])
-    } else {
-        Exit::Code(values[1])
+    Ok(match values[0] {
+        syscall::FAULTED => Exit::Fault(values[1]),
+        syscall::KILLED => Exit::Killed(values[1]),
+        _ => Exit::Code(values[1]),
     })
+}
+
+/// Ends a process; whoever waits for it sees [`Exit::Killed`] with `code`.
+pub fn kill(process: CapId, code: u64) -> Result<(), SysError> {
+    call(syscall::KILL, [process.to_raw(), code, 0, 0, 0, 0]).map(drop)
 }
 
 // ---- notifications ----

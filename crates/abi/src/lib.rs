@@ -42,6 +42,8 @@ pub enum ObjectKind {
     IrqControl = 7,
     /// A word of bits for waking a waiter without a message.
     Notification = 8,
+    /// A saved call, answered once.
+    Reply = 9,
 }
 
 pub mod boot;

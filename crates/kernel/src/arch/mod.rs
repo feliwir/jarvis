@@ -8,6 +8,7 @@
 //!   input, signalled through [`crate::sys::on_irq`]
 //! - `shutdown(success: bool) -> !`: power off, or halt where that is impossible
 //! - `halt() -> !`: stop this CPU for good
+//! - `wall_clock() -> Option<u64>`: Unix time from the hardware clock
 //! - `start_timer(hz)`: periodic interrupt that calls [`crate::time::tick`]
 //!   and [`crate::sys::on_timer`]; other interrupts call
 //!   [`crate::sys::on_irq`]

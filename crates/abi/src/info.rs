@@ -8,7 +8,7 @@
 /// Where the page is mapped in every process.
 pub const ADDRESS: u64 = 0x0000_7fff_fff0_0000;
 /// Value of [`SystemInfo::layout`] for this definition.
-pub const LAYOUT: u32 = 1;
+pub const LAYOUT: u32 = 2;
 
 #[repr(C)]
 pub struct SystemInfo {
@@ -24,6 +24,9 @@ pub struct SystemInfo {
     pub preemptions: u64,
     /// Times the CPU had nothing to run and waited for an interrupt.
     pub idle_waits: u64,
+    /// Seconds since 1970-01-01 00:00 UTC at tick 0, from the real-time
+    /// clock; 0 if it could not be read.
+    pub boot_time: u64,
 }
 
 const _: () = assert!(size_of::<SystemInfo>() <= 4096);
