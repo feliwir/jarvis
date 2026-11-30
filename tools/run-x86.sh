@@ -11,6 +11,8 @@
 #   QEMU        qemu-system-x86_64 binary
 #   OVMF_CODE   UEFI firmware image
 #   QEMU_ARGS   extra arguments appended to the QEMU command line
+#   JARVIS_KVM  0 to emulate the CPU even where KVM is available
+#   JARVIS_MEMORY  guest memory (default 4G)
 #   JARVIS_EXTRA  more programs (paths, space-separated) to put on the boot
 #               image; init installs them in /bin like the others
 set -euo pipefail
@@ -136,9 +138,16 @@ if [ ! -f "$scratch" ]; then
     truncate -s 64M "$scratch"
 fi
 
+# Hardware virtualisation where this user may use it: the host CPU, at
+# native speed. Otherwise QEMU emulates a CPU with every feature it knows.
+accel=(-cpu max)
+if [ "${JARVIS_KVM:-1}" != 0 ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+    accel=(-enable-kvm -cpu host)
+fi
+
 echo "run-x86: booting; the checks take a little while before the shell appears" >&2
 "$qemu" \
-    -machine q35 -cpu max -m 1G \
+    -machine q35 "${accel[@]}" -m "${JARVIS_MEMORY:-4G}" \
     -drive if=pflash,format=raw,readonly=on,file="$ovmf" \
     -drive format=raw,file=fat:rw:"$esp" \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
