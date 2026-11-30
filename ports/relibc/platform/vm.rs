@@ -18,8 +18,9 @@ const BASE: u64 = 0x0000_2000_0000_0000;
 const END: u64 = 0x0000_6000_0000_0000;
 /// Pages to ask for at least when the budget runs out: 64 MiB.
 const GROW_STEP: u64 = 16384;
-/// The kernel allows this many mappings per process.
-const SLOTS: usize = 1000;
+/// The kernel allows 8192 mappings per process; a few are the program's
+/// own.
+const SLOTS: usize = 8000;
 
 #[derive(Clone, Copy)]
 struct Mapping {
@@ -91,7 +92,11 @@ pub fn map_anonymous(len: usize, fixed: Option<u64>) -> Result<u64> {
         return Err(Errno(EINVAL));
     }
     let pages = len.div_ceil(PAGE) as u64;
-    with_space(|space| {
+    // The memory first, outside the lock: asking the process manager for
+    // more budget is a message, which may itself need memory mapped (the
+    // thread's message buffer).
+    let memory = create(pages)?;
+    let mapped = with_space(|space| {
         let start = match fixed {
             Some(address) => {
                 unmap_range(space, address, pages * PAGE as u64);
@@ -104,26 +109,7 @@ pub fn map_anonymous(len: usize, fixed: Option<u64>) -> Result<u64> {
             .iter()
             .position(Option::is_none)
             .ok_or(Errno(ENOMEM))?;
-        let created = kernel::memory_create(pages).or_else(|error| {
-            // Out of budget: ask the process manager for more, with room
-            // to spare so that it is not asked for every allocation.
-            if error.0 != ENOMEM || !super::process::can_grow() {
-                return Err(error);
-            }
-            super::process::grow(pages.max(GROW_STEP))?;
-            kernel::memory_create(pages)
-        });
-        let memory = match created {
-            Ok(memory) => memory,
-            Err(error) => {
-                if fixed.is_none() {
-                    space.release(start, pages);
-                }
-                return Err(error);
-            }
-        };
         if let Err(error) = kernel::map(memory, start, true, false) {
-            kernel::cap_delete(memory);
             if fixed.is_none() {
                 space.release(start, pages);
             }
@@ -135,13 +121,42 @@ pub fn map_anonymous(len: usize, fixed: Option<u64>) -> Result<u64> {
             memory,
         });
         Ok(start)
-    })
+    });
+    if mapped.is_err() {
+        kernel::cap_delete(memory);
+    }
+    mapped
+}
+
+/// Whether this thread is asking for more memory already.
+#[thread_local]
+static GROWING: core::cell::Cell<bool> = core::cell::Cell::new(false);
+
+/// A memory object of `pages` pages; when the budget is spent, asks the
+/// process manager for more (with room to spare, so that it is not asked
+/// for every allocation) and tries again.
+fn create(pages: u64) -> Result<CapId> {
+    match kernel::memory_create(pages) {
+        Err(error) if error.0 == ENOMEM && super::process::can_grow() && !GROWING.get() => {
+            GROWING.set(true);
+            let grown = super::process::grow(pages.max(GROW_STEP));
+            GROWING.set(false);
+            grown?;
+            kernel::memory_create(pages)
+        }
+        result => result,
+    }
 }
 
 /// Removes the mappings that lie wholly within the range. Parts of a
 /// mapping stay; the memory is released with the whole mapping only.
-fn unmap_range(space: &mut Space, address: u64, len: u64) {
+/// Returns whether any mapping overlaps the range only in part.
+fn unmap_range(space: &mut Space, address: u64, len: u64) -> bool {
     let end = address.saturating_add(len);
+    let partial = space.mappings.iter().flatten().any(|m| {
+        let m_end = m.start + m.pages * PAGE as u64;
+        m.start < end && address < m_end && !(m.start >= address && m_end <= end)
+    });
     for index in 0..SLOTS {
         let Some(mapping) = space.mappings[index] else {
             continue;
@@ -154,8 +169,15 @@ fn unmap_range(space: &mut Space, address: u64, len: u64) {
             space.release(mapping.start, mapping.pages);
         }
     }
+    partial
 }
 
-pub fn unmap(address: u64, len: usize) {
-    with_space(|space| unmap_range(space, address, len.div_ceil(PAGE) as u64 * PAGE as u64));
+/// Unmaps the mappings within the range. Fails if the range covers a
+/// mapping only in part, which cannot be given back: the caller (the
+/// allocator trimming a segment) then knows the memory is still there and
+/// keeps using it, instead of losing it.
+pub fn unmap(address: u64, len: usize) -> Result<()> {
+    let partial =
+        with_space(|space| unmap_range(space, address, len.div_ceil(PAGE) as u64 * PAGE as u64));
+    if partial { Err(Errno(EINVAL)) } else { Ok(()) }
 }

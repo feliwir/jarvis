@@ -690,8 +690,7 @@ impl Pal for Sys {
     }
 
     unsafe fn munmap(addr: *mut c_void, len: usize) -> Result<()> {
-        vm::unmap(addr as u64, len);
-        Ok(())
+        vm::unmap(addr as u64, len)
     }
 
     fn nanosleep(rqtp: &timespec, rmtp: Option<Out<timespec>>) -> Result<()> {
