@@ -6,6 +6,7 @@
 //! remembers what it was derived from, so revoking a capability reaches
 //! every copy made of it, wherever those copies ended up.
 
+use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -45,6 +46,11 @@ struct Entry {
     /// Slot this capability was derived from. Always a live slot: removing
     /// a capability either removes or re-parents its children.
     parent: Option<u16>,
+    /// The capabilities derived from this one, as a list through
+    /// `next_sibling` and `prev_sibling`.
+    first_child: Option<u16>,
+    next_sibling: Option<u16>,
+    prev_sibling: Option<u16>,
 }
 
 /// A capability that was just removed, as reported to the caller.
@@ -55,9 +61,33 @@ pub struct Removed {
 }
 
 /// `capacity` capabilities in total, at most `per_space` in any one space.
+///
+/// Every operation costs in proportion to what it touches, not to the size
+/// of the store: free slots are kept on a list, each capability knows the
+/// ones derived from it, and the questions the kernel asks often (how many
+/// a space holds, whether anything still refers to an object, with a
+/// badge, or with the right to receive) are kept counted.
 pub struct CapStore {
     slots: Vec<Slot>,
+    /// Free slots, the next to use last.
+    free: Vec<u16>,
     per_space: usize,
+    spaces: BTreeMap<SpaceId, usize>,
+    objects: BTreeMap<u64, usize>,
+    badges: BTreeMap<(u64, u64), usize>,
+    receivers: BTreeMap<u64, usize>,
+}
+
+/// Adds `delta` (+1 or -1) to the count under `key`, dropping zeros.
+fn adjust<K: Ord>(counts: &mut BTreeMap<K, usize>, key: K, add: bool) {
+    if add {
+        *counts.entry(key).or_insert(0) += 1;
+    } else if let Some(count) = counts.get_mut(&key) {
+        *count -= 1;
+        if *count == 0 {
+            counts.remove(&key);
+        }
+    }
 }
 
 impl CapStore {
@@ -69,27 +99,32 @@ impl CapStore {
         };
         Self {
             slots: vec![empty; capacity],
+            free: (0..capacity as u16).rev().collect(),
             per_space,
+            spaces: BTreeMap::new(),
+            objects: BTreeMap::new(),
+            badges: BTreeMap::new(),
+            receivers: BTreeMap::new(),
         }
     }
 
     /// Whether any capability refers to `object`.
     pub fn refers_to(&self, object: ObjectId) -> bool {
-        self.slots
-            .iter()
-            .any(|slot| slot.entry.is_some_and(|e| e.cap.object == object))
+        self.objects.contains_key(&object.0)
     }
 
     /// Whether any capability refers to `object` with `badge`.
     pub fn refers_to_badge(&self, object: ObjectId, badge: u64) -> bool {
-        self.slots.iter().any(|slot| {
-            slot.entry
-                .is_some_and(|e| e.cap.object == object && e.cap.badge == badge)
-        })
+        self.badges.contains_key(&(object.0, badge))
     }
 
-    /// Whether any capability to `object` carries all of `rights`.
+    /// Whether any capability to `object` carries all of `rights`. Counted
+    /// for the right to receive alone, which the kernel asks about; other
+    /// rights cost a look at every slot.
     pub fn refers_with_rights(&self, object: ObjectId, rights: Rights) -> bool {
+        if rights == Rights::RECV {
+            return self.receivers.contains_key(&object.0);
+        }
         self.slots.iter().any(|slot| {
             slot.entry
                 .is_some_and(|e| e.cap.object == object && e.cap.rights.contains(rights))
@@ -98,20 +133,13 @@ impl CapStore {
 
     /// Number of capabilities `space` holds.
     pub fn count(&self, space: SpaceId) -> usize {
-        self.slots
-            .iter()
-            .filter(|slot| slot.entry.is_some_and(|e| e.owner == space))
-            .count()
+        self.spaces.get(&space).copied().unwrap_or(0)
     }
 
     /// Installs a capability with no parent. Only the kernel does this,
     /// when it creates an object.
     pub fn insert_root(&mut self, space: SpaceId, cap: Capability) -> Result<CapId, CapError> {
-        self.insert(Entry {
-            cap,
-            owner: space,
-            parent: None,
-        })
+        self.insert(cap, space, None)
     }
 
     pub fn get(&self, space: SpaceId, id: CapId) -> Result<&Capability, CapError> {
@@ -152,15 +180,15 @@ impl CapStore {
             (kept, asked) if asked == kept => kept,
             _ => return Err(CapError::BadgeLocked),
         };
-        self.insert(Entry {
-            cap: Capability {
+        self.insert(
+            Capability {
                 rights,
                 badge,
                 ..cap
             },
-            owner: space,
-            parent: Some(source.index),
-        })
+            space,
+            Some(source.index),
+        )
     }
 
     /// Creates a copy of `source` in space `to`, with equal or fewer rights.
@@ -173,11 +201,7 @@ impl CapStore {
         to: SpaceId,
     ) -> Result<CapId, CapError> {
         let cap = self.derivable(space, source, rights)?;
-        self.insert(Entry {
-            cap: Capability { rights, ..cap },
-            owner: to,
-            parent: Some(source.index),
-        })
+        self.insert(Capability { rights, ..cap }, to, Some(source.index))
     }
 
     /// Creates a capability in the same space for a different object that
@@ -192,16 +216,16 @@ impl CapStore {
         rights: Rights,
     ) -> Result<CapId, CapError> {
         self.derivable(space, source, rights)?;
-        self.insert(Entry {
-            cap: Capability {
+        self.insert(
+            Capability {
                 object,
                 kind,
                 rights,
                 badge: 0,
             },
-            owner: space,
-            parent: Some(source.index),
-        })
+            space,
+            Some(source.index),
+        )
     }
 
     /// Removes everything derived from `id`, in every space. `id` itself
@@ -212,18 +236,20 @@ impl CapStore {
         id: CapId,
         mut removed: impl FnMut(Removed),
     ) -> Result<usize, CapError> {
-        self.entry(space, id)?;
-        // Mark first, then clear: clearing while walking would cut the
-        // parent chains the walk depends on.
-        let doomed: Vec<bool> = (0..self.slots.len())
-            .map(|index| self.descends_from(index, id.index))
-            .collect();
-        let mut count = 0;
-        for index in (0..self.slots.len()).filter(|&index| doomed[index]) {
-            removed(self.clear(index));
-            count += 1;
+        let first = self.entry(space, id)?.first_child;
+        // Every descendant, parents before their children...
+        let mut doomed = Vec::new();
+        let mut next = first;
+        while let Some(index) = next {
+            doomed.push(index);
+            let entry = self.live(index);
+            next = entry.first_child.or_else(|| self.next_up(index, id.index));
         }
-        Ok(count)
+        // ...cleared children first, so each is a leaf when it goes.
+        for &index in doomed.iter().rev() {
+            removed(self.clear(index as usize));
+        }
+        Ok(doomed.len())
     }
 
     /// Removes `id` alone. Capabilities derived from it stay and now count
@@ -236,6 +262,9 @@ impl CapStore {
     /// Removes every capability `space` holds, as [`delete`](Self::delete)
     /// does. Calls `removed` for each.
     pub fn delete_space(&mut self, space: SpaceId, mut removed: impl FnMut(Removed)) {
+        if self.count(space) == 0 {
+            return;
+        }
         for index in 0..self.slots.len() {
             if self.slots[index].entry.is_some_and(|e| e.owner == space) {
                 removed(self.delete_slot(index));
@@ -248,6 +277,35 @@ impl CapStore {
         match &slot.entry {
             Some(entry) if slot.generation == id.generation && entry.owner == space => Ok(entry),
             _ => Err(CapError::Stale),
+        }
+    }
+
+    fn live(&self, index: u16) -> &Entry {
+        self.slots[index as usize]
+            .entry
+            .as_ref()
+            .expect("a linked slot is live")
+    }
+
+    fn live_mut(&mut self, index: u16) -> &mut Entry {
+        self.slots[index as usize]
+            .entry
+            .as_mut()
+            .expect("a linked slot is live")
+    }
+
+    /// In a walk of the descendants of `top`: the next one after `index`
+    /// and its descendants. `None` once the walk is back at `top`.
+    fn next_up(&self, mut index: u16, top: u16) -> Option<u16> {
+        loop {
+            let entry = self.live(index);
+            if let Some(sibling) = entry.next_sibling {
+                return Some(sibling);
+            }
+            match entry.parent {
+                Some(parent) if parent != top => index = parent,
+                _ => return None,
+            }
         }
     }
 
@@ -268,52 +326,97 @@ impl CapStore {
         Ok(cap)
     }
 
-    fn insert(&mut self, entry: Entry) -> Result<CapId, CapError> {
-        if self.count(entry.owner) >= self.per_space {
+    /// Keeps the counts in step with `cap` (held by `owner`) appearing or
+    /// going away.
+    fn account(&mut self, cap: &Capability, owner: SpaceId, add: bool) {
+        adjust(&mut self.spaces, owner, add);
+        adjust(&mut self.objects, cap.object.0, add);
+        adjust(&mut self.badges, (cap.object.0, cap.badge), add);
+        if cap.rights.contains(Rights::RECV) {
+            adjust(&mut self.receivers, cap.object.0, add);
+        }
+    }
+
+    fn insert(
+        &mut self,
+        cap: Capability,
+        owner: SpaceId,
+        parent: Option<u16>,
+    ) -> Result<CapId, CapError> {
+        if self.count(owner) >= self.per_space {
             return Err(CapError::QuotaExceeded);
         }
-        let index = self
-            .slots
-            .iter()
-            .position(|s| s.entry.is_none())
-            .ok_or(CapError::NoSlot)?;
-        let slot = &mut self.slots[index];
-        slot.entry = Some(entry);
+        let index = self.free.pop().ok_or(CapError::NoSlot)?;
+        self.slots[index as usize].entry = Some(Entry {
+            cap,
+            owner,
+            parent: None,
+            first_child: None,
+            next_sibling: None,
+            prev_sibling: None,
+        });
+        self.attach(index, parent);
+        self.account(&cap, owner, true);
         Ok(CapId {
-            index: index as u16,
-            generation: slot.generation,
+            index,
+            generation: self.slots[index as usize].generation,
         })
     }
 
-    /// Whether the capability in slot `index` was derived, in any number of
-    /// steps, from the one in slot `ancestor`.
-    fn descends_from(&self, index: usize, ancestor: u16) -> bool {
-        let mut parent = self.slots[index].entry.and_then(|e| e.parent);
-        // The tree has no cycles, so the walk ends within `len` steps.
-        for _ in 0..self.slots.len() {
-            match parent {
-                Some(p) if p == ancestor => return true,
-                Some(p) => parent = self.slots[p as usize].entry.and_then(|e| e.parent),
-                None => return false,
+    /// Makes `index` the first child of `parent`, or a root.
+    fn attach(&mut self, index: u16, parent: Option<u16>) {
+        let next = parent.and_then(|p| self.live(p).first_child);
+        let entry = self.live_mut(index);
+        entry.parent = parent;
+        entry.prev_sibling = None;
+        entry.next_sibling = next;
+        if let Some(next) = next {
+            self.live_mut(next).prev_sibling = Some(index);
+        }
+        if let Some(parent) = parent {
+            self.live_mut(parent).first_child = Some(index);
+        }
+    }
+
+    /// Takes `index` out of its parent's list of children.
+    fn detach(&mut self, index: u16) {
+        let Entry {
+            parent,
+            prev_sibling,
+            next_sibling,
+            ..
+        } = *self.live(index);
+        match prev_sibling {
+            Some(prev) => self.live_mut(prev).next_sibling = next_sibling,
+            None => {
+                if let Some(parent) = parent {
+                    self.live_mut(parent).first_child = next_sibling;
+                }
             }
         }
-        false
+        if let Some(next) = next_sibling {
+            self.live_mut(next).prev_sibling = prev_sibling;
+        }
+        let entry = self.live_mut(index);
+        entry.parent = None;
+        entry.prev_sibling = None;
+        entry.next_sibling = None;
     }
 
     fn delete_slot(&mut self, index: usize) -> Removed {
-        let parent = self.slots[index].entry.and_then(|e| e.parent);
-        for slot in &mut self.slots {
-            if let Some(entry) = &mut slot.entry
-                && entry.parent == Some(index as u16)
-            {
-                entry.parent = parent;
-            }
+        let parent = self.live(index as u16).parent;
+        // Its children move up to its parent.
+        while let Some(child) = self.live(index as u16).first_child {
+            self.detach(child);
+            self.attach(child, parent);
         }
         self.clear(index)
     }
 
-    /// Empties a live slot and reports what was in it.
+    /// Empties a live slot that has no children and reports what was in it.
     fn clear(&mut self, index: usize) -> Removed {
+        debug_assert!(self.live(index as u16).first_child.is_none());
+        self.detach(index as u16);
         let slot = &mut self.slots[index];
         let entry = slot.entry.take().expect("clearing a live slot");
         let id = CapId {
@@ -321,6 +424,8 @@ impl CapStore {
             generation: slot.generation,
         };
         slot.generation = slot.generation.wrapping_add(1);
+        self.free.push(index as u16);
+        self.account(&entry.cap, entry.owner, false);
         Removed {
             space: entry.owner,
             id,
@@ -605,5 +710,95 @@ mod tests {
             ),
             Err(CapError::Stale)
         );
+    }
+
+    /// Thousands of random operations; after each, the counted answers
+    /// match a look at every slot, and the tree is consistent.
+    #[test]
+    fn counts_and_tree_stay_in_step() {
+        let mut caps = CapStore::new(64, 40);
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut random = |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        let mut live: std::vec::Vec<(SpaceId, CapId)> = std::vec::Vec::new();
+        for _ in 0..20_000 {
+            match random(6) {
+                0 | 1 if live.len() < 60 => {
+                    let space = random(3) as SpaceId + 1;
+                    let cap = Capability {
+                        object: ObjectId(random(4)),
+                        kind: ObjectKind::Endpoint,
+                        rights: if random(2) == 0 { Rights::ALL } else { Rights::SEND | Rights::GRANT },
+                        badge: random(3),
+                    };
+                    if let Ok(id) = caps.insert_root(space, cap) {
+                        live.push((space, id));
+                    }
+                }
+                2 if !live.is_empty() => {
+                    let (space, id) = live[random(live.len() as u64) as usize];
+                    let rights = if random(2) == 0 { Rights::SEND | Rights::GRANT } else { Rights::ALL };
+                    let to = random(3) as SpaceId + 1;
+                    let made = if random(2) == 0 {
+                        caps.derive(space, id, rights, 0).map(|c| (space, c))
+                    } else {
+                        caps.grant(space, id, rights, to).map(|c| (to, c))
+                    };
+                    if let Ok(made) = made {
+                        live.push(made);
+                    }
+                }
+                3 if !live.is_empty() => {
+                    let index = random(live.len() as u64) as usize;
+                    let (space, id) = live.swap_remove(index);
+                    assert!(caps.delete(space, id).is_ok());
+                }
+                4 if !live.is_empty() => {
+                    let (space, id) = live[random(live.len() as u64) as usize];
+                    caps.revoke(space, id, |_| {}).unwrap();
+                    live.retain(|&(s, c)| caps.get(s, c).is_ok());
+                }
+                _ => {}
+            }
+            for object in 0..4 {
+                let object = ObjectId(object);
+                let scan = |test: &dyn Fn(&Entry) -> bool| {
+                    caps.slots.iter().any(|slot| slot.entry.as_ref().is_some_and(|e| test(e)))
+                };
+                assert_eq!(caps.refers_to(object), scan(&|e| e.cap.object == object));
+                for badge in 0..3 {
+                    assert_eq!(
+                        caps.refers_to_badge(object, badge),
+                        scan(&|e| e.cap.object == object && e.cap.badge == badge)
+                    );
+                }
+                assert_eq!(
+                    caps.refers_with_rights(object, Rights::RECV),
+                    scan(&|e| e.cap.object == object && e.cap.rights.contains(Rights::RECV))
+                );
+            }
+            for space in 1..4 {
+                let held = caps.slots.iter().filter(|s| s.entry.is_some_and(|e| e.owner == space)).count();
+                assert_eq!(caps.count(space), held);
+            }
+            assert_eq!(caps.slots.iter().filter(|s| s.entry.is_none()).count(), caps.free.len());
+            // Every live capability is in its parent's list of children.
+            for (index, slot) in caps.slots.iter().enumerate() {
+                let Some(entry) = slot.entry else { continue };
+                if let Some(parent) = entry.parent {
+                    let mut child = caps.live(parent).first_child;
+                    let mut found = false;
+                    while let Some(c) = child {
+                        found |= c as usize == index;
+                        child = caps.live(c).next_sibling;
+                    }
+                    assert!(found, "slot {index} missing from its parent's children");
+                }
+            }
+        }
     }
 }
