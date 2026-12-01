@@ -154,11 +154,13 @@ jobs:
           kani-version: 0.68.0
           args: -p jarvis-abi -p jarvis-kcore --output-format terse --sarif kani.sarif
       - name: Upload the results to code scanning
-        # Needs code scanning, which a private repository only has with
-        # GitHub Code Security; without it this step fails and is passed
-        # over. The job's result is that of the proofs above either way.
-        if: always() && hashFiles('kani.sarif') != ''
-        continue-on-error: true
+        # Needs code scanning, which a public repository has and a private
+        # one only with GitHub Code Security: for that case, set the
+        # repository variable CODE_SCANNING to true. The job's result is
+        # that of the proofs above either way.
+        if: >-
+          always() && hashFiles('kani.sarif') != '' &&
+          (!github.event.repository.private || vars.CODE_SCANNING == 'true')
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: kani.sarif
