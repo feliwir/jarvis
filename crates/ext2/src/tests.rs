@@ -60,7 +60,11 @@ fn image(block_size: u32, fill: impl FnOnce(&std::path::Path)) -> Option<Vec<u8>
 /// Runs `e2fsck` over the image; returns its complaints, if any.
 fn fsck(bytes: &[u8]) -> Option<String> {
     let e2fsck = tool("e2fsck")?;
-    let file = std::env::temp_dir().join(format!("jarvis-ext2-check-{}", std::process::id()));
+    // Unique per call: tests run in parallel.
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file =
+        std::env::temp_dir().join(format!("jarvis-ext2-check-{}-{call}", std::process::id()));
     std::fs::write(&file, bytes).unwrap();
     let output = Command::new(e2fsck)
         .args(["-f", "-n"])
@@ -203,6 +207,41 @@ fn writes_that_e2fsck_accepts() {
         assert_eq!(inodes, free_inodes + 1);
         assert!(blocks >= free_blocks);
     }
+}
+
+#[test]
+fn owners_are_where_linux_keeps_them() {
+    let Some(bytes) = image(1024, |dir| {
+        std::fs::write(dir.join("owned"), "x").unwrap();
+    }) else {
+        return;
+    };
+    let mut fs = Ext2::open(bytes).unwrap();
+    let file = path(&mut fs, "/owned");
+    // Above 65535, so the high halves count too.
+    fs.set_owner(file, Some(70_001), Some(100)).unwrap();
+    let stat = fs.stat(file).unwrap();
+    assert_eq!((stat.uid, stat.gid), (70_001, 100));
+    fs.set_owner(file, None, Some(200)).unwrap();
+    assert_eq!(fs.stat(file).unwrap().uid, 70_001);
+    if let Some(complaints) = fsck(fs.device()) {
+        panic!("e2fsck:\n{complaints}");
+    }
+    // Linux's own tools read the same owner.
+    let Some(debugfs) = tool("debugfs") else {
+        return;
+    };
+    let image = std::env::temp_dir().join(format!("jarvis-ext2-owners-{}", std::process::id()));
+    std::fs::write(&image, fs.device()).unwrap();
+    let output = Command::new(debugfs)
+        .args(["-R", "stat /owned"])
+        .arg(&image)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&image);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("User: 70001"), "{text}");
+    assert!(text.contains("Group:   200"), "{text}");
 }
 
 #[test]

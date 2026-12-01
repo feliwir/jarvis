@@ -18,7 +18,9 @@ use alloc::vec::Vec;
 
 use jarvis_ext2::{Error as FsError, Ext2, Inode, Kind as NodeKind, ROOT};
 use jarvis_proto::block;
-use jarvis_proto::file::{self as proto, DirEntry, Error, Kind, Stat};
+use jarvis_proto::file::{
+    self as proto, Credentials, DirEntry, Error, Kind, MAY_EXECUTE, MAY_READ, MAY_WRITE, Stat,
+};
 use jarvis_user::file::File;
 use jarvis_user::server::{Answer, serve};
 use jarvis_user::shared::SharedBuffers;
@@ -196,6 +198,8 @@ struct Open {
     inode: Inode,
     position: u64,
     flags: u64,
+    /// The user it was opened as; what is opened through it is too.
+    credentials: Credentials,
 }
 
 struct Server {
@@ -254,20 +258,94 @@ fn components(path: &str) -> Result<Vec<&str>, Error> {
 }
 
 impl Server {
-    fn walk(&mut self, base: Inode, parts: &[&str]) -> Result<Inode, Error> {
+    /// Follows `parts` from `base` as `credentials`: each directory passed
+    /// through must allow searching.
+    fn walk(
+        &mut self,
+        credentials: &Credentials,
+        base: Inode,
+        parts: &[&str],
+    ) -> Result<Inode, Error> {
         let mut current = base;
         for part in parts {
+            self.check(credentials, current, MAY_EXECUTE)?;
             current = self.fs.lookup(current, part.as_bytes()).map_err(fs_error)?;
         }
         Ok(current)
     }
 
     /// The directory holding a path's last component, and that name.
-    fn parent<'p>(&mut self, base: Inode, path: &'p str) -> Result<(Inode, &'p str), Error> {
+    fn parent<'p>(
+        &mut self,
+        credentials: &Credentials,
+        base: Inode,
+        path: &'p str,
+    ) -> Result<(Inode, &'p str), Error> {
         let parts = components(path)?;
         let (&name, ancestors) = parts.split_last().ok_or(Error::InvalidPath)?;
-        let directory = self.walk(base, ancestors)?;
+        let directory = self.walk(credentials, base, ancestors)?;
         Ok((directory, name))
+    }
+
+    /// Like [`parent`](Self::parent), for a change: the directory must
+    /// allow `credentials` to write and search it.
+    fn parent_for_change<'p>(
+        &mut self,
+        credentials: &Credentials,
+        base: Inode,
+        path: &'p str,
+    ) -> Result<(Inode, &'p str), Error> {
+        let (directory, name) = self.parent(credentials, base, path)?;
+        self.check(credentials, directory, MAY_WRITE | MAY_EXECUTE)?;
+        Ok((directory, name))
+    }
+
+    /// Whether `credentials` may access `inode` for `want` (`MAY_READ`, ...).
+    fn check(&mut self, credentials: &Credentials, inode: Inode, want: u32) -> Result<(), Error> {
+        let stat = self.fs.stat(inode).map_err(fs_error)?;
+        if credentials.may(stat.uid, stat.gid, stat.mode, want) {
+            Ok(())
+        } else {
+            Err(Error::AccessDenied)
+        }
+    }
+
+    /// Only the owner and root may change an inode's bits and times.
+    fn check_owner(&mut self, credentials: &Credentials, inode: Inode) -> Result<(), Error> {
+        let owner = self.fs.stat(inode).map_err(fs_error)?.uid;
+        if credentials.is_root() || owner == credentials.uid {
+            Ok(())
+        } else {
+            Err(Error::NotOwner)
+        }
+    }
+
+    /// Whether `credentials` may remove (or rename) the entry `name` of
+    /// `directory`: the sticky bit protects other users' entries.
+    fn check_remove(
+        &mut self,
+        credentials: &Credentials,
+        directory: Inode,
+        name: &str,
+    ) -> Result<(), Error> {
+        let entry = self
+            .fs
+            .lookup(directory, name.as_bytes())
+            .map_err(fs_error)?;
+        let entry_owner = self.fs.stat(entry).map_err(fs_error)?.uid;
+        let dir = self.fs.stat(directory).map_err(fs_error)?;
+        if credentials.may_remove(dir.uid, dir.mode, entry_owner) {
+            Ok(())
+        } else {
+            Err(Error::NotOwner)
+        }
+    }
+
+    /// Gives what `credentials` just made to that user.
+    fn give(&mut self, credentials: &Credentials, inode: Inode) -> Result<(), Error> {
+        self.fs
+            .set_owner(inode, Some(credentials.uid), Some(credentials.gid))
+            .map_err(fs_error)
     }
 
     fn stat(&mut self, inode: Inode) -> Result<Stat, Error> {
@@ -282,6 +360,8 @@ impl Server {
             inode: inode as u64,
             links: stat.links as u64,
             modified: stat.modified,
+            uid: stat.uid,
+            gid: stat.gid,
         })
     }
 
@@ -321,6 +401,7 @@ impl Server {
         let [op, a, b, _] = request.words;
         let open = self.open.get(&request.badge).ok_or(Error::BadRequest)?;
         let (inode, position, flags) = (open.inode, open.position, open.flags);
+        let credentials = open.credentials;
         // A read-only directory (`proto::READ_ONLY`), and what was opened
         // through one, changes nothing.
         let read_only = flags & proto::READ_ONLY != 0;
@@ -335,6 +416,7 @@ impl Server {
                 | proto::RENAME
                 | proto::LINK
                 | proto::CHMOD
+                | proto::CHOWN
                 | proto::SET_TIME
         ) || (op == proto::OPEN && changes(a));
         if read_only && changing {
@@ -454,14 +536,43 @@ impl Server {
                 Ok((done([0; 3]), none))
             }
             proto::CHMOD => {
+                self.check_owner(&credentials, inode)?;
                 self.fs.set_mode(inode, a as u32).map_err(fs_error)?;
                 Ok((done([0; 3]), none))
             }
             proto::SET_TIME => {
+                self.check_owner(&credentials, inode)?;
                 self.fs.set_modified(inode, a as u32).map_err(fs_error)?;
                 Ok((done([0; 3]), none))
             }
+            proto::CHOWN => {
+                let (uid, gid) = (a as u32, b as u32);
+                let owner = self.fs.stat(inode).map_err(fs_error)?.uid;
+                // Root gives anything to anyone; the owner only moves it to
+                // a group of its own.
+                let allowed = credentials.is_root()
+                    || (owner == credentials.uid
+                        && (uid == u32::MAX || uid == owner)
+                        && (gid == u32::MAX || credentials.in_group(gid)));
+                if !allowed {
+                    return Err(Error::NotOwner);
+                }
+                let keep = |id: u32| (id != u32::MAX).then_some(id);
+                self.fs
+                    .set_owner(inode, keep(uid), keep(gid))
+                    .map_err(fs_error)?;
+                Ok((done([0; 3]), none))
+            }
+            proto::AS_USER => {
+                if !credentials.is_root() {
+                    return Err(Error::NotOwner);
+                }
+                let user = Credentials::from_data(a as u32, b as u32, data);
+                self.add_open(inode, flags, user)
+                    .map(|answer| (answer, none))
+            }
             proto::READ_DIR => {
+                self.check(&credentials, inode, MAY_READ)?;
                 let mut bytes = Vec::new();
                 let mut index = a as usize;
                 while let Some((name, child, kind)) =
@@ -488,20 +599,23 @@ impl Server {
                 let path = text(data)?;
                 // Below a read-only directory, everything is.
                 let flags = if read_only { a | proto::READ_ONLY } else { a };
-                self.open_path(inode, &path, flags, b as u32)
+                self.open_path(&credentials, inode, &path, flags, b as u32)
                     .map(|answer| (answer, none))
             }
             proto::MKDIR => {
                 let path = text(data)?;
-                let (directory, name) = self.parent(inode, &path)?;
-                self.fs
+                let (directory, name) = self.parent_for_change(&credentials, inode, &path)?;
+                let made = self
+                    .fs
                     .mkdir(directory, name.as_bytes(), a as u32)
                     .map_err(fs_error)?;
+                self.give(&credentials, made)?;
                 Ok((done([0; 3]), none))
             }
             proto::UNLINK => {
                 let path = text(data)?;
-                let (directory, name) = self.parent(inode, &path)?;
+                let (directory, name) = self.parent_for_change(&credentials, inode, &path)?;
+                self.check_remove(&credentials, directory, name)?;
                 let (target, unused) = self
                     .fs
                     .unlink(directory, name.as_bytes(), a != 0)
@@ -514,8 +628,18 @@ impl Server {
             proto::RENAME | proto::LINK => {
                 let (from, to) = proto::split_paths(data).ok_or(Error::BadRequest)?;
                 let (from, to) = (text(from)?, text(to)?);
-                let (from_dir, from_name) = self.parent(inode, &from)?;
-                let (to_dir, to_name) = self.parent(inode, &to)?;
+                let (to_dir, to_name) = self.parent_for_change(&credentials, inode, &to)?;
+                let (from_dir, from_name) = if op == proto::RENAME {
+                    let (dir, name) = self.parent_for_change(&credentials, inode, &from)?;
+                    self.check_remove(&credentials, dir, name)?;
+                    // A name it replaces must be one it may remove too.
+                    if self.fs.lookup(to_dir, to_name.as_bytes()).is_ok() {
+                        self.check_remove(&credentials, to_dir, to_name)?;
+                    }
+                    (dir, name)
+                } else {
+                    self.parent(&credentials, inode, &from)?
+                };
                 if op == proto::RENAME {
                     let orphan = self
                         .fs
@@ -540,7 +664,7 @@ impl Server {
             proto::STAT_PATH => {
                 let path = text(data)?;
                 let parts = components(&path)?;
-                let target = self.walk(inode, &parts)?;
+                let target = self.walk(&credentials, inode, &parts)?;
                 let stat = self.stat(target)?;
                 Ok(with_data(stat.to_bytes().to_vec(), 0))
             }
@@ -548,21 +672,41 @@ impl Server {
         }
     }
 
-    fn open_path(&mut self, base: Inode, path: &str, flags: u64, mode: u32) -> Outcome {
+    fn open_path(
+        &mut self,
+        credentials: &Credentials,
+        base: Inode,
+        path: &str,
+        flags: u64,
+        mode: u32,
+    ) -> Outcome {
         if self.open.len() >= MAX_OPEN {
             return Err(Error::NoSpace);
         }
         let parts = components(path)?;
-        let inode = match self.walk(base, &parts) {
+        let inode = match self.walk(credentials, base, &parts) {
             Ok(_) if flags & proto::CREATE != 0 && flags & proto::EXCLUSIVE != 0 => {
                 return Err(Error::Exists);
             }
-            Ok(inode) => inode,
+            Ok(inode) => {
+                let mut want = 0;
+                if flags & proto::READ_ACCESS != 0 {
+                    want |= MAY_READ;
+                }
+                if flags & (proto::WRITE_ACCESS | proto::TRUNCATE_ON_OPEN) != 0 {
+                    want |= MAY_WRITE;
+                }
+                self.check(credentials, inode, want)?;
+                inode
+            }
             Err(Error::NotFound) if flags & proto::CREATE != 0 && flags & proto::DIRECTORY == 0 => {
-                let (directory, name) = self.parent(base, path)?;
-                self.fs
+                let (directory, name) = self.parent_for_change(credentials, base, path)?;
+                let made = self
+                    .fs
                     .create(directory, name.as_bytes(), mode)
-                    .map_err(fs_error)?
+                    .map_err(fs_error)?;
+                self.give(credentials, made)?;
+                made
             }
             Err(error) => return Err(error),
         };
@@ -576,6 +720,15 @@ impl Server {
         }
         if flags & proto::TRUNCATE_ON_OPEN != 0 {
             self.fs.truncate(inode, 0).map_err(fs_error)?;
+        }
+        self.add_open(inode, flags, *credentials)
+    }
+
+    /// Records `inode` as open under a new badge, as `credentials`, and
+    /// answers with a capability for it.
+    fn add_open(&mut self, inode: Inode, flags: u64, credentials: Credentials) -> Outcome {
+        if self.open.len() >= MAX_OPEN {
+            return Err(Error::NoSpace);
         }
         let badge = self.next_badge;
         let cap = cap_derive(self.endpoint, Rights::SEND | Rights::GRANT, badge)
@@ -592,6 +745,7 @@ impl Server {
                 inode,
                 position: 0,
                 flags: flags & keep,
+                credentials,
             },
         );
         *self.opens.entry(inode).or_insert(0) += 1;
@@ -636,6 +790,7 @@ extern "C" fn _start(_arg: u64, endpoint: u64, disk: u64) -> ! {
             inode: ROOT,
             position: 0,
             flags: proto::READ_ACCESS,
+            credentials: Credentials::ROOT,
         },
     );
     server.opens.insert(ROOT, 1);

@@ -79,6 +79,8 @@ pub fn file_errno(error: FileError) -> Errno {
         FileError::BrokenPipe => EPIPE,
         FileError::CrossDevice => EXDEV,
         FileError::Mounted => EIO,
+        FileError::AccessDenied => EACCES,
+        FileError::NotOwner => EPERM,
     })
 }
 

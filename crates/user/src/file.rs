@@ -210,6 +210,39 @@ impl File {
             .ok_or(Error::File(FileError::NoSpace))
     }
 
+    /// This directory again, as the user `credentials` (see
+    /// `jarvis_proto::file::AS_USER`). Only a directory held as root may.
+    pub fn as_user(
+        self,
+        buffer: &mut MessageBuffer,
+        credentials: &proto::Credentials,
+    ) -> Result<File, Error> {
+        let mut groups = [0u8; 4 * proto::Credentials::GROUPS_MAX];
+        let length = credentials.groups_data(&mut groups);
+        let reply = self.call_with(
+            buffer,
+            proto::AS_USER,
+            [credentials.uid as u64, credentials.gid as u64, 0],
+            &groups[..length],
+        )?;
+        reply
+            .cap
+            .map(File::from_cap)
+            .ok_or(Error::File(FileError::NoSpace))
+    }
+
+    /// Sets the permission bits.
+    pub fn chmod(self, buffer: &mut MessageBuffer, mode: u32) -> Result<(), Error> {
+        self.call(buffer, proto::CHMOD, [mode as u64, 0, 0], 0)
+            .map(drop)
+    }
+
+    /// Gives the file to user `uid` and group `gid` (`u32::MAX` keeps one).
+    pub fn chown(self, buffer: &mut MessageBuffer, uid: u32, gid: u32) -> Result<(), Error> {
+        self.call(buffer, proto::CHOWN, [uid as u64, gid as u64, 0], 0)
+            .map(drop)
+    }
+
     pub fn mkdir(self, buffer: &mut MessageBuffer, path: &str, mode: u32) -> Result<(), Error> {
         self.path_call(buffer, proto::MKDIR, [mode as u64, 0, 0], path.as_bytes())
             .map(drop)

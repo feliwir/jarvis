@@ -153,6 +153,8 @@ fn fill_stat(mut buf: Out<stat>, status: &proto::Stat) {
     value.st_ino = status.inode as ino_t;
     value.st_nlink = status.links as nlink_t;
     value.st_mode = kind | status.mode as mode_t;
+    value.st_uid = status.uid as uid_t;
+    value.st_gid = status.gid as gid_t;
     value.st_size = status.size as off_t;
     value.st_blksize = 4096;
     value.st_blocks = status.size.div_ceil(512) as blkcnt_t;

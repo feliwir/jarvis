@@ -49,6 +49,9 @@ pub struct Stat {
     pub links: u32,
     /// [`Tmpfs::now`] at the last change of content.
     pub modified: u64,
+    /// The owner, and the group.
+    pub uid: u32,
+    pub gid: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -85,6 +88,8 @@ struct Node {
     opens: u32,
     mode: u32,
     modified: u64,
+    uid: u32,
+    gid: u32,
 }
 
 pub struct Tmpfs {
@@ -129,6 +134,8 @@ impl Tmpfs {
             opens: 0,
             mode: DEFAULT_DIR_MODE,
             modified: 0,
+            uid: 0,
+            gid: 0,
         };
         Self {
             nodes: alloc::vec![Some(root)],
@@ -166,6 +173,9 @@ impl Tmpfs {
             opens: 0,
             mode,
             modified: self.now,
+            // Root's until the owner says otherwise (`set_owner`).
+            uid: 0,
+            gid: 0,
         };
         match self.free.pop() {
             Some(id) => {
@@ -264,6 +274,19 @@ impl Tmpfs {
             mode: node.mode,
             links: node.links,
             modified: node.modified,
+            uid: node.uid,
+            gid: node.gid,
+        }
+    }
+
+    /// Gives the node to user `uid` and group `gid`; `None` keeps one.
+    pub fn set_owner(&mut self, id: NodeId, uid: Option<u32>, gid: Option<u32>) {
+        let node = self.node_mut(id);
+        if let Some(uid) = uid {
+            node.uid = uid;
+        }
+        if let Some(gid) = gid {
+            node.gid = gid;
         }
     }
 

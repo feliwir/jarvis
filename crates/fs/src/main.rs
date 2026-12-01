@@ -18,7 +18,9 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use jarvis_proto::file::{self as proto, DirEntry, Error, Kind, Stat};
+use jarvis_proto::file::{
+    self as proto, Credentials, DirEntry, Error, Kind, MAY_EXECUTE, MAY_READ, MAY_WRITE, Stat,
+};
 use jarvis_tmpfs::{Kind as NodeKind, NodeId, OpenFlags, Tmpfs};
 use jarvis_user::server::{Answer, serve};
 use jarvis_user::shared::SharedBuffers;
@@ -39,6 +41,8 @@ struct Open {
     position: u64,
     /// Access and status flags (`proto::READ_ACCESS`, `APPEND`, ...).
     flags: u64,
+    /// The user it was opened as; what is opened through it is too.
+    credentials: Credentials,
 }
 
 struct Server {
@@ -124,6 +128,80 @@ impl Server {
             inode: node as u64 + 1,
             links: stat.links as u64,
             modified: stat.modified,
+            uid: stat.uid,
+            gid: stat.gid,
+        }
+    }
+
+    /// Whether `credentials` may access `node` for `want` (`MAY_READ`, ...).
+    fn check(&self, credentials: &Credentials, node: NodeId, want: u32) -> Result<(), Error> {
+        let stat = self.fs.stat(node);
+        if credentials.may(stat.uid, stat.gid, stat.mode, want) {
+            Ok(())
+        } else {
+            Err(Error::AccessDenied)
+        }
+    }
+
+    /// Only the owner and root may change a node's bits and times.
+    fn check_owner(&self, credentials: &Credentials, node: NodeId) -> Result<(), Error> {
+        if credentials.is_root() || self.fs.stat(node).uid == credentials.uid {
+            Ok(())
+        } else {
+            Err(Error::NotOwner)
+        }
+    }
+
+    /// Walks `path` from `base` as `credentials`: each directory passed
+    /// through must allow searching.
+    fn resolve(
+        &self,
+        credentials: &Credentials,
+        base: NodeId,
+        path: &str,
+    ) -> Result<NodeId, Error> {
+        let mut current = base;
+        for part in path
+            .split('/')
+            .filter(|part| !part.is_empty() && *part != ".")
+        {
+            if self.fs.stat(current).kind == NodeKind::Directory {
+                self.check(credentials, current, MAY_EXECUTE)?;
+            }
+            current = self.fs.lookup(current, part).map_err(fs_error)?;
+        }
+        Ok(current)
+    }
+
+    /// The directory `path` names an entry of, which `credentials` must be
+    /// allowed to change (write and search), and the entry's name.
+    fn parent_for_change<'p>(
+        &self,
+        credentials: &Credentials,
+        base: NodeId,
+        path: &'p str,
+    ) -> Result<(NodeId, &'p str), Error> {
+        let path = path.trim_end_matches('/');
+        let (directory, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let parent = self.resolve(credentials, base, directory)?;
+        self.check(credentials, parent, MAY_WRITE | MAY_EXECUTE)?;
+        Ok((parent, name))
+    }
+
+    /// Whether `credentials` may remove (or rename) the entry `name` of
+    /// `parent`: the sticky bit protects other users' entries.
+    fn check_remove(
+        &self,
+        credentials: &Credentials,
+        parent: NodeId,
+        name: &str,
+    ) -> Result<(), Error> {
+        let entry = self.fs.lookup(parent, name).map_err(fs_error)?;
+        let directory = self.fs.stat(parent);
+        if credentials.may_remove(directory.uid, directory.mode, self.fs.stat(entry).uid) {
+            Ok(())
+        } else {
+            Err(Error::NotOwner)
         }
     }
 
@@ -144,36 +222,59 @@ impl Server {
 
     /// If `path` from `base` leads through a mount point, that mount point
     /// and the rest of the path.
-    fn crossing(&self, base: NodeId, path: &str) -> Option<(&Mount, String)> {
+    fn crossing(
+        &self,
+        credentials: &Credentials,
+        base: NodeId,
+        path: &str,
+    ) -> Option<Result<(&Mount, String), Error>> {
         let parts: Vec<&str> = path
             .split('/')
             .filter(|part| !part.is_empty() && *part != ".")
             .collect();
         let mut current = base;
         for (index, part) in parts.iter().enumerate() {
+            let directory = current;
             current = self.fs.lookup(current, part).ok()?;
+            // Only a path the caller may search leads anywhere.
+            if let Err(error) = self.check(credentials, directory, MAY_EXECUTE) {
+                return Some(Err(error));
+            }
             if let Some(mount) = self.mounts.get(&current) {
-                return Some((mount, parts[index + 1..].join("/")));
+                return Some(Ok((mount, parts[index + 1..].join("/"))));
             }
         }
         None
     }
 
     /// The redirect to a mount point: its directory (read-only for a caller
-    /// whose own directory is), the rest of the path (or paths) as data.
+    /// whose own directory is, and as the caller's user), the rest of the
+    /// path (or paths) as data.
     fn redirect(
         &self,
         buffer: &mut MessageBuffer,
-        mount: &Mount,
+        mount: (CapId, Option<CapId>, u64),
+        credentials: &Credentials,
         read_only: bool,
         rest: &[u8],
     ) -> Outcome {
-        let (cap, id) = match (read_only, mount.read_only) {
-            (false, _) => (mount.directory, mount.id),
-            (true, Some(view)) => (view, mount.id),
+        let (directory, view, id) = mount;
+        let cap = match (read_only, view) {
+            (false, _) => directory,
+            (true, Some(view)) => view,
             (true, None) => return Err(Error::NotPermitted),
         };
-        let copy = cap_derive(cap, Rights::SEND | Rights::GRANT, 0).map_err(|_| Error::NoSpace)?;
+        // The rest of the path, before the call below reuses the buffer.
+        let rest: Vec<u8> = rest.to_vec();
+        let copy = if credentials.is_root() {
+            cap_derive(cap, Rights::SEND | Rights::GRANT, 0).map_err(|_| Error::NoSpace)?
+        } else {
+            jarvis_user::file::File::from_cap(cap)
+                .as_user(buffer, credentials)
+                .map_err(|_| Error::NoSpace)?
+                .cap()
+        };
+        let rest = &rest[..];
         buffer.data_mut()[..rest.len()].copy_from_slice(rest);
         Ok(Answer::Reply {
             words: [Error::Mounted as u64, id, 0, 0],
@@ -187,28 +288,39 @@ impl Server {
         &self,
         buffer: &mut MessageBuffer,
         request: &Received,
-        node: NodeId,
-        read_only: bool,
+        open: (NodeId, Credentials, bool),
     ) -> Option<Outcome> {
-        let data = &buffer.data()[..request.length];
+        let (node, credentials, read_only) = open;
+        let data = buffer.data()[..request.length].to_vec();
+        let mount = |mount: &Mount| (mount.directory, mount.read_only, mount.id);
         match request.words[0] {
             proto::OPEN | proto::MKDIR | proto::UNLINK | proto::STAT_PATH => {
-                let path = core::str::from_utf8(data).ok()?;
-                let (mount, rest) = self.crossing(node, path)?;
-                Some(self.redirect(buffer, mount, read_only, rest.as_bytes()))
+                let path = core::str::from_utf8(&data).ok()?;
+                let (target, rest) = match self.crossing(&credentials, node, path)? {
+                    Ok(crossing) => crossing,
+                    Err(error) => return Some(Err(error)),
+                };
+                Some(self.redirect(
+                    buffer,
+                    mount(target),
+                    &credentials,
+                    read_only,
+                    rest.as_bytes(),
+                ))
             }
             proto::RENAME | proto::LINK => {
-                let (from, to) = proto::split_paths(data)?;
-                let from = self.crossing(node, core::str::from_utf8(from).ok()?);
-                let to = self.crossing(node, core::str::from_utf8(to).ok()?);
+                let (from, to) = proto::split_paths(&data)?;
+                let from = self.crossing(&credentials, node, core::str::from_utf8(from).ok()?);
+                let to = self.crossing(&credentials, node, core::str::from_utf8(to).ok()?);
                 match (from, to) {
                     (None, None) => None,
+                    (Some(Err(error)), _) | (_, Some(Err(error))) => Some(Err(error)),
                     // Both in the same mounted directory: carry on there.
-                    (Some((mount, from)), Some((other, to))) if mount.id == other.id => {
+                    (Some(Ok((target, from))), Some(Ok((other, to)))) if target.id == other.id => {
                         let mut both = from.into_bytes();
                         both.push(0);
                         both.extend_from_slice(to.as_bytes());
-                        Some(self.redirect(buffer, mount, read_only, &both))
+                        Some(self.redirect(buffer, mount(target), &credentials, read_only, &both))
                     }
                     _ => Some(Err(Error::CrossDevice)),
                 }
@@ -263,7 +375,8 @@ impl Server {
         }
         let open = self.open.get(&request.badge).ok_or(Error::BadRequest)?;
         let (node, read_only) = (open.node, open.flags & proto::READ_ONLY != 0);
-        if let Some(outcome) = self.check_mounts(buffer, request, node, read_only) {
+        let credentials = open.credentials;
+        if let Some(outcome) = self.check_mounts(buffer, request, (node, credentials, read_only)) {
             return outcome;
         }
         let changing = matches!(
@@ -273,6 +386,7 @@ impl Server {
                 | proto::RENAME
                 | proto::LINK
                 | proto::CHMOD
+                | proto::CHOWN
                 | proto::SET_TIME
         ) || (request.words[0] == proto::OPEN && changes(request.words[1]));
         if read_only && changing {
@@ -379,43 +493,86 @@ impl Server {
                 done([0; 3])
             }
             proto::CHMOD => {
+                self.check_owner(&credentials, node)?;
                 self.fs.set_mode(node, a as u32);
                 done([0; 3])
             }
             proto::SET_TIME => {
+                self.check_owner(&credentials, node)?;
                 self.fs.set_modified(node, a);
                 done([0; 3])
             }
-            proto::READ_DIR => self.read_dir(buffer, node, a),
+            proto::CHOWN => {
+                let (uid, gid) = (a as u32, b as u32);
+                let owner = self.fs.stat(node).uid;
+                // Root gives anything to anyone; the owner only moves it to
+                // a group of its own.
+                let allowed = credentials.is_root()
+                    || (owner == credentials.uid
+                        && (uid == u32::MAX || uid == owner)
+                        && (gid == u32::MAX || credentials.in_group(gid)));
+                if !allowed {
+                    return Err(Error::NotOwner);
+                }
+                let keep = |id: u32| (id != u32::MAX).then_some(id);
+                self.fs.set_owner(node, keep(uid), keep(gid));
+                done([0; 3])
+            }
+            proto::AS_USER => {
+                if !credentials.is_root() {
+                    return Err(Error::NotOwner);
+                }
+                let user = Credentials::from_data(a as u32, b as u32, data);
+                let flags = open.flags;
+                self.reopen_as(node, flags, user)
+            }
+            proto::READ_DIR => {
+                self.check(&credentials, node, MAY_READ)?;
+                self.read_dir(buffer, node, a)
+            }
             proto::OPEN => {
                 let path = text(data)?;
                 // Below a read-only directory, everything is.
                 let flags = if read_only { a | proto::READ_ONLY } else { a };
-                self.open_file(node, &path, flags, b as u32)
+                self.open_file(&credentials, node, &path, flags, b as u32)
             }
             proto::MKDIR => {
                 let path = text(data)?;
-                let dir = self.fs.mkdir(node, &path).map_err(fs_error)?;
+                let (parent, name) = self.parent_for_change(&credentials, node, &path)?;
+                let dir = self.fs.mkdir(parent, name).map_err(fs_error)?;
                 self.fs.set_mode(dir, a as u32);
+                self.fs
+                    .set_owner(dir, Some(credentials.uid), Some(credentials.gid));
                 done([0; 3])
             }
             proto::UNLINK => {
                 let path = text(data)?;
-                let target = self.fs.lookup(node, &path).map_err(fs_error)?;
+                let (parent, name) = self.parent_for_change(&credentials, node, &path)?;
+                let target = self.fs.lookup(parent, name).map_err(fs_error)?;
                 match (self.fs.stat(target).kind, a != 0) {
                     (NodeKind::Directory, false) => return Err(Error::IsDirectory),
                     (NodeKind::File, true) => return Err(Error::NotDirectory),
                     _ => {}
                 }
-                self.fs.unlink(node, &path).map_err(fs_error)?;
+                self.check_remove(&credentials, parent, name)?;
+                self.fs.unlink(parent, name).map_err(fs_error)?;
                 done([0; 3])
             }
             proto::RENAME | proto::LINK => {
                 let (from, to) = proto::split_paths(data).ok_or(Error::BadRequest)?;
                 let (from, to) = (text(from)?, text(to)?);
+                let (to_parent, to_name) = self.parent_for_change(&credentials, node, &to)?;
                 if op == proto::RENAME {
+                    let (from_parent, from_name) =
+                        self.parent_for_change(&credentials, node, &from)?;
+                    self.check_remove(&credentials, from_parent, from_name)?;
+                    // A name it replaces must be one it may remove too.
+                    if self.fs.lookup(to_parent, to_name).is_ok() {
+                        self.check_remove(&credentials, to_parent, to_name)?;
+                    }
                     self.fs.rename(node, &from, &to)
                 } else {
+                    self.resolve(&credentials, node, &from)?;
                     self.fs.link(node, &from, &to)
                 }
                 .map_err(fs_error)?;
@@ -423,7 +580,7 @@ impl Server {
             }
             proto::STAT_PATH => {
                 let path = text(data)?;
-                let target = self.fs.lookup(node, &path).map_err(fs_error)?;
+                let target = self.resolve(&credentials, node, &path)?;
                 let stat = self.stat(target).to_bytes();
                 buffer.data_mut()[..Stat::SIZE].copy_from_slice(&stat);
                 with_data(Stat::SIZE)
@@ -464,10 +621,37 @@ impl Server {
         })
     }
 
-    fn open_file(&mut self, base: NodeId, path: &str, flags: u64, mode: u32) -> Outcome {
+    fn open_file(
+        &mut self,
+        credentials: &Credentials,
+        base: NodeId,
+        path: &str,
+        flags: u64,
+        mode: u32,
+    ) -> Outcome {
         if self.open.len() >= MAX_OPEN {
             return Err(Error::NoSpace);
         }
+        let mut want = 0;
+        if flags & proto::READ_ACCESS != 0 {
+            want |= MAY_READ;
+        }
+        if flags & (proto::WRITE_ACCESS | proto::TRUNCATE_ON_OPEN) != 0 {
+            want |= MAY_WRITE;
+        }
+        let created = match self.resolve(credentials, base, path) {
+            Ok(existing) => {
+                if flags & proto::CREATE == 0 || flags & proto::EXCLUSIVE == 0 {
+                    self.check(credentials, existing, want)?;
+                }
+                false
+            }
+            Err(Error::NotFound) if flags & proto::CREATE != 0 => {
+                self.parent_for_change(credentials, base, path)?;
+                true
+            }
+            Err(error) => return Err(error),
+        };
         let node = self
             .fs
             .open(
@@ -482,10 +666,29 @@ impl Server {
                 },
             )
             .map_err(fs_error)?;
+        if created {
+            self.fs
+                .set_owner(node, Some(credentials.uid), Some(credentials.gid));
+        }
         if self.fs.stat(node).kind == NodeKind::Directory && flags & proto::WRITE_ACCESS != 0 {
             self.fs.close(node);
             return Err(Error::IsDirectory);
         }
+        self.add_open(node, flags, *credentials)
+    }
+
+    /// `node` again, as another user (`proto::AS_USER`).
+    fn reopen_as(&mut self, node: NodeId, flags: u64, credentials: Credentials) -> Outcome {
+        if self.open.len() >= MAX_OPEN {
+            return Err(Error::NoSpace);
+        }
+        self.fs.reopen(node);
+        self.add_open(node, flags, credentials)
+    }
+
+    /// Records an open node (already counted open in the tree) under a new
+    /// badge, and answers with a capability for it.
+    fn add_open(&mut self, node: NodeId, flags: u64, credentials: Credentials) -> Outcome {
         let badge = self.next_badge;
         let Ok(cap) = cap_derive(self.endpoint, Rights::SEND | Rights::GRANT, badge) else {
             self.fs.close(node);
@@ -503,6 +706,7 @@ impl Server {
                 node,
                 position: 0,
                 flags: flags & keep,
+                credentials,
             },
         );
         Ok(Answer::Reply {
@@ -549,6 +753,7 @@ extern "C" fn _start(_arg: u64, endpoint: u64, console: u64) -> ! {
             node: root,
             position: 0,
             flags: proto::READ_ACCESS,
+            credentials: Credentials::ROOT,
         },
     );
     if let Some(console) = CapId::from_raw(console) {

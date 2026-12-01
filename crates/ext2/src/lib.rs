@@ -83,6 +83,9 @@ pub struct Stat {
     pub links: u32,
     /// Seconds since 1970.
     pub modified: u64,
+    /// The owner, and the group.
+    pub uid: u32,
+    pub gid: u32,
 }
 
 // File type bits of the inode mode.
@@ -148,6 +151,20 @@ impl RawInode {
     }
     fn links(&self) -> u16 {
         get16(&self.0, 26)
+    }
+    /// Owner and group: the low halves in the original fields, the high
+    /// halves where Linux keeps them (`osd2`).
+    fn owner(&self) -> (u32, u32) {
+        (
+            get16(&self.0, 2) as u32 | (get16(&self.0, 120) as u32) << 16,
+            get16(&self.0, 24) as u32 | (get16(&self.0, 122) as u32) << 16,
+        )
+    }
+    fn set_owner(&mut self, uid: u32, gid: u32) {
+        put16(&mut self.0, 2, uid as u16);
+        put16(&mut self.0, 120, (uid >> 16) as u16);
+        put16(&mut self.0, 24, gid as u16);
+        put16(&mut self.0, 122, (gid >> 16) as u16);
     }
     fn set_links(&mut self, links: u16) {
         put16(&mut self.0, 26, links);
@@ -721,7 +738,22 @@ impl<D: Device> Ext2<D> {
             size: raw.size(),
             links: raw.links() as u32,
             modified: raw.modified() as u64,
+            uid: raw.owner().0,
+            gid: raw.owner().1,
         })
+    }
+
+    /// Gives `inode` to user `uid` and group `gid`; `None` keeps one.
+    pub fn set_owner(
+        &mut self,
+        inode: Inode,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> Result<(), Error> {
+        let mut raw = self.read_inode(inode)?;
+        let (old_uid, old_gid) = raw.owner();
+        raw.set_owner(uid.unwrap_or(old_uid), gid.unwrap_or(old_gid));
+        self.write_inode(inode, &raw)
     }
 
     /// Copies from `offset` into `buffer`. Returns how much; 0 at the end.

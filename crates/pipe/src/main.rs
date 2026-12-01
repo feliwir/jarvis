@@ -258,6 +258,8 @@ impl Server {
                     inode: id,
                     links: 1,
                     modified: 0,
+                    uid: 0,
+                    gid: 0,
                 };
                 buffer.data_mut()[..Stat::SIZE].copy_from_slice(&stat.to_bytes());
                 Ok(Answer::Reply {

@@ -29,6 +29,17 @@
 //! buffers each and may have none left, or no support for them: the
 //! client then uses [`READ`] and [`WRITE`].
 //!
+//! **Users.** Every open file and directory carries the credentials of a
+//! user ([`Credentials`]): the user id, the group id and further groups.
+//! The server checks them as Unix does: read and write bits when a file is
+//! opened, search permission on each directory of a path, write and search
+//! permission on the directory where something is made, removed or renamed
+//! (and the sticky bit), owner or root for changing permission bits and
+//! times, root for changing the owner. Whatever is opened through a
+//! directory has the directory's credentials, so a process acts as the
+//! user its directories say. A directory held as root can be opened again
+//! as any user ([`AS_USER`]); nobody else can change credentials.
+//!
 //! **Directories.** An open directory can open files below it ([`OPEN`])
 //! and change entries below it. Paths are relative to that directory and
 //! may not contain `..`, so a process given a directory cannot reach
@@ -78,6 +89,10 @@ pub const READ_SHARED: u64 = 11;
 pub const WRITE_SHARED: u64 = 12;
 /// Size of a shared buffer.
 pub const SHARE_SIZE: usize = 256 * 1024;
+/// `[user id, group id]`: changes the file's owner; `u32::MAX` leaves one
+/// as it is. Root only, except that the owner may give the file to a group
+/// it is in.
+pub const CHOWN: u64 = 13;
 
 // ---- operations on directories ----
 
@@ -100,6 +115,10 @@ pub const STAT_PATH: u64 = 26;
 /// existing directory, capability: a directory of another server, which
 /// then appears there.
 pub const MOUNT: u64 = 27;
+/// `[user id, group id]`, the further groups as data (`u32`s, at most
+/// [`Credentials::GROUPS_MAX`]) → the same directory, as that user, as a
+/// capability. Only for a directory held as root.
+pub const AS_USER: u64 = 28;
 
 // ---- operations on terminals ----
 
@@ -190,6 +209,9 @@ pub struct Stat {
     pub links: u64,
     /// Seconds since 1970.
     pub modified: u64,
+    /// The owner, and the group.
+    pub uid: u32,
+    pub gid: u32,
 }
 
 impl Stat {
@@ -203,6 +225,7 @@ impl Stat {
             self.inode,
             self.links,
             self.modified,
+            self.uid as u64 | (self.gid as u64) << 32,
         ];
         for (chunk, field) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(fields) {
             chunk.copy_from_slice(&field.to_le_bytes());
@@ -220,6 +243,8 @@ impl Stat {
             inode: field(2),
             links: field(3),
             modified: field(4),
+            uid: field(5) as u32,
+            gid: (field(5) >> 32) as u32,
         })
     }
 }
@@ -292,10 +317,14 @@ pub enum Error {
     CrossDevice = 16,
     /// The path crosses a mount point; see the module documentation.
     Mounted = 17,
+    /// The permission bits do not allow it for this user.
+    AccessDenied = 18,
+    /// Only the owner (or root) may do this.
+    NotOwner = 19,
 }
 
 impl Error {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 19] = [
         Self::BadRequest,
         Self::NotFound,
         Self::Exists,
@@ -313,6 +342,8 @@ impl Error {
         Self::BrokenPipe,
         Self::CrossDevice,
         Self::Mounted,
+        Self::AccessDenied,
+        Self::NotOwner,
     ];
 
     /// Interprets a reply's status word. Unknown codes read as
@@ -347,6 +378,8 @@ mod tests {
             inode: 9,
             links: 2,
             modified: 1_700_000_000,
+            uid: 1000,
+            gid: 100,
         };
         assert_eq!(Stat::from_bytes(&stat.to_bytes()), Some(stat));
         assert_eq!(Stat::from_bytes(&[0; 8]), None);
@@ -378,5 +411,155 @@ mod tests {
         assert_eq!(Error::check(999), Err(Error::BadRequest));
         assert_eq!(split_paths(b"a/b\0c"), Some((&b"a/b"[..], &b"c"[..])));
         assert_eq!(split_paths(b"ab"), None);
+    }
+}
+
+/// A user, as an open file or directory carries it (see the module
+/// documentation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Credentials {
+    pub uid: u32,
+    pub gid: u32,
+    groups: [u32; Credentials::GROUPS_MAX],
+    group_count: usize,
+}
+
+/// What an access asks for, as in a permission triple.
+pub const MAY_READ: u32 = 4;
+pub const MAY_WRITE: u32 = 2;
+/// Run a file, or search a directory.
+pub const MAY_EXECUTE: u32 = 1;
+/// Mode bit of a directory where only an entry's owner, the directory's
+/// owner or root may remove or rename the entry.
+pub const STICKY: u32 = 0o1000;
+
+impl Credentials {
+    /// Further groups a user may be in.
+    pub const GROUPS_MAX: usize = 16;
+    pub const ROOT: Self = Self {
+        uid: 0,
+        gid: 0,
+        groups: [0; Self::GROUPS_MAX],
+        group_count: 0,
+    };
+
+    /// A user with further `groups`, of which only the first
+    /// [`GROUPS_MAX`](Self::GROUPS_MAX) count.
+    pub fn new(uid: u32, gid: u32, groups: &[u32]) -> Self {
+        let count = groups.len().min(Self::GROUPS_MAX);
+        let mut all = [0; Self::GROUPS_MAX];
+        all[..count].copy_from_slice(&groups[..count]);
+        Self {
+            uid,
+            gid,
+            groups: all,
+            group_count: count,
+        }
+    }
+
+    /// The further groups, as [`AS_USER`] reads them from message data.
+    pub fn from_data(uid: u32, gid: u32, data: &[u8]) -> Self {
+        let groups: [u32; Self::GROUPS_MAX] = core::array::from_fn(|index| {
+            data.get(index * 4..index * 4 + 4)
+                .map_or(0, |bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+        });
+        Self::new(uid, gid, &groups[..(data.len() / 4).min(Self::GROUPS_MAX)])
+    }
+
+    /// The further groups as message data for [`AS_USER`].
+    pub fn groups_data(&self, out: &mut [u8]) -> usize {
+        for (index, group) in self.groups().iter().enumerate() {
+            out[index * 4..index * 4 + 4].copy_from_slice(&group.to_le_bytes());
+        }
+        self.group_count * 4
+    }
+
+    pub fn groups(&self) -> &[u32] {
+        &self.groups[..self.group_count]
+    }
+
+    pub fn is_root(&self) -> bool {
+        self.uid == 0
+    }
+
+    pub fn in_group(&self, gid: u32) -> bool {
+        self.gid == gid || self.groups().contains(&gid)
+    }
+
+    /// Whether the permission bits `mode` of something owned by `uid` and
+    /// group `gid` allow all of `want` ([`MAY_READ`], [`MAY_WRITE`],
+    /// [`MAY_EXECUTE`]). Root may do anything.
+    pub fn may(&self, uid: u32, gid: u32, mode: u32, want: u32) -> bool {
+        if self.is_root() {
+            return true;
+        }
+        let bits = if self.uid == uid {
+            mode >> 6
+        } else if self.in_group(gid) {
+            mode >> 3
+        } else {
+            mode
+        } & 0o7;
+        bits & want == want
+    }
+
+    /// Whether an entry owned by `entry_uid` may be removed from, or
+    /// renamed in, a directory (owned by `directory_uid`, with bits
+    /// `directory_mode`) whose permission bits already allow it: the sticky
+    /// bit limits it to the entry's owner, the directory's and root.
+    pub fn may_remove(&self, directory_uid: u32, directory_mode: u32, entry_uid: u32) -> bool {
+        directory_mode & STICKY == 0
+            || self.is_root()
+            || self.uid == entry_uid
+            || self.uid == directory_uid
+    }
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+
+    #[test]
+    fn permission_bits_by_owner_group_and_others() {
+        let alice = Credentials::new(1000, 1000, &[27]);
+        // rw-r----- owned by 1000:100
+        assert!(alice.may(1000, 100, 0o640, MAY_READ | MAY_WRITE));
+        // Owned by someone else in group 27: group bits.
+        assert!(alice.may(0, 27, 0o640, MAY_READ));
+        assert!(!alice.may(0, 27, 0o640, MAY_WRITE));
+        // Neither: other bits.
+        assert!(!alice.may(0, 0, 0o640, MAY_READ));
+        assert!(alice.may(0, 0, 0o755, MAY_READ | MAY_EXECUTE));
+        // The owner's bits apply to the owner even when the others' allow more.
+        assert!(!alice.may(1000, 0, 0o077, MAY_READ));
+        assert!(Credentials::ROOT.may(5, 5, 0, MAY_READ | MAY_WRITE));
+    }
+
+    #[test]
+    fn sticky_directories_protect_others_entries() {
+        let alice = Credentials::new(1000, 1000, &[]);
+        assert!(alice.may_remove(0, 0o777, 2000));
+        assert!(!alice.may_remove(0, 0o1777, 2000));
+        assert!(alice.may_remove(0, 0o1777, 1000));
+        assert!(Credentials::ROOT.may_remove(0, 0o1777, 2000));
+    }
+
+    #[test]
+    fn groups_travel_as_data() {
+        let alice = Credentials::new(1000, 1000, &[27, 100]);
+        let mut data = [0u8; 64];
+        let length = alice.groups_data(&mut data);
+        assert_eq!(Credentials::from_data(1000, 1000, &data[..length]), alice);
+    }
+
+    #[test]
+    fn stat_carries_the_owner() {
+        let stat = Stat {
+            uid: 1000,
+            gid: 27,
+            mode: 0o640,
+            ..Stat::default()
+        };
+        assert_eq!(Stat::from_bytes(&stat.to_bytes()), Some(stat));
     }
 }

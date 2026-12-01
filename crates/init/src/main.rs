@@ -239,11 +239,7 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
     // processor init frees when it waits.)
     let cpus = system_info().cpus.max(1);
     let mut extra_spinners = [None; 16];
-    for (variant, slot) in extra_spinners
-        .iter_mut()
-        .enumerate()
-        .take(cpus as usize)
-    {
+    for (variant, slot) in extra_spinners.iter_mut().enumerate().take(cpus as usize) {
         let arg = role::SPINNER | (variant as u64 + 2) << 8;
         *slot = spawn(image, image_size, 64, arg, [None, None]).ok();
         checks.check(slot.is_some(), "start another spinner");
@@ -717,6 +713,11 @@ fn check_mounted(buffer: &mut MessageBuffer, root: File, checks: &mut Checks) {
         "rename across file systems is refused",
     );
 
+    // Users, in memory and on the disk (through the mount point).
+    for base in ["", "mnt/data/"] {
+        check_permissions(buffer, root, base, checks);
+    }
+
     // A read-only view reads everywhere and changes nothing, on either
     // side of the mount point.
     let Ok(view) = read_only_view(buffer, root) else {
@@ -767,6 +768,110 @@ fn check_mounted(buffer: &mut MessageBuffer, root: File, checks: &mut Checks) {
         "a read-only view reads",
     );
     view.close();
+}
+
+/// Unix permissions for two users, below `base` of the root: what they may
+/// open, make, change and remove (see `jarvis_proto::file`).
+fn check_permissions(buffer: &mut MessageBuffer, root: File, base: &str, checks: &mut Checks) {
+    use jarvis_proto::file::Credentials;
+    use jarvis_user::file::{CREATE, DIRECTORY, Error, FileError, READ_ACCESS, WRITE_ACCESS};
+    let path = |rest: &str| {
+        let mut path = alloc_path::Long::new(base);
+        path.push(rest);
+        path
+    };
+    let denied = |error: Error| matches!(error, Error::File(FileError::AccessDenied));
+    let not_owner = |error: Error| matches!(error, Error::File(FileError::NotOwner));
+    let (Ok(alice), Ok(bob)) = (
+        root.as_user(buffer, &Credentials::new(1000, 1000, &[])),
+        root.as_user(buffer, &Credentials::new(1001, 1001, &[])),
+    ) else {
+        checks.check(false, "open the root as another user");
+        return;
+    };
+    let ok = root.mkdir(buffer, &path("perm"), 0o755).is_ok()
+        && root.mkdir(buffer, &path("perm/alice"), 0o755).is_ok()
+        && root.mkdir(buffer, &path("perm/shared"), 0o777).is_ok()
+        && root
+            .open(buffer, &path("perm/alice"), DIRECTORY | READ_ACCESS, 0)
+            .is_ok_and(|dir| {
+                let given = dir.chown(buffer, 1000, 1000).is_ok();
+                dir.close();
+                given
+            })
+        && root
+            .open(buffer, &path("perm/shared"), DIRECTORY | READ_ACCESS, 0)
+            .is_ok_and(|dir| {
+                let sticky = dir.chmod(buffer, 0o1777).is_ok();
+                dir.close();
+                sticky
+            });
+    checks.check(ok, "set up directories for two users");
+    let create = CREATE | WRITE_ACCESS;
+    checks.check(
+        alice
+            .open(buffer, &path("perm/note"), create, 0o644)
+            .is_err_and(denied),
+        "a user cannot write in root's directory",
+    );
+    let note = alice.open(buffer, &path("perm/alice/note"), create, 0o644);
+    checks.check(
+        note.is_ok_and(|file| {
+            let mine = file
+                .stat(buffer)
+                .is_ok_and(|s| (s.uid, s.gid) == (1000, 1000));
+            file.close();
+            mine
+        }),
+        "a user makes files in its own directory, and owns them",
+    );
+    checks.check(
+        bob.open(buffer, &path("perm/alice/note"), READ_ACCESS, 0)
+            .is_ok_and(|file| {
+                let refused = file.chmod(buffer, 0o666).is_err_and(not_owner);
+                file.close();
+                refused
+            }),
+        "another user reads it, but cannot change its bits",
+    );
+    checks.check(
+        bob.open(buffer, &path("perm/alice/note"), WRITE_ACCESS, 0)
+            .is_err_and(denied),
+        "nor write it",
+    );
+    checks.check(
+        alice
+            .open(buffer, &path("perm/alice/note"), READ_ACCESS, 0)
+            .is_ok_and(|file| {
+                let refused = file.chown(buffer, 1001, u32::MAX).is_err_and(not_owner);
+                file.close();
+                refused
+            }),
+        "a user cannot give its files away",
+    );
+    checks.check(
+        alice
+            .as_user(buffer, &Credentials::ROOT)
+            .is_err_and(not_owner),
+        "nor become someone else",
+    );
+    let shared_made = alice
+        .open(buffer, &path("perm/shared/a"), create, 0o666)
+        .map(File::close)
+        .is_ok();
+    checks.check(
+        shared_made
+            && bob
+                .unlink(buffer, &path("perm/shared/a"), false)
+                .is_err_and(not_owner)
+            && alice.unlink(buffer, &path("perm/shared/a"), false).is_ok(),
+        "in a sticky directory, only the owner removes a file",
+    );
+    for gone in ["perm/alice/note", "perm/alice", "perm/shared", "perm"] {
+        let _ = root.unlink(buffer, &path(gone), gone != "perm/alice/note");
+    }
+    alice.close();
+    bob.close();
 }
 
 /// Writes and reads back across sector and request boundaries on a disk
@@ -1713,6 +1818,36 @@ mod alloc_path {
         type Target = str;
         fn deref(&self) -> &str {
             core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("bin/")
+        }
+    }
+
+    /// A path built from pieces, up to 120 bytes.
+    pub struct Long {
+        bytes: [u8; 120],
+        len: usize,
+    }
+
+    impl Long {
+        pub fn new(start: &str) -> Self {
+            let mut path = Self {
+                bytes: [0; 120],
+                len: 0,
+            };
+            path.push(start);
+            path
+        }
+
+        pub fn push(&mut self, more: &str) {
+            let end = (self.len + more.len()).min(self.bytes.len());
+            self.bytes[self.len..end].copy_from_slice(&more.as_bytes()[..end - self.len]);
+            self.len = end;
+        }
+    }
+
+    impl core::ops::Deref for Long {
+        type Target = str;
+        fn deref(&self) -> &str {
+            core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
         }
     }
 }
