@@ -12,6 +12,7 @@ version = "0.0.1"
 dependencies = [
  "jarvis-proto",
  "jarvis-user",
+ "jarvis-virtio",
 ]
 
 [[package]]
@@ -121,4 +122,11 @@ dependencies = [
  "jarvis-ipc",
  "jarvis-kcore",
  "jarvis-proto",
+]
+
+[[package]]
+name = "jarvis-virtio"
+version = "0.0.1"
+dependencies = [
+ "jarvis-user",
 ]

@@ -1,0 +1,13 @@
+[package]
+name = "jarvis-virtio"
+description = "Modern virtio over PCI: device setup and split virtqueues, for the drivers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+test = false
+bench = false
+
+[dependencies]
+jarvis-user = { path = "../../user" }
