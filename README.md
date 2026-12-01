@@ -134,7 +134,7 @@ shell prompt. There is no AI code yet.
 | `crates/ext2fs` | The ext2 file system server |
 | `crates/demo` | Test program init starts in many roles |
 | `ports/relibc` | The Jarvis port of relibc: a patch and the platform layer |
-| `apps` | Unix programs in Rust: `jsh`, the shell; `jarvisd`, the AI daemon, and `jarvis`, its frontend; `skills`, the skill services; `infer`, one-off inference; `llm`, the model library with conversations; `native`, native calls for `std` programs; `hello`, a test of `std` |
+| `apps` | Unix programs in Rust: `jsh`, the shell; `jarvisd`, the AI daemon, and `jarvis`, its frontend; `skills`, the skill services; `infer`, one-off inference; `llm`, the model library with conversations; `native`, native calls for `std` programs; `accounts`, `login`, `passwd`, `useradd`, `userdel`, `su` and `id`; `hello`, a test of `std` |
 | `fuzz` | Fuzz targets for `kcore`: the capability store and the ELF parser |
 | `tools/run-x86.sh` | Builds everything and boots it in QEMU via Limine and UEFI |
 | `tools/build-relibc.sh` | Fetches relibc at a pinned commit and builds it for Jarvis |
@@ -160,7 +160,7 @@ sudo apt install qemu-system-x86 ovmf
 | `cargo test` | Host unit tests for the libraries |
 | `cargo build-x86` | Builds the kernel and all programs for `x86_64-unknown-none` |
 | `cargo lint-x86` | Runs clippy on them |
-| `cargo run-x86` | Boots them in QEMU and runs the boot checks; from a terminal, then opens a shell (Ctrl-D powers off) |
+| `cargo run-x86` | Boots them in QEMU and runs the boot checks; from a terminal, then a login prompt (root has no password until set with `passwd`; Ctrl-D at the prompt powers off) |
 | `cargo run-x86 -- checks` | Only the checks; exits 0 if every one passes |
 | `cargo run-x86 -- shell` | Always opens the shell after the checks |
 | `cd fuzz && cargo +nightly fuzz run cspace` | Fuzzes the capability store against a model; `elf` fuzzes the program loader's parser. Needs `cargo install cargo-fuzz` and a nightly toolchain |
@@ -246,6 +246,14 @@ capabilities it needs, and verifies the outcome:
   candle; the assistant uses Qwen2.5-1.5B-Instruct.
 - **jsh** runs a script of coreutils commands with pipes, redirections,
   `/dev/null` and `$?`, and its output must match exactly.
+- **Users.** The file servers check owners and permission bits for two
+  users, in memory and on the disk. **hello** forks a child that becomes
+  user 1000 and checks what it may and may not do, and lends itself a
+  user's rights with `seteuid` and takes them back. A script adds a user
+  with `useradd`, sets its password with `passwd`, runs commands as it
+  with `su`, and must not let it read `/etc/shadow` or `su` itself;
+  `login` then refuses a wrong password and accepts the right one, and
+  `userdel` removes the user and its home.
 
 Typed input needs a person, so it is not part of the boot checks; the line
 editing itself is tested on the host.
@@ -290,16 +298,19 @@ editing itself is tested on the host.
 - The assistant's answers are only as good as the model. Qwen2.5-1.5B
   answers from the facts it is given; it still decodes greedily, without a
   penalty for repeating itself.
-- Users are Unix-like but not finished: files have owners and permission
+- Users work as on Unix, with limits. Files have owners and permission
   bits, which the file servers check against the credentials carried by
   the caller's directory capability. Processes have real, effective and
-  saved ids (the process manager keeps them; `setuid` and the like swap the
-  process's root directory for a view as the new user). There are no
-  accounts or login yet; everything starts as root. Set-user-id bits on
-  programs are not honoured: the process manager cannot tell a genuine
-  file server's answer from a forged one. A process whose real id is root
-  but whose effective and saved ids are not cannot become root again after
-  `exec`.
+  saved ids (the process manager keeps them; `setuid` and the like swap
+  the process's root directory for a view as the new user). Accounts are
+  in `/etc/passwd`, `/etc/group` and `/etc/shadow` (SHA-512 crypt), which
+  with `/home` and `/root` live on the data disk. Set-user-id bits on
+  programs are not honoured, since the process manager cannot tell a
+  genuine file server's answer from a forged one; so only root can use
+  `passwd` and `su`, and users cannot change their own passwords. A
+  process whose real id is root but whose effective and saved ids are not
+  cannot become root again after `exec`. The assistant runs as root and
+  answers anyone who can reach it.
 - The kernel ends the run when no thread can continue and nothing is waiting
   for an interrupt or input, which suits the boot checks but not a real
   system.
@@ -315,7 +326,7 @@ editing itself is tested on the host.
 | 4 | Core servers: init, syscall entry, information page, notifications, shared-memory queues and pipes, file system, terminal, programs from files (done) |
 | 5 | POSIX layer: data in messages, files as capabilities, pipe server, process manager, relibc port, Rust `std` programs, a shell, a first subset of uutils coreutils (done) |
 | 6 | Devices, storage and local inference: PCI, DMA, AVX, virtio block, ext2 and mount points, candle running a quantised model (done) |
-| 7 | AI daemon with a text frontend: local model, conversations, skills as services with tool calls (done so far); next: approvals for skills that act, long-term memory, users |
+| 7 | AI daemon with a text frontend: local model, conversations, skills as services with tool calls, Unix users and login (done so far); next: approvals for skills that act, long-term memory |
 | 7b | Networking: virtio network, TCP/IP, sockets, TLS, remote model providers; a WebAssembly runtime with WASI |
 | 8 | Just-in-time apps: generate, review, approve, launch |
 | 9 | Graphics: display server, input, UI toolkit, graphical AI frontend |

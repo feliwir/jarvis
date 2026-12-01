@@ -637,6 +637,10 @@ fn is_terminal() -> bool {
     io::stdin().is_terminal()
 }
 
+unsafe extern "C" {
+    fn geteuid() -> u32;
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let script = match args.get(1).map(String::as_str) {
@@ -683,7 +687,10 @@ fn main() {
             let directory = std::env::current_dir()
                 .map(|d| d.display().to_string())
                 .unwrap_or_default();
-            print!("{directory} $ ");
+            // As on Unix: `#` for root, `$` for everyone else.
+            // SAFETY: no arguments.
+            let sign = if unsafe { geteuid() } == 0 { '#' } else { '$' };
+            print!("{directory} {sign} ");
             let _ = io::stdout().flush();
         }
         line.clear();

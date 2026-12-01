@@ -45,16 +45,16 @@ for program in $programs; do packages="$packages -p $program"; done
 
 # Unix programs: Rust `std` programs linked against relibc for Jarvis. They
 # are always release builds, which are far smaller.
-apps="hello jsh jarvis skill-system skill-files bench"
+apps="hello jsh jarvis skill-system skill-files bench login passwd useradd userdel su id"
 "$root/tools/build-relibc.sh" >/dev/null
 apps_dir=$root/apps/target/x86_64-unknown-redox/release
 # Cargo does not see the C library change; a program older than it is
 # removed so that it is linked again.
 for app in $apps; do
     if [ "$root/target/sysroot/lib/libc.a" -nt "$apps_dir/$app" ]; then
-        # The skills are binaries of one package.
+        # The skills, and the account programs, are binaries of one package each.
         package=$app
-        case $app in skill-*) package=skills ;; esac
+        case $app in skill-*) package=skills ;; login|passwd|useradd|userdel|su|id) package=accounts ;; esac
         (cd "$root/apps" && cargo clean --quiet --release -p "$package")
     fi
 done

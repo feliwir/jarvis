@@ -246,16 +246,16 @@ index 4abdb6ba..fac77fa9 100644
  pub mod sys;
  
 diff --git a/src/header/grp/mod.rs b/src/header/grp/mod.rs
-index ed474c0b..d2ccd19a 100644
+index ed474c0b..204b0940 100644
 --- a/src/header/grp/mod.rs
 +++ b/src/header/grp/mod.rs
-@@ -35,7 +35,7 @@ use super::{
- const SEPARATOR: char = ':';
+@@ -31,7 +31,7 @@ use super::{
+ };
  
  /// cbindgen:ignore
--#[cfg(target_os = "redox")]
-+#[cfg(any(target_os = "redox", target_os = "jarvis"))]
- const SEPARATOR: char = ';';
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "jarvis"))]
+ const SEPARATOR: char = ':';
  
  /// cbindgen:ignore
 diff --git a/src/header/netdb/mod.rs b/src/header/netdb/mod.rs
@@ -272,44 +272,42 @@ index f559e442..eec3f8c0 100644
  pub mod sys;
  
 diff --git a/src/header/pwd/mod.rs b/src/header/pwd/mod.rs
-index a4e7091f..9d460ece 100644
+index a4e7091f..5f84eaeb 100644
 --- a/src/header/pwd/mod.rs
 +++ b/src/header/pwd/mod.rs
-@@ -22,12 +22,12 @@ use crate::{
+@@ -20,18 +20,18 @@ use crate::{
+     raw_cell::RawCell,
+ };
  
- #[cfg(target_os = "linux")]
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "jarvis"))]
  mod linux;
--#[cfg(target_os = "redox")]
-+#[cfg(any(target_os = "redox", target_os = "jarvis"))]
+ #[cfg(target_os = "redox")]
  mod redox;
  
- #[cfg(target_os = "linux")]
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "jarvis"))]
  use self::linux as sys;
--#[cfg(target_os = "redox")]
-+#[cfg(any(target_os = "redox", target_os = "jarvis"))]
+ #[cfg(target_os = "redox")]
  use self::redox as sys;
  
  /// cbindgen:ignore
-@@ -35,7 +35,7 @@ use self::redox as sys;
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "jarvis"))]
  const SEPARATOR: u8 = b':';
  
  /// cbindgen:ignore
--#[cfg(target_os = "redox")]
-+#[cfg(any(target_os = "redox", target_os = "jarvis"))]
- const SEPARATOR: u8 = b';';
- 
- /// See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/pwd.h.html>
 diff --git a/src/header/shadow/mod.rs b/src/header/shadow/mod.rs
-index d281d04a..2ca559e0 100644
+index d281d04a..ccf962cf 100644
 --- a/src/header/shadow/mod.rs
 +++ b/src/header/shadow/mod.rs
-@@ -28,7 +28,7 @@ use super::errno::{ENOENT, ERANGE};
- const SEPARATOR: char = ':';
+@@ -24,7 +24,7 @@ use crate::{
+ use super::errno::{ENOENT, ERANGE};
  
  /// cbindgen:ignore
--#[cfg(target_os = "redox")]
-+#[cfg(any(target_os = "redox", target_os = "jarvis"))]
- const SEPARATOR: char = ';';
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "jarvis"))]
+ const SEPARATOR: char = ':';
  
  /// cbindgen:ignore
 diff --git a/src/header/signal/mod.rs b/src/header/signal/mod.rs

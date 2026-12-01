@@ -313,6 +313,8 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
     let terminal = check_terminal(table, &mut buffer, checks);
     let pipes = check_pipes(table, &mut buffer, image, image_size, checks);
     let manager = check_processes(table, &mut buffer, root, pipes, terminal, checks);
+    setup_accounts(&mut buffer, root, checks);
+    check_accounts(&mut buffer, manager, root, pipes, checks);
 
     // A blocking audit read wakes up when an event arrives. Older events
     // are taken first, so only a new one can end the wait.
@@ -1908,7 +1910,203 @@ impl core::ops::Deref for OutputText {
     }
 }
 
-/// Runs the shell on the terminal until it exits.
+/// The account files a system starts with: root, without a password
+/// until one is set, and a group for ordinary users.
+const ACCOUNT_FILES: [(&str, &str, u32); 3] = [
+    ("etc/passwd", "root:x:0:0:root:/root:/bin/jsh\n", 0o644),
+    ("etc/group", "root:x:0:\nusers:x:100:\n", 0o644),
+    ("etc/shadow", "root::0:0:99999:7:::\n", 0o600),
+];
+
+/// Puts /etc, /home and /root on the data disk, mounted over the
+/// directories in memory, so accounts and homes last; without a disk they
+/// stay in memory. Writes the account files where there are none yet.
+fn setup_accounts(buffer: &mut MessageBuffer, root: File, checks: &mut Checks) {
+    use jarvis_user::file::{CREATE, DIRECTORY, EXCLUSIVE, READ_ACCESS, WRITE_ACCESS};
+    let on_disk = root.stat_path(buffer, "mnt/data").is_ok();
+    for (name, mode) in [("etc", 0o755), ("home", 0o755), ("root", 0o700)] {
+        let _ = root.mkdir(buffer, name, mode);
+        if !on_disk {
+            continue;
+        }
+        let mut path = alloc_path::Long::new("mnt/data/");
+        path.push(name);
+        let _ = root.mkdir(buffer, &path, mode);
+        let mounted = root
+            .open(buffer, &path, DIRECTORY | READ_ACCESS, 0)
+            .is_ok_and(|directory| {
+                let ok = root.mount(buffer, name, directory).is_ok();
+                directory.close();
+                ok
+            });
+        checks.check(mounted, "mount a directory of the data disk for accounts");
+    }
+    for (path, text, mode) in ACCOUNT_FILES {
+        // Only where there is none: the disk keeps what was set before.
+        if let Ok(file) = root.open(buffer, path, CREATE | EXCLUSIVE | WRITE_ACCESS, mode) {
+            let written = file.write(buffer, text.as_bytes()).is_ok();
+            file.close();
+            checks.check(written, "write an account file");
+        }
+    }
+    let shadow = root.stat_path(buffer, "etc/shadow");
+    checks.check(
+        shadow.is_ok_and(|stat| stat.mode & 0o777 == 0o600 && stat.uid == 0),
+        "/etc/shadow is root's alone",
+    );
+    let where_ = if on_disk {
+        "on the data disk"
+    } else {
+        "in memory"
+    };
+    let _ = println!(checks.console, "accounts: /etc, /home and /root {where_}");
+}
+
+/// Runs `args` (a program in /bin and its arguments) as root with `input`
+/// as its standard input, both outputs into `output`. Returns how many
+/// bytes it printed and its exit status.
+fn run_program(
+    buffer: &mut MessageBuffer,
+    manager: jarvis_user::process::Manager,
+    root: File,
+    pipes: File,
+    args: &[&str],
+    input: &[u8],
+    output: &mut [u8],
+) -> (
+    usize,
+    Result<jarvis_user::process::Status, jarvis_user::process::Error>,
+) {
+    use jarvis_user::file::READ_ACCESS;
+    use jarvis_user::process::{SLOT_PIPES, SLOT_ROOT};
+    let program = require_file(root.open(buffer, &bin_path(args[0]), READ_ACCESS, 0), 230);
+    let (in_reader, in_writer) = require_file(pipes.pipe(buffer), 231);
+    let (out_reader, out_writer) = require_file(pipes.pipe(buffer), 232);
+    let files = [
+        (0, in_reader.cap()),
+        (1, out_writer.cap()),
+        (2, out_writer.cap()),
+        (SLOT_ROOT, root.cap()),
+        (SLOT_PIPES, pipes.cap()),
+    ];
+    let started = manager.spawn(buffer, program, args, &["PATH=/bin", "HOME=/"], "/", &files);
+    program.close();
+    in_reader.close();
+    out_writer.close();
+    // The input fits in the pipe, so writing it all before reading cannot
+    // stall.
+    let _ = in_writer.write(buffer, input);
+    in_writer.close();
+    let n = out_reader.read_full(buffer, output).unwrap_or(0);
+    out_reader.close();
+    (
+        n,
+        started.and_then(|pid| manager.wait(buffer, pid as i64, 0)),
+    )
+}
+
+/// What the accounts check runs, as root, and what it must print. The
+/// account it makes has a name and id no person's would have.
+const ACCOUNTS_SCRIPT: &str = "\
+userdel -r boot-check 2>/dev/null
+useradd -u 4242 -c 'Boot check' boot-check && echo added
+id boot-check
+cut -d: -f1,3,4,5,6,7 < /etc/passwd | tail -n 1
+stat -c '%U %G %a' /home/boot-check
+printf 'secret\\nsecret\\n' | passwd boot-check
+su boot-check -c 'id; whoami; pwd; cat /etc/shadow 2>/dev/null || echo no shadow for users'
+su - boot-check -c 'pwd; echo mine > note && stat -c %U note'
+su boot-check -c 'su root -c id' 2>/dev/null || echo users cannot su
+";
+const ACCOUNTS_OUTPUT: &str = "\
+added
+uid=4242(boot-check) gid=4242(boot-check) groups=4242(boot-check)
+boot-check:4242:4242:Boot check:/home/boot-check:/bin/jsh
+boot-check boot-check 700
+Changing the password of boot-check.
+passwd: password updated for boot-check
+uid=4242(boot-check) gid=4242(boot-check) groups=4242(boot-check)
+boot-check
+/
+no shadow for users
+/home/boot-check
+boot-check
+users cannot su
+";
+
+/// Accounts: adds a user, sets its password, runs things as it, logs in
+/// as it (after a wrong password), and removes it again.
+fn check_accounts(
+    buffer: &mut MessageBuffer,
+    manager: jarvis_user::process::Manager,
+    root: File,
+    pipes: File,
+    checks: &mut Checks,
+) {
+    use jarvis_user::process::EXITED;
+    let mut output = [0u8; 1024];
+    let (n, status) = run_program(
+        buffer,
+        manager,
+        root,
+        pipes,
+        &["jsh", "-c", ACCOUNTS_SCRIPT],
+        b"",
+        &mut output,
+    );
+    let printed = core::str::from_utf8(&output[..n]).unwrap_or("(not text)");
+    if printed != ACCOUNTS_OUTPUT || !status.is_ok_and(|s| s.how == EXITED && s.value == 0) {
+        let _ = println!(checks.console, "the accounts script printed ({status:?}):");
+        for line in printed.lines() {
+            let _ = println!(checks.console, "  {line}");
+        }
+    }
+    checks.check(
+        printed == ACCOUNTS_OUTPUT,
+        "add a user, set its password, act as it",
+    );
+
+    // Logging in: a wrong password first, then the right one; the shell
+    // it starts reads the rest.
+    let input = b"boot-check\nwrong\nboot-check\nsecret\nid -un\npwd\nexit\n";
+    let (n, status) = run_program(buffer, manager, root, pipes, &["login"], input, &mut output);
+    let printed = core::str::from_utf8(&output[..n]).unwrap_or("(not text)");
+    let logged_in = printed.matches("Login incorrect").count() == 1
+        && printed.ends_with("boot-check\n/home/boot-check\n")
+        && status.is_ok_and(|s| s.how == EXITED && s.value == 0);
+    if !logged_in {
+        let _ = println!(checks.console, "login printed ({status:?}):");
+        for line in printed.lines() {
+            let _ = println!(checks.console, "  {line}");
+        }
+    }
+    checks.check(logged_in, "log in, after a wrong password");
+
+    let (n, _) = run_program(
+        buffer,
+        manager,
+        root,
+        pipes,
+        &[
+            "jsh",
+            "-c",
+            "userdel -r boot-check; id boot-check 2>/dev/null || echo removed; ls /home/boot-check 2>/dev/null",
+        ],
+        b"",
+        &mut output,
+    );
+    checks.check(&output[..n] == b"removed\n", "remove the user and its home");
+    let _ = println!(
+        checks.console,
+        "accounts: useradd, passwd, su, login and userdel work"
+    );
+}
+
+/// `login`'s exit code for the end of input at its prompt.
+const LOGIN_END_OF_INPUT: u64 = 2;
+
+/// Runs `login` on the terminal, again each time the session it started
+/// ends, as a getty does, until Ctrl-D at its prompt.
 #[allow(clippy::too_many_arguments)]
 fn interactive_shell(
     buffer: &mut MessageBuffer,
@@ -1920,12 +2118,12 @@ fn interactive_shell(
     checks: &mut Checks,
 ) {
     use jarvis_user::file::READ_ACCESS;
-    use jarvis_user::process::{SLOT_PIPES, SLOT_ROOT};
+    use jarvis_user::process::{EXITED, SLOT_PIPES, SLOT_ROOT};
     let _ = terminal.write(
         buffer,
-        b"\nJarvis shell. Programs are in /bin; 'help' lists the built-ins, Ctrl-D or 'exit' powers off.\n\n",
+        b"\nJarvis. Log in; root has no password until you set one with passwd. \
+          Ctrl-D at the login prompt powers off.\n\n",
     );
-    let shell = require_file(root.open(buffer, "bin/jsh", READ_ACCESS, 0), 180);
     let all = [
         (0, terminal.cap()),
         (1, terminal.cap()),
@@ -1937,22 +2135,20 @@ fn interactive_shell(
             assistant.unwrap_or(terminal.cap()),
         ),
     ];
-    // The shell, and what it starts, can ask the assistant if it runs.
+    // The session, and what it starts, can ask the assistant if it runs.
     let files = &all[..if assistant.is_some() { 6 } else { 5 }];
-    let started = manager.spawn(
-        buffer,
-        shell,
-        &["jsh"],
-        &["PATH=/bin", "HOME=/", "TERM=vt100"],
-        "/",
-        files,
-    );
-    shell.close();
-    match started.and_then(|pid| manager.wait(buffer, pid as i64, 0)) {
-        Ok(_) => {}
-        Err(error) => {
-            let _ = println!(checks.console, "the shell failed: {error:?}");
-            checks.failures += 1;
+    loop {
+        let login = require_file(root.open(buffer, "bin/login", READ_ACCESS, 0), 180);
+        let started = manager.spawn(buffer, login, &["login"], &["TERM=vt100"], "/", files);
+        login.close();
+        match started.and_then(|pid| manager.wait(buffer, pid as i64, 0)) {
+            Ok(status) if status.how == EXITED && status.value == LOGIN_END_OF_INPUT => return,
+            Ok(_) => {}
+            Err(error) => {
+                let _ = println!(checks.console, "login failed: {error:?}");
+                checks.failures += 1;
+                return;
+            }
         }
     }
 }

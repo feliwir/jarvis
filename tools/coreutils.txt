@@ -30,3 +30,7 @@ uname
 uniq
 wc
 yes
+whoami
+chmod
+chown
+chgrp
