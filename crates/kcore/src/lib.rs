@@ -12,3 +12,6 @@ pub mod elf;
 pub mod frame;
 pub mod heap;
 pub mod sync;
+
+#[cfg(kani)]
+mod proofs;

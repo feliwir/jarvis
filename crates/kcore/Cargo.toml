@@ -7,3 +7,7 @@ license.workspace = true
 
 [dependencies]
 jarvis-abi.workspace = true
+
+[lints.rust]
+# Set by Kani when it checks the proofs.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

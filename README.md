@@ -164,6 +164,7 @@ sudo apt install qemu-system-x86 ovmf
 | `cargo run-x86 -- checks` | Only the checks; exits 0 if every one passes |
 | `cargo run-x86 -- shell` | Always opens the shell after the checks |
 | `cd fuzz && cargo +nightly fuzz run cspace` | Fuzzes the capability store against a model; `elf` fuzzes the program loader's parser. Needs `cargo install cargo-fuzz` and a nightly toolchain |
+| `cargo kani -p jarvis-abi -p jarvis-kcore` | Checks the proofs: the packing of system-call arguments, the frame allocator, the kernel heap and the audit ring. Needs `cargo install --locked kani-verifier && cargo kani setup` |
 
 Where this user may use `/dev/kvm`, QEMU runs with hardware
 virtualisation and the host's CPU (set `JARVIS_KVM=0` to emulate instead),

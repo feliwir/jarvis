@@ -53,6 +53,9 @@ pub mod boot;
 pub mod info;
 pub mod syscall;
 
+#[cfg(kani)]
+mod proofs;
+
 /// What a capability lets its holder do.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
