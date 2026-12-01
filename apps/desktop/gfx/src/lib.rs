@@ -317,7 +317,12 @@ impl Canvas {
             let Some(target) = out.get_mut(y * stride..y * stride + row.min(stride)) else {
                 break;
             };
-            for (from, to) in line.chunks_exact(4).zip(target.chunks_exact_mut(4)) {
+            for (from, to) in line
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(target.as_chunks_mut::<4>().0)
+            {
                 to[0] = from[2];
                 to[1] = from[1];
                 to[2] = from[0];
