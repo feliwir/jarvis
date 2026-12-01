@@ -11,6 +11,11 @@
 //! is released, the process is gone. Process 1 is init, which holds badge
 //! 1 from the start and has no process capability here.
 //!
+//! It also keeps each process's user and group ids (`proto::Ids`): they
+//! pass to children, change only as Unix allows, and decide who may
+//! signal whom. What a process may do with files is not decided here but
+//! by the directory capabilities it holds.
+//!
 //! Started by init with its endpoint (all rights) and a large memory
 //! budget, from which every process it starts gets [`CHILD_BUDGET`] or the
 //! amount its parent asked for.
@@ -22,7 +27,7 @@ extern crate alloc;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use jarvis_proto::process::{self as proto, Error};
+use jarvis_proto::process::{self as proto, Error, Ids};
 use jarvis_user::file::File;
 use jarvis_user::server::{Answer, serve};
 use jarvis_user::{
@@ -56,6 +61,8 @@ struct Startup {
     /// Slot, rights to pass it on with, and the capability; `None` once
     /// the child has fetched it.
     files: Vec<(u64, Rights, Option<CapId>)>,
+    /// Ids for the child other than the parent's (`SPAWN_IDS`).
+    ids: Option<Ids>,
 }
 
 impl Startup {
@@ -89,11 +96,13 @@ struct Process {
     grown: u64,
     /// The program's name: its first argument, without directories.
     name: Vec<u8>,
+    ids: Ids,
 }
 
 impl Process {
-    fn new(parent: Pid, group: Pid, session: Pid) -> Self {
+    fn new(parent: Pid, group: Pid, session: Pid, ids: Ids) -> Self {
         Self {
+            ids,
             parent,
             group,
             session,
@@ -215,6 +224,32 @@ impl Manager {
                 building.files.push((a, rights, Some(cap)));
                 done([0; 3])
             }
+            proto::SPAWN_IDS => {
+                let ids = Ids::parse(&buffer.data()[..request.length]).ok_or(Error::BadRequest)?;
+                let process = self.process(pid);
+                if !process.ids.may_become(&ids) {
+                    return Err(Error::NotPermitted);
+                }
+                process.building.as_mut().ok_or(Error::BadRequest)?.ids = Some(ids);
+                done([0; 3])
+            }
+            proto::IDS => {
+                let length = self.process(pid).ids.write(buffer.data_mut());
+                Ok(Answer::Reply {
+                    words: [0; 4],
+                    cap: None,
+                    length,
+                })
+            }
+            proto::SET_IDS => {
+                let ids = Ids::parse(&buffer.data()[..request.length]).ok_or(Error::BadRequest)?;
+                let process = self.process(pid);
+                if !process.ids.may_become(&ids) {
+                    return Err(Error::NotPermitted);
+                }
+                process.ids = ids;
+                done([0; 3])
+            }
             proto::SPAWN_START => {
                 let program = request.cap.ok_or(Error::BadRequest)?;
                 let budget = if b == 0 { CHILD_BUDGET } else { b };
@@ -223,11 +258,11 @@ impl Manager {
             proto::SPAWN_EXITED => {
                 let pid = self.next_pid;
                 self.next_pid += 1;
-                let (group, session) = {
+                let (group, session, ids) = {
                     let process = self.process(pid_of_caller(request));
-                    (process.group, process.session)
+                    (process.group, process.session, process.ids)
                 };
-                let mut child = Process::new(request.badge, group, session);
+                let mut child = Process::new(request.badge, group, session, ids);
                 child.state = State::Ended(proto::EXITED, a & 0xff);
                 self.processes.insert(pid, child);
                 done([pid, 0, 0])
@@ -291,6 +326,7 @@ impl Manager {
                         parent: process.parent,
                         ended: matches!(process.state, State::Ended(..)),
                         name_len: name.len() as u8,
+                        uid: process.ids.uid[proto::EFFECTIVE],
                     };
                     let out = &mut buffer.data_mut()[length..length + size];
                     out[..proto::ProcessEntry::SIZE].copy_from_slice(&entry.to_bytes());
@@ -356,6 +392,7 @@ impl Manager {
                     .to_vec()
             })
             .unwrap_or_default();
+        let ids = startup.ids.unwrap_or(self.process(parent).ids).after_exec();
         let release = |startup: Startup| {
             startup.release();
             let _ = cap_delete(program);
@@ -393,6 +430,7 @@ impl Manager {
             // The old program ends; the process lives on in the new one.
             let process = self.process(parent);
             process.name = name;
+            process.ids = ids;
             let old = process.task.replace(task);
             if let Some(old_startup) = process.startup.replace(startup) {
                 old_startup.release();
@@ -409,7 +447,7 @@ impl Manager {
             let parent = self.process(parent);
             (parent.group, parent.session)
         };
-        let mut process = Process::new(parent, group, session);
+        let mut process = Process::new(parent, group, session, ids);
         process.task = Some(task);
         process.name = name;
         process.startup = Some(startup);
@@ -504,6 +542,7 @@ impl Manager {
     }
 
     fn kill(&mut self, pid: Pid, target: i64, signal: u64) -> Outcome {
+        let sender = self.processes[&pid].ids;
         let targets: Vec<Pid> = self
             .processes
             .iter()
@@ -521,10 +560,20 @@ impl Manager {
         if targets.is_empty() {
             return Err(Error::NotFound);
         }
+        // Unix answers a group or everyone if any one may be signalled, and
+        // signals those; a single target must be allowed.
+        let allowed: Vec<Pid> = targets
+            .iter()
+            .copied()
+            .filter(|id| sender.may_signal(&self.processes[id].ids))
+            .collect();
+        if allowed.is_empty() {
+            return Err(Error::NotPermitted);
+        }
         if signal == 0 {
             return done([0; 3]);
         }
-        for id in targets {
+        for id in allowed {
             match self.processes[&id].task {
                 Some(task) => {
                     let _ = kill(task, signal);
@@ -553,7 +602,7 @@ extern "C" fn _start(_arg: u64, endpoint: u64, console: u64) -> ! {
     };
     manager
         .processes
-        .insert(INIT, Process::new(NO_PARENT, INIT, INIT));
+        .insert(INIT, Process::new(NO_PARENT, INIT, INIT, Ids::ROOT));
     manager.process(INIT).name = b"init".to_vec();
     if let Some(console) = CapId::from_raw(console) {
         let _ = jarvis_user::println!(console, "managing processes");

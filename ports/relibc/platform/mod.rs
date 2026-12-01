@@ -47,6 +47,7 @@ use crate::{
 mod epoll;
 mod fd;
 mod fork;
+mod ids;
 mod ipc;
 mod kernel;
 mod native;
@@ -315,8 +316,17 @@ impl Pal for Sys {
         result.map(drop)
     }
 
-    fn fchownat(_fildes: c_int, _path: CStr, _owner: uid_t, _group: gid_t, _flags: c_int) -> Result<()> {
-        Ok(())
+    fn fchownat(dirfd: c_int, path: CStr, owner: uid_t, group: gid_t, flags: c_int) -> Result<()> {
+        // -1 keeps an id; so does u32::MAX for the servers.
+        let args = [owner as u32 as u64, group as u32 as u64, 0];
+        let path = path_bytes(path);
+        if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
+            return ipc::file_call(fd::cap(dirfd)?, proto::CHOWN, args, &[]).map(drop);
+        }
+        let (cap, _) = fd::open_path(dirfd, path, proto::READ_ACCESS, 0)?;
+        let result = ipc::file_call(cap, proto::CHOWN, args, &[]);
+        kernel::cap_delete(cap);
+        result.map(drop)
     }
 
     fn fdatasync(_fildes: c_int) -> Result<()> {
@@ -506,19 +516,30 @@ impl Pal for Sys {
     }
 
     fn getegid() -> gid_t {
-        0
+        ids::current().gid[jarvis_proto::process::EFFECTIVE] as gid_t
     }
 
     fn geteuid() -> uid_t {
-        0
+        ids::current().uid[jarvis_proto::process::EFFECTIVE] as uid_t
     }
 
     fn getgid() -> gid_t {
-        0
+        ids::current().gid[jarvis_proto::process::REAL] as gid_t
     }
 
-    fn getgroups(_list: Out<[gid_t]>) -> Result<c_int> {
-        Ok(0)
+    fn getgroups(mut list: Out<[gid_t]>) -> Result<c_int> {
+        let ids = ids::current();
+        let groups = ids.groups();
+        if list.is_empty() {
+            return Ok(groups.len() as c_int);
+        }
+        if list.len() < groups.len() {
+            return Err(Errno(EINVAL));
+        }
+        for (index, &group) in groups.iter().enumerate() {
+            list.index(index).write(group as gid_t);
+        }
+        Ok(groups.len() as c_int)
     }
 
     fn getpagesize() -> usize {
@@ -559,15 +580,21 @@ impl Pal for Sys {
     }
 
     fn getresgid(rgid: Option<Out<gid_t>>, egid: Option<Out<gid_t>>, sgid: Option<Out<gid_t>>) -> Result<()> {
-        for mut out in [rgid, egid, sgid].into_iter().flatten() {
-            out.write(0);
+        let ids = ids::current();
+        for (out, id) in [rgid, egid, sgid].into_iter().zip(ids.gid) {
+            if let Some(mut out) = out {
+                out.write(id as gid_t);
+            }
         }
         Ok(())
     }
 
     fn getresuid(ruid: Option<Out<uid_t>>, euid: Option<Out<uid_t>>, suid: Option<Out<uid_t>>) -> Result<()> {
-        for mut out in [ruid, euid, suid].into_iter().flatten() {
-            out.write(0);
+        let ids = ids::current();
+        for (out, id) in [ruid, euid, suid].into_iter().zip(ids.uid) {
+            if let Some(mut out) = out {
+                out.write(id as uid_t);
+            }
         }
         Ok(())
     }
@@ -608,7 +635,7 @@ impl Pal for Sys {
     }
 
     fn getuid() -> uid_t {
-        0
+        ids::current().uid[jarvis_proto::process::REAL] as uid_t
     }
 
     fn linkat(fd1: c_int, oldpath: CStr, fd2: c_int, newpath: CStr, _flags: c_int) -> Result<()> {
@@ -925,8 +952,19 @@ impl Pal for Sys {
         Ok(())
     }
 
-    unsafe fn setgroups(_size: size_t, _list: *const gid_t) -> Result<()> {
-        Ok(())
+    unsafe fn setgroups(size: size_t, list: *const gid_t) -> Result<()> {
+        if size > jarvis_proto::process::Ids::GROUPS_MAX {
+            return Err(Errno(EINVAL));
+        }
+        let mut groups = [0u32; jarvis_proto::process::Ids::GROUPS_MAX];
+        for (index, group) in groups[..size].iter_mut().enumerate() {
+            // SAFETY: the caller passes `size` group ids.
+            *group = unsafe { *list.add(index) } as u32;
+        }
+        ids::change(|ids| {
+            ids.set_groups(&groups[..size]);
+            Ok(())
+        })
     }
 
     fn setpgid(pid: pid_t, pgid: pid_t) -> Result<()> {
@@ -937,12 +975,26 @@ impl Pal for Sys {
         Ok(())
     }
 
-    fn setresgid(_rgid: gid_t, _egid: gid_t, _sgid: gid_t) -> Result<()> {
-        Ok(())
+    fn setresgid(rgid: gid_t, egid: gid_t, sgid: gid_t) -> Result<()> {
+        ids::change(|ids| {
+            for (id, new) in ids.gid.iter_mut().zip([rgid, egid, sgid]) {
+                if new != -1 {
+                    *id = new as u32;
+                }
+            }
+            Ok(())
+        })
     }
 
-    fn setresuid(_ruid: uid_t, _euid: uid_t, _suid: uid_t) -> Result<()> {
-        Ok(())
+    fn setresuid(ruid: uid_t, euid: uid_t, suid: uid_t) -> Result<()> {
+        ids::change(|ids| {
+            for (id, new) in ids.uid.iter_mut().zip([ruid, euid, suid]) {
+                if new != -1 {
+                    *id = new as u32;
+                }
+            }
+            Ok(())
+        })
     }
 
     fn setsid() -> Result<c_int> {

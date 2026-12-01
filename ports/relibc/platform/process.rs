@@ -173,6 +173,13 @@ fn start(
     replace: bool,
 ) -> Result<pid_t> {
     call(proto::SPAWN_BEGIN, [0; 3], &[], None)?;
+    if super::fork::in_child()
+        && let Some(ids) = super::ids::for_child()
+    {
+        let mut record = [0u8; proto::Ids::SIZE];
+        let length = ids.write(&mut record);
+        call(proto::SPAWN_IDS, [0; 3], &record[..length], None)?;
+    }
     let mut block = Vec::new();
     block.extend_from_slice(&proto::Block::header(args.len() as u32, env.len() as u32));
     for string in args.iter().chain(env) {

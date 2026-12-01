@@ -13,7 +13,8 @@
 //! What does not work is a child that keeps running the parent's code
 //! after `fork`; programs that need that cannot run on Jarvis. Other
 //! threads of the parent see the child's descriptor table while its branch
-//! runs.
+//! runs. Its changes of user and group ids are kept the same way (see
+//! `ids`).
 
 use alloc::vec::Vec;
 use core::{
@@ -207,6 +208,7 @@ pub fn fork() -> Result<pid_t> {
             let parent_cwd = state.cwd.clone();
             drop(state);
             unsafe { PARENT = Some((parent_table, parent_cwd)) };
+            super::ids::fork_enter();
             IN_CHILD.set(true);
             Ok(0)
         }
@@ -229,6 +231,7 @@ pub fn fork() -> Result<pid_t> {
 /// returns `pid`.
 pub fn resume(pid: pid_t) -> ! {
     IN_CHILD.set(false);
+    super::ids::fork_leave();
     let mut state = fd::STATE.lock();
     // SAFETY: set by `fork` for this branch, which only this thread runs.
     let (table, cwd) = unsafe { (*core::ptr::addr_of_mut!(PARENT)).take() }

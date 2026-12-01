@@ -290,8 +290,16 @@ editing itself is tested on the host.
 - The assistant's answers are only as good as the model. Qwen2.5-1.5B
   answers from the facts it is given; it still decodes greedily, without a
   penalty for repeating itself.
-- There are no users or permissions; every process runs as root (uid 0)
-  and sees the root it was given.
+- Users are Unix-like but not finished: files have owners and permission
+  bits, which the file servers check against the credentials carried by
+  the caller's directory capability. Processes have real, effective and
+  saved ids (the process manager keeps them; `setuid` and the like swap the
+  process's root directory for a view as the new user). There are no
+  accounts or login yet; everything starts as root. Set-user-id bits on
+  programs are not honoured: the process manager cannot tell a genuine
+  file server's answer from a forged one. A process whose real id is root
+  but whose effective and saved ids are not cannot become root again after
+  `exec`.
 - The kernel ends the run when no thread can continue and nothing is waiting
   for an interrupt or input, which suits the boot checks but not a real
   system.

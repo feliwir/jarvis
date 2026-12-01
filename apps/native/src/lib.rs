@@ -154,6 +154,8 @@ pub struct Process {
     pub parent: u64,
     pub ended: bool,
     pub name: String,
+    /// Effective user id.
+    pub uid: u32,
 }
 
 /// Every process the process manager knows.
@@ -174,6 +176,7 @@ pub fn processes() -> Result<Vec<Process>, SysError> {
                 parent: entry.parent,
                 ended: entry.ended,
                 name: String::from_utf8_lossy(name).into_owned(),
+                uid: entry.uid,
             });
             rest = after;
         }

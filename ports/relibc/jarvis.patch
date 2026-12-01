@@ -568,7 +568,7 @@ index fd3db59f..34821f12 100755
  
      if unsafe { readlink(localtime.as_ptr().cast(), buffer.as_mut_ptr().cast(), BSIZE) } == -1 {
 diff --git a/src/header/unistd/mod.rs b/src/header/unistd/mod.rs
-index 6ac91232..c3856240 100644
+index 6ac91232..6b86829b 100644
 --- a/src/header/unistd/mod.rs
 +++ b/src/header/unistd/mod.rs
 @@ -386,7 +386,7 @@ pub unsafe extern "C" fn execvp(file: *const c_char, argv: *const *mut c_char) -
@@ -589,6 +589,42 @@ index 6ac91232..c3856240 100644
      {
          let mut lim = mem::MaybeUninit::<sys_resource::rlimit>::uninit();
          let r = unsafe {
+@@ -1087,9 +1087,13 @@ pub extern "C" fn seteuid(uid: uid_t) -> c_int {
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/setgid.html>.
+ #[unsafe(no_mangle)]
+ pub extern "C" fn setgid(gid: gid_t) -> c_int {
+-    Sys::setresgid(gid, gid, -1)
+-        .map(|()| 0)
+-        .or_minus_one_errno()
++    // As for `setuid`.
++    let result = if Sys::geteuid() == 0 {
++        Sys::setresgid(gid, gid, gid)
++    } else {
++        Sys::setresgid(-1, gid, -1)
++    };
++    result.map(|()| 0).or_minus_one_errno()
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/setpgid.html>.
+@@ -1172,9 +1176,15 @@ pub extern "C" fn setsid() -> pid_t {
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/setuid.html>.
+ #[unsafe(no_mangle)]
+ pub extern "C" fn setuid(uid: uid_t) -> c_int {
+-    Sys::setresuid(uid, uid, -1)
+-        .map(|()| 0)
+-        .or_minus_one_errno()
++    // As POSIX says: with privileges, all three ids; otherwise only the
++    // effective one. Leaving the saved id root would let the process
++    // become root again.
++    let result = if Sys::geteuid() == 0 {
++        Sys::setresuid(uid, uid, uid)
++    } else {
++        Sys::setresuid(-1, uid, -1)
++    };
++    result.map(|()| 0).or_minus_one_errno()
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/sleep.html>.
 diff --git a/src/header/unistd/sysconf.rs b/src/header/unistd/sysconf.rs
 index 50a40fe6..5dde0492 100644
 --- a/src/header/unistd/sysconf.rs

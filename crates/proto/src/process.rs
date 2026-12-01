@@ -36,6 +36,11 @@ pub const SPAWN_START: u64 = 4;
 /// that code. Stands in for a child whose start failed before it could
 /// run, so the parent can wait for it as for any other.
 pub const SPAWN_EXITED: u64 = 5;
+/// Data: an [`Ids`] record. The child starts with these ids instead of
+/// the parent's; the parent must be allowed to change to them
+/// ([`Ids::may_become`]). For a child's branch after `fork` that changed
+/// its ids before `exec`.
+pub const SPAWN_IDS: u64 = 6;
 /// [`SPAWN_START`] flag: the new program replaces the caller, keeping its
 /// process id; the caller ends once the new program runs (`exec`).
 pub const REPLACE: u64 = 1;
@@ -77,6 +82,13 @@ pub const SET_GROUP: u64 = 23;
 pub const GROUP: u64 = 24;
 /// → `[new session and group id]`.
 pub const NEW_SESSION: u64 = 25;
+/// → data: the caller's [`Ids`].
+pub const IDS: u64 = 28;
+/// Data: an [`Ids`] record. Changes the caller's ids, if it may
+/// ([`Ids::may_become`]). Only the record changes: what the process may
+/// do with files is in its directory capabilities, which it changes
+/// itself (`jarvis_proto::file::AS_USER`).
+pub const SET_IDS: u64 = 29;
 
 /// Set in the argument a process's entry point receives when the manager
 /// started it; the rest is its process id. The first capability handle is
@@ -146,6 +158,122 @@ impl Error {
     }
 }
 
+/// The user and group ids of a process, as Unix keeps them: real (who
+/// started it), effective (whose rights it uses), saved (an effective id
+/// it may return to), and the further groups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ids {
+    /// Real, effective, saved.
+    pub uid: [u32; 3],
+    pub gid: [u32; 3],
+    groups: [u32; Ids::GROUPS_MAX],
+    group_count: usize,
+}
+
+pub const REAL: usize = 0;
+pub const EFFECTIVE: usize = 1;
+pub const SAVED: usize = 2;
+
+impl Ids {
+    pub const GROUPS_MAX: usize = crate::file::Credentials::GROUPS_MAX;
+    /// Largest record.
+    pub const SIZE: usize = 28 + 4 * Self::GROUPS_MAX;
+    pub const ROOT: Self = Self {
+        uid: [0; 3],
+        gid: [0; 3],
+        groups: [0; Self::GROUPS_MAX],
+        group_count: 0,
+    };
+
+    pub fn groups(&self) -> &[u32] {
+        &self.groups[..self.group_count]
+    }
+
+    /// Replaces the further groups; only the first
+    /// [`GROUPS_MAX`](Self::GROUPS_MAX) count.
+    pub fn set_groups(&mut self, groups: &[u32]) {
+        self.group_count = groups.len().min(Self::GROUPS_MAX);
+        self.groups = [0; Self::GROUPS_MAX];
+        self.groups[..self.group_count].copy_from_slice(&groups[..self.group_count]);
+    }
+
+    /// Who the process acts as towards files.
+    pub fn effective(&self) -> crate::file::Credentials {
+        crate::file::Credentials::new(self.uid[EFFECTIVE], self.gid[EFFECTIVE], self.groups())
+    }
+
+    /// Whether a process with these ids may change them to `new`, as
+    /// `setresuid`, `setresgid` and `setgroups` allow: with effective user
+    /// id 0 to anything; otherwise each user id only to one of its current
+    /// three, each group id likewise, and the further groups not at all.
+    /// Any chain of such changes ends at ids this allows in one step.
+    pub fn may_become(&self, new: &Self) -> bool {
+        self.uid[EFFECTIVE] == 0
+            || (new.uid.iter().all(|id| self.uid.contains(id))
+                && new.gid.iter().all(|id| self.gid.contains(id))
+                && new.groups() == self.groups())
+    }
+
+    /// The ids after starting a program: the saved ids become the
+    /// effective ones.
+    pub fn after_exec(mut self) -> Self {
+        self.uid[SAVED] = self.uid[EFFECTIVE];
+        self.gid[SAVED] = self.gid[EFFECTIVE];
+        self
+    }
+
+    /// Whether a process with these ids may send a signal to one with
+    /// `target`'s: as root, or with a real or effective user id that is
+    /// the target's real or saved one.
+    pub fn may_signal(&self, target: &Self) -> bool {
+        self.uid[EFFECTIVE] == 0
+            || [self.uid[REAL], self.uid[EFFECTIVE]]
+                .iter()
+                .any(|id| *id == target.uid[REAL] || *id == target.uid[SAVED])
+    }
+
+    /// Writes the record into `out` (at least [`SIZE`](Self::SIZE)
+    /// bytes): the three user ids, the three group ids, the count of
+    /// further groups and the groups, each a little-endian `u32`. Returns
+    /// its length.
+    pub fn write(&self, out: &mut [u8]) -> usize {
+        let count = [self.group_count as u32];
+        let words = self
+            .uid
+            .iter()
+            .chain(&self.gid)
+            .chain(&count)
+            .chain(self.groups());
+        let mut length = 0;
+        for word in words {
+            out[length..length + 4].copy_from_slice(&word.to_le_bytes());
+            length += 4;
+        }
+        length
+    }
+
+    pub fn parse(data: &[u8]) -> Option<Self> {
+        let word = |index: usize| {
+            data.get(index * 4..index * 4 + 4)
+                .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+        };
+        let count = word(6)? as usize;
+        if count > Self::GROUPS_MAX || data.len() != 28 + 4 * count {
+            return None;
+        }
+        let mut ids = Self {
+            uid: [word(0)?, word(1)?, word(2)?],
+            gid: [word(3)?, word(4)?, word(5)?],
+            groups: [0; Self::GROUPS_MAX],
+            group_count: count,
+        };
+        for (index, group) in ids.groups[..count].iter_mut().enumerate() {
+            *group = word(7 + index)?;
+        }
+        Some(ids)
+    }
+}
+
 /// One process in a [`LIST`] answer: a fixed header, then the name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProcessEntry {
@@ -154,10 +282,12 @@ pub struct ProcessEntry {
     /// Ended but not yet waited for.
     pub ended: bool,
     pub name_len: u8,
+    /// Effective user id.
+    pub uid: u32,
 }
 
 impl ProcessEntry {
-    pub const SIZE: usize = 18;
+    pub const SIZE: usize = 22;
 
     pub fn to_bytes(self) -> [u8; Self::SIZE] {
         let mut bytes = [0; Self::SIZE];
@@ -165,6 +295,7 @@ impl ProcessEntry {
         bytes[8..16].copy_from_slice(&self.parent.to_le_bytes());
         bytes[16] = self.ended as u8;
         bytes[17] = self.name_len;
+        bytes[18..22].copy_from_slice(&self.uid.to_le_bytes());
         bytes
     }
 
@@ -176,6 +307,7 @@ impl ProcessEntry {
             parent: u64::from_le_bytes(header[8..16].try_into().ok()?),
             ended: header[16] != 0,
             name_len: header[17],
+            uid: u32::from_le_bytes(header[18..22].try_into().ok()?),
         };
         let rest = &data[Self::SIZE..];
         let len = entry.name_len as usize;
@@ -271,5 +403,52 @@ mod tests {
         // Missing the directory.
         assert!(Block::parse(&bytes[..8 + strings.len() - 5]).is_none());
         assert_eq!(Error::check(5), Err(Error::NoChildren));
+    }
+
+    fn user(uid: [u32; 3], gid: [u32; 3], groups: &[u32]) -> Ids {
+        let mut ids = Ids::ROOT;
+        ids.uid = uid;
+        ids.gid = gid;
+        ids.set_groups(groups);
+        ids
+    }
+
+    #[test]
+    fn ids_round_trip() {
+        let ids = user([1000, 1001, 1002], [100, 101, 102], &[7, 8]);
+        let mut bytes = [0; Ids::SIZE];
+        let length = ids.write(&mut bytes);
+        assert_eq!(length, 36);
+        assert_eq!(Ids::parse(&bytes[..length]), Some(ids));
+        assert_eq!(Ids::parse(&bytes[..length - 1]), None);
+        let full = user([0; 3], [0; 3], &[1; 20]);
+        assert_eq!(full.groups().len(), Ids::GROUPS_MAX);
+        assert_eq!(full.write(&mut bytes), Ids::SIZE);
+        assert_eq!(Ids::parse(&bytes), Some(full));
+    }
+
+    #[test]
+    fn ids_change_as_posix_allows() {
+        let root = Ids::ROOT;
+        let alice = user([1000; 3], [1000; 3], &[]);
+        let bob = user([1001; 3], [1001; 3], &[]);
+        // Root becomes anyone; others nobody else.
+        assert!(root.may_become(&alice));
+        assert!(!alice.may_become(&bob));
+        assert!(!alice.may_become(&root));
+        // Root with an effective id of a user: it may return, as the real
+        // and saved ids are still root.
+        let mut lent = Ids::ROOT;
+        lent.uid[EFFECTIVE] = 1000;
+        assert!(lent.may_become(&Ids::ROOT));
+        assert!(!lent.may_become(&bob));
+        // Only root changes the further groups.
+        assert!(!alice.may_become(&user([1000; 3], [1000; 3], &[0])));
+        // Signals: root to anyone, users to their own.
+        assert!(root.may_signal(&alice));
+        assert!(alice.may_signal(&alice));
+        assert!(!alice.may_signal(&bob));
+        assert!(!alice.may_signal(&root));
+        assert_eq!(lent.after_exec().uid, [0, 1000, 1000]);
     }
 }

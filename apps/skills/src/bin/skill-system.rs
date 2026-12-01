@@ -9,8 +9,8 @@ fn list_programs(_: &Value) -> Result<String, String> {
     let mut text = String::new();
     for process in processes.iter().filter(|p| !p.ended) {
         text.push_str(&format!(
-            "{} (process {}, started by process {})\n",
-            process.name, process.pid, process.parent
+            "{} (process {}, user {}, started by process {})\n",
+            process.name, process.pid, process.uid, process.parent
         ));
     }
     Ok(text)

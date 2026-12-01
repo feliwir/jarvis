@@ -3,12 +3,60 @@
 //! Prints one line per check and exits with the number of failures.
 
 use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::time::{Duration, Instant};
 
+// The libc crate leaves it out for Redox, whose C library this is.
+unsafe extern "C" {
+    fn setgroups(size: libc::size_t, list: *const libc::gid_t) -> libc::c_int;
+}
+
+/// Only root may read it.
+const PRIVATE: &str = "/tmp/private/secret";
+
+/// Run as user 1000 by `main`, through fork, setuid and exec: what a user
+/// may and may not do. Exits with the number of failures.
+fn as_user() -> i32 {
+    let mut failures = 0;
+    let mut check = |ok: bool, what: &str| {
+        println!("{} as a user: {what}", if ok { "ok  " } else { "FAIL" });
+        if !ok {
+            failures += 1;
+        }
+    };
+    let ids = unsafe { [libc::getuid(), libc::geteuid(), libc::getgid(), libc::getegid()] };
+    check(ids == [1000, 1000, 100, 100], "the ids set before exec");
+    let mut groups = [0; 4];
+    let count = unsafe { libc::getgroups(4, groups.as_mut_ptr()) };
+    check(count == 1 && groups[0] == 7, "the further groups");
+    check(
+        std::fs::read(PRIVATE).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied),
+        "a directory only root may enter stays closed",
+    );
+    let mine = std::fs::write("/tmp/mine", "a user's\n");
+    check(
+        mine.is_ok() && std::fs::metadata("/tmp/mine").is_ok_and(|m| m.uid() == 1000 && m.gid() == 100),
+        "what a user makes is the user's",
+    );
+    check(
+        std::os::unix::fs::chown("/tmp/mine", Some(0), None).is_err(),
+        "only root gives files away",
+    );
+    check(unsafe { libc::setuid(0) } == -1, "a user cannot become root");
+    check(unsafe { libc::kill(1, 0) } == -1, "a user cannot signal root's processes");
+    check(unsafe { libc::kill(libc::getpid(), 0) } == 0, "but its own");
+    let _ = std::fs::remove_file("/tmp/mine");
+    failures
+}
+
 fn main() {
-    if std::env::args().nth(1).as_deref() == Some("child") {
-        println!("child here");
-        std::process::exit(3);
+    match std::env::args().nth(1).as_deref() {
+        Some("child") => {
+            println!("child here");
+            std::process::exit(3);
+        }
+        Some("user") => std::process::exit(as_user()),
+        _ => {}
     }
     let mut failures = 0;
     let mut check = |ok: bool, what: &str| {
@@ -114,6 +162,47 @@ fn main() {
         pid > 0 && waited == pid && libc::WEXITSTATUS(status) == 7,
         "fork and _exit",
     );
+
+    // Users: root starts a program as user 1000, the Unix way.
+    check(unsafe { libc::getuid() == 0 && libc::geteuid() == 0 }, "started as root");
+    std::fs::create_dir_all("/tmp/private").ok();
+    std::fs::set_permissions("/tmp/private", std::fs::Permissions::from_mode(0o700)).ok();
+    std::fs::write(PRIVATE, "root's\n").ok();
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        unsafe {
+            let groups = [7];
+            if setgroups(1, groups.as_ptr()) != 0
+                || libc::setgid(100) != 0
+                || libc::setuid(1000) != 0
+            {
+                libc::_exit(100);
+            }
+            let program = c"/bin/hello";
+            let argv = [program.as_ptr(), c"user".as_ptr(), std::ptr::null()];
+            libc::execv(program.as_ptr(), argv.as_ptr());
+            libc::_exit(101);
+        }
+    }
+    let mut status = 0;
+    unsafe { libc::waitpid(pid, &mut status, 0) };
+    check(
+        pid > 0 && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "a child made a user passed its checks",
+    );
+    check(
+        unsafe { libc::getuid() == 0 && libc::geteuid() == 0 } && std::fs::read(PRIVATE).is_ok(),
+        "the parent stays root",
+    );
+    // Root lends itself a user's rights and takes them back.
+    check(unsafe { libc::seteuid(1000) } == 0, "seteuid to a user");
+    check(
+        unsafe { libc::getuid() == 0 && libc::geteuid() == 1000 } && std::fs::read(PRIVATE).is_err(),
+        "with that user's rights",
+    );
+    check(unsafe { libc::seteuid(0) } == 0, "and back to root");
+    check(std::fs::read(PRIVATE).is_ok(), "with root's rights again");
+    let _ = std::fs::remove_dir_all("/tmp/private");
 
     let mut child = std::process::Command::new("/bin/hello")
         .arg("child")
