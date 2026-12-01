@@ -69,6 +69,11 @@ copy "$port/sys_ioctl.rs" src/header/sys_ioctl/jarvis.rs
 # relibc's own pinned toolchain, also when run from inside another cargo.
 unset RUSTUP_TOOLCHAIN RUSTFLAGS CARGO_TARGET_DIR CARGO_BUILD_TARGET
 toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+# rustup installs a toolchain a directory asks for by itself, but not one
+# named on the command line, as below.
+if ! rustup component list --toolchain "$toolchain" --installed 2>/dev/null | grep -q '^rust-src'; then
+    rustup toolchain install "$toolchain" --profile minimal --component rust-src
+fi
 cargo() { command cargo "+$toolchain" "$@"; }
 
 flags=(-Z build-std=core,alloc,compiler_builtins -Z json-target-spec --target "$spec")

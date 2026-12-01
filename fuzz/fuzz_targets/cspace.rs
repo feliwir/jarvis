@@ -202,7 +202,10 @@ fuzz_target!(|data: &[u8]| {
                 let allowed = through == source.space
                     && source.cap.rights.contains(Rights::GRANT)
                     && source.cap.rights.contains(wanted)
-                    && (!derive || source.cap.badge == 0 || badge == 0 || badge == source.cap.badge)
+                    && (!derive
+                        || source.cap.badge == 0
+                        || badge == 0
+                        || badge == source.cap.badge)
                     && model.has_room(target);
                 let made = if derive {
                     caps.derive(through, source.id, wanted, badge)
@@ -246,7 +249,9 @@ fuzz_target!(|data: &[u8]| {
                     .expect("revoking a held capability");
                 assert_eq!(count, doomed.len());
                 same(removed, &doomed);
-                model.held.retain(|h| doomed.iter().all(|d| d.serial != h.serial));
+                model
+                    .held
+                    .retain(|h| doomed.iter().all(|d| d.serial != h.serial));
                 model.gone.extend(doomed.iter().map(|d| (d.space, d.id)));
             }
             (5, _) => {

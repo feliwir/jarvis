@@ -1,0 +1,135 @@
+# Everything the project can check about itself, on every push to main and
+# every pull request:
+#
+#   host  formatting, the host tests of the portable crates and of the
+#         apps, and clippy on the kernel and the system programs
+#   boot  builds the whole system and boots it in QEMU, where init runs
+#         the boot checks (the same as `cargo run-x86 -- checks`)
+#   fuzz  a short run of each fuzz target
+#
+# Actions are pinned to commits, as the ports and the bootloader are.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  host:
+    name: Format, host tests, lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the Rust toolchain
+        # The one rust-toolchain.toml names, with its targets.
+        run: |
+          rustup toolchain install
+          rustup component add rustfmt clippy
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            apps/target
+          key: host-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'apps/Cargo.lock') }}
+          restore-keys: host-${{ runner.os }}-
+      - name: Formatting
+        run: |
+          cargo fmt --all --check
+          (cd apps && cargo fmt --all --check)
+          (cd fuzz && cargo fmt --check)
+      - name: Host tests of the portable crates
+        run: cargo test
+      - name: Host tests of the apps
+        run: cd apps && cargo test --target x86_64-unknown-linux-gnu
+      - name: Clippy on the kernel and the system programs
+        run: cargo lint-x86 -- -D warnings
+
+  boot:
+    name: Boot checks in QEMU
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      JARVIS_MEMORY: 4G
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install QEMU and the UEFI firmware
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends qemu-system-x86 ovmf
+      - name: Let the runner use KVM
+        # Without it QEMU emulates the CPU, which works but takes far
+        # longer.
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Install the Rust toolchain
+        run: rustup toolchain install
+      - name: Cache the language models
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: disk/models
+          key: models-${{ hashFiles('tools/fetch-model.sh') }}
+      - name: Fetch the language models
+        # Checked against their SHA-256; a no-op when the cache had them.
+        run: tools/fetch-model.sh
+      - name: Cache dependencies and the ports
+        # relibc and coreutils are cloned and built inside target/ports.
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            apps/target
+          key: boot-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'apps/Cargo.lock', 'tools/**', 'ports/**') }}
+          restore-keys: boot-${{ runner.os }}-
+      - name: Build everything and run the boot checks
+        # The disks are kept out of target/, which is cached.
+        run: |
+          export JARVIS_DISK="$RUNNER_TEMP/disk.img" JARVIS_SCRATCH="$RUNNER_TEMP/scratch.img"
+          cargo run-x86 -- checks
+
+  fuzz:
+    name: Fuzz targets, briefly
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_FUZZ_VERSION: 0.13.2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install a nightly toolchain
+        # libFuzzer's instrumentation needs one.
+        run: rustup toolchain install nightly --profile minimal
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-fuzz
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: fuzz-${{ runner.os }}-${{ env.CARGO_FUZZ_VERSION }}-${{ hashFiles('fuzz/Cargo.lock') }}
+      - name: Install cargo-fuzz
+        run: |
+          if ! command -v cargo-fuzz >/dev/null; then
+            cargo install cargo-fuzz --locked --version "$CARGO_FUZZ_VERSION"
+          fi
+      - name: Capability store against its model
+        run: cd fuzz && cargo +nightly fuzz run cspace -- -max_total_time=120 -max_len=8192
+      - name: ELF parser
+        run: cd fuzz && cargo +nightly fuzz run elf -- -max_total_time=120 -max_len=4096
