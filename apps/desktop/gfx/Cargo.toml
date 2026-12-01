@@ -1,0 +1,13 @@
+[package]
+name = "gfx"
+description = "Jarvis's 2D drawing: shapes, shadows and text on the CPU (vello_cpu, parley)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+vello_cpu = { version = "0.3", default-features = false, features = ["std", "text", "u8_pipeline"] }
+parley = { version = "0.12", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+png = "0.17"

@@ -1,0 +1,343 @@
+//! Jarvis's 2D drawing, on the CPU.
+//!
+//! A [`Canvas`] takes shapes, shadows, clips and text for one frame and
+//! renders them into a pixel buffer, with Linebender's vello_cpu doing the
+//! rasterising and parley the text layout (shaping, line breaking). The
+//! renderer's types stay behind this API, so a GPU renderer can replace it
+//! later (vello_hybrid draws the same scenes).
+//!
+//! Colours follow the design tokens in [`palette`]; text uses the fonts
+//! bundled here (Inter, and DejaVu Sans Mono for code), through [`Fonts`].
+
+use std::sync::Arc;
+
+use parley::{
+    FontContext, FontFamily, FontFamilyName, FontWeight, Layout, LayoutContext, LineHeight,
+    PositionedLayoutItem, StyleProperty, fontique::Blob,
+};
+use vello_cpu::kurbo::Shape;
+pub use vello_cpu::kurbo::{Affine, BezPath, Point, Rect, RoundedRect, Size, Vec2};
+use vello_cpu::peniko::color::AlphaColor;
+use vello_cpu::{Glyph, Pixmap, PixmapMut, RenderContext, Resources};
+
+pub mod palette;
+
+/// A colour, straight (not premultiplied) 8-bit sRGB with alpha.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Color {
+    pub const TRANSPARENT: Self = Self::rgba(0, 0, 0, 0);
+    pub const BLACK: Self = Self::rgb(0x000000);
+    pub const WHITE: Self = Self::rgb(0xffffff);
+
+    /// From `0xRRGGBB`, opaque.
+    pub const fn rgb(hex: u32) -> Self {
+        Self {
+            r: (hex >> 16) as u8,
+            g: (hex >> 8) as u8,
+            b: hex as u8,
+            a: 255,
+        }
+    }
+
+    pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+
+    /// The same colour with opacity `alpha` (0 to 1).
+    pub fn alpha(self, alpha: f32) -> Self {
+        Self {
+            a: (alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
+            ..self
+        }
+    }
+
+    fn paint(self) -> AlphaColor<vello_cpu::peniko::color::Srgb> {
+        AlphaColor::from_rgba8(self.r, self.g, self.b, self.a)
+    }
+}
+
+/// Weights of the bundled sans-serif.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Weight {
+    Regular,
+    SemiBold,
+}
+
+/// How a piece of text looks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextStyle {
+    /// In pixels.
+    pub size: f32,
+    pub weight: Weight,
+    /// Monospaced (code, terminals) rather than sans-serif.
+    pub mono: bool,
+    /// Line height as a multiple of the size.
+    pub line_height: f32,
+}
+
+impl TextStyle {
+    pub const fn sans(size: f32) -> Self {
+        Self {
+            size,
+            weight: Weight::Regular,
+            mono: false,
+            line_height: 1.4,
+        }
+    }
+
+    pub const fn mono(size: f32) -> Self {
+        Self {
+            size,
+            weight: Weight::Regular,
+            mono: true,
+            line_height: 1.3,
+        }
+    }
+
+    pub const fn semibold(self) -> Self {
+        Self {
+            weight: Weight::SemiBold,
+            ..self
+        }
+    }
+}
+
+const SANS: &str = "Inter";
+const MONO: &str = "DejaVu Sans Mono";
+static INTER_REGULAR: &[u8] = include_bytes!("../fonts/Inter-Regular.otf");
+static INTER_SEMIBOLD: &[u8] = include_bytes!("../fonts/Inter-SemiBold.otf");
+static DEJAVU_MONO: &[u8] = include_bytes!("../fonts/DejaVuSansMono.ttf");
+
+/// The bundled fonts, and space for laying text out with them.
+pub struct Fonts {
+    fonts: FontContext,
+    layouts: LayoutContext<()>,
+}
+
+impl Default for Fonts {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Fonts {
+    /// Only the bundled fonts, never the system's: text looks the same on
+    /// Jarvis and on a development machine.
+    pub fn new() -> Self {
+        let mut fonts = FontContext::default();
+        for data in [INTER_REGULAR, INTER_SEMIBOLD, DEJAVU_MONO] {
+            fonts
+                .collection
+                .register_fonts(Blob::new(Arc::new(data)), None);
+        }
+        Self {
+            fonts,
+            layouts: LayoutContext::new(),
+        }
+    }
+
+    /// `text` laid out in `style`, broken into lines no wider than
+    /// `max_width` if given.
+    pub fn layout(&mut self, text: &str, style: &TextStyle, max_width: Option<f32>) -> Text {
+        let family = if style.mono { MONO } else { SANS };
+        let mut builder = self
+            .layouts
+            .ranged_builder(&mut self.fonts, text, 1.0, true);
+        builder.push_default(StyleProperty::FontFamily(FontFamily::Single(
+            FontFamilyName::Named(family.into()),
+        )));
+        builder.push_default(StyleProperty::FontSize(style.size));
+        builder.push_default(StyleProperty::LineHeight(LineHeight::FontSizeRelative(
+            style.line_height,
+        )));
+        builder.push_default(StyleProperty::FontWeight(match style.weight {
+            Weight::Regular => FontWeight::NORMAL,
+            Weight::SemiBold => FontWeight::new(600.0),
+        }));
+        let mut layout: Layout<()> = builder.build(text);
+        layout.break_all_lines(max_width);
+        layout.align(
+            parley::Alignment::Start,
+            parley::AlignmentOptions::default(),
+        );
+        Text { layout }
+    }
+}
+
+/// Text laid out, ready to draw.
+pub struct Text {
+    layout: Layout<()>,
+}
+
+impl Text {
+    pub fn size(&self) -> Size {
+        Size::new(self.layout.width() as f64, self.layout.height() as f64)
+    }
+
+    /// The distance from the top to the first line's baseline.
+    pub fn baseline(&self) -> f64 {
+        self.layout
+            .lines()
+            .next()
+            .map_or(0.0, |line| line.metrics().baseline as f64)
+    }
+}
+
+/// One frame's drawing, rendered into pixels.
+pub struct Canvas {
+    context: RenderContext,
+    resources: Resources,
+    pixmap: Pixmap,
+}
+
+impl Canvas {
+    pub fn new(width: u16, height: u16) -> Self {
+        Self {
+            context: RenderContext::new(width, height),
+            resources: Resources::new(),
+            pixmap: Pixmap::new(width, height),
+        }
+    }
+
+    pub fn width(&self) -> u16 {
+        self.context.width()
+    }
+
+    pub fn height(&self) -> u16 {
+        self.context.height()
+    }
+
+    /// Starts a new frame, at a new size if it changed. Everything is
+    /// transparent until drawn.
+    pub fn begin(&mut self, width: u16, height: u16) {
+        if width != self.width() || height != self.height() {
+            self.context.reset_and_resize(width, height);
+            self.pixmap = Pixmap::new(width, height);
+        } else {
+            self.context.reset();
+        }
+    }
+
+    pub fn fill_rect(&mut self, rect: Rect, color: Color) {
+        self.context.set_paint(color.paint());
+        self.context.fill_rect(&rect);
+    }
+
+    pub fn fill_rounded(&mut self, rect: Rect, radius: f64, color: Color) {
+        self.context.set_paint(color.paint());
+        self.context
+            .fill_path(&RoundedRect::from_rect(rect, radius).to_path(0.1));
+    }
+
+    /// A line of `width` along the inside of the rounded rectangle.
+    pub fn stroke_rounded(&mut self, rect: Rect, radius: f64, width: f64, color: Color) {
+        let inset = rect.inset(-width / 2.0);
+        self.context.set_paint(color.paint());
+        self.context
+            .set_stroke(vello_cpu::kurbo::Stroke::new(width));
+        self.context.stroke_path(
+            &RoundedRect::from_rect(inset, (radius - width / 2.0).max(0.0)).to_path(0.1),
+        );
+    }
+
+    pub fn fill_path(&mut self, path: &BezPath, color: Color) {
+        self.context.set_paint(color.paint());
+        self.context.fill_path(path);
+    }
+
+    /// A soft shadow under a rounded rectangle: `blur` is how far it fades.
+    pub fn shadow(&mut self, rect: Rect, radius: f64, blur: f64, color: Color) {
+        self.context.set_paint(color.paint());
+        self.context
+            .fill_blurred_rounded_rect(&rect, radius as f32, (blur / 2.0) as f32, false);
+    }
+
+    /// Only what falls inside `rect` is drawn until [`Self::pop_clip`].
+    pub fn push_clip(&mut self, rect: Rect) {
+        self.context.push_clip_rect(&rect);
+    }
+
+    pub fn pop_clip(&mut self) {
+        self.context.pop_clip();
+    }
+
+    /// Draws `text` with its top left corner at `origin`.
+    pub fn text(&mut self, text: &Text, origin: Point, color: Color) {
+        self.context.set_paint(color.paint());
+        for line in text.layout.lines() {
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+                    continue;
+                };
+                let run = glyph_run.run();
+                let baseline = glyph_run.baseline();
+                let mut x = glyph_run.offset();
+                let glyphs: Vec<Glyph> = glyph_run
+                    .glyphs()
+                    .map(|glyph| {
+                        let placed = Glyph {
+                            id: glyph.id,
+                            x: origin.x as f32 + x + glyph.x,
+                            y: origin.y as f32 + baseline - glyph.y,
+                        };
+                        x += glyph.advance;
+                        placed
+                    })
+                    .collect();
+                let _ = self
+                    .context
+                    .glyph_run(&mut self.resources, run.font())
+                    // The bundled fonts are not variable: no coordinates.
+                    .font_size(run.font_size())
+                    .hint(true)
+                    .fill_glyphs(glyphs.into_iter());
+            }
+        }
+    }
+
+    /// Renders the frame and copies it into `out`, `stride` bytes per
+    /// line, as premultiplied BGRA (what Wayland's ARGB8888 and the
+    /// framebuffer take). Only the part inside both sizes is copied.
+    pub fn finish_bgra(&mut self, out: &mut [u8], stride: usize) {
+        self.context.flush();
+        let (width, height) = (self.pixmap.width(), self.pixmap.height());
+        let target = PixmapMut::new(width, height, self.pixmap.data_as_u8_slice_mut())
+            .expect("the pixmap is the frame's size");
+        self.context.render(target, &mut self.resources);
+        let rgba = self.pixmap.data_as_u8_slice();
+        let row = width as usize * 4;
+        for (y, line) in rgba.chunks_exact(row).enumerate() {
+            let Some(target) = out.get_mut(y * stride..y * stride + row.min(stride)) else {
+                break;
+            };
+            for (from, to) in line.chunks_exact(4).zip(target.chunks_exact_mut(4)) {
+                to[0] = from[2];
+                to[1] = from[1];
+                to[2] = from[0];
+                to[3] = from[3];
+            }
+        }
+    }
+
+    /// The rendered frame as premultiplied RGBA, for tests.
+    pub fn finish_rgba(&mut self) -> Vec<u8> {
+        self.context.flush();
+        let (width, height) = (self.pixmap.width(), self.pixmap.height());
+        let target = PixmapMut::new(width, height, self.pixmap.data_as_u8_slice_mut())
+            .expect("the pixmap is the frame's size");
+        self.context.render(target, &mut self.resources);
+        self.pixmap.data_as_u8_slice().to_vec()
+    }
+}
+
+/// A shape's outline as a path, for callers that build their own.
+pub fn path(shape: &impl Shape) -> BezPath {
+    shape.to_path(0.1)
+}
