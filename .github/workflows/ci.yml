@@ -150,7 +150,15 @@ jobs:
         uses: model-checking/kani-github-action@v1.1
         with:
           kani-version: 0.68.0
-          args: -p jarvis-abi -p jarvis-kcore --output-format terse --sarif kani.sarif
+          # The log is kept for the summary below; the step still fails
+          # if a proof does, as the shell stops at a failing pipe.
+          args: >-
+            -p jarvis-abi -p jarvis-kcore --output-format terse
+            --sarif kani.sarif 2>&1 | tee kani.log
+      - name: List the proofs in the run's summary
+        # The report uploaded below only lists proofs that failed.
+        if: always() && hashFiles('kani.log') != ''
+        run: tools/kani-summary.sh < kani.log >> "$GITHUB_STEP_SUMMARY"
       - name: Upload the results to code scanning
         # Needs code scanning, which a public repository has and a private
         # one only with GitHub Code Security: for that case, set the
