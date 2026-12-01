@@ -124,18 +124,29 @@ extern "C" fn _start(table: u64) -> ! {
         console,
         failures: 0,
     };
-    let interactive = table
-        .command_line()
-        .split_whitespace()
-        .any(|word| word == "shell");
-    INTERACTIVE.store(interactive, core::sync::atomic::Ordering::Relaxed);
-    run_boot_checks(table, &mut checks);
-    let verdict = if checks.failures == 0 {
-        "all checks passed"
-    } else {
-        "CHECKS FAILED"
+    // "shell" alone brings the system up and opens a shell; "checks"
+    // runs the checks on the way, and so does saying nothing.
+    let asked = |wanted: &str| {
+        table
+            .command_line()
+            .split_whitespace()
+            .any(|word| word == wanted)
     };
-    let _ = println!(console, "{verdict}");
+    let interactive = asked("shell");
+    INTERACTIVE.store(interactive, core::sync::atomic::Ordering::Relaxed);
+    CHECKING.store(
+        asked("checks") || !interactive,
+        core::sync::atomic::Ordering::Relaxed,
+    );
+    run_boot_checks(table, &mut checks);
+    if checking() || checks.failures != 0 {
+        let verdict = if checks.failures == 0 {
+            "all checks passed"
+        } else {
+            "CHECKS FAILED"
+        };
+        let _ = println!(console, "{verdict}");
+    }
     exit(checks.failures as u64)
 }
 
@@ -147,168 +158,174 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
     let (irq_control, _) = initial(table, boot::IRQ_CONTROL);
     let frames_before = system_info().free_frames;
 
-    // Wire up the roles. Each gets only what it needs.
-    let endpoint = require(endpoint_create(), 101);
-    let client_endpoint = require(
-        cap_derive(endpoint, Rights::SEND | Rights::GRANT, CLIENT_BADGE),
-        102,
-    );
-    let rtc_irq = require(irq_create(irq_control, RTC_LINE), 103);
-    let rtc_ports = require(ports_create(io_ports, RTC_PORTS.0, RTC_PORTS.1), 104);
-    // Ports the kernel keeps are out of reach even of the full range.
-    checks.check(
-        jarvis_user::port_in(io_ports, 0x3f8, 1) == Err(SysError::Denied),
-        "the kernel's console ports are reserved",
-    );
-    let lend_console = Some((console, Rights::WRITE | Rights::GRANT));
-    let image_pages = image_size.div_ceil(PAGE);
+    if checking() {
+        // Wire up the roles. Each gets only what it needs.
+        let endpoint = require(endpoint_create(), 101);
+        let client_endpoint = require(
+            cap_derive(endpoint, Rights::SEND | Rights::GRANT, CLIENT_BADGE),
+            102,
+        );
+        let rtc_irq = require(irq_create(irq_control, RTC_LINE), 103);
+        let rtc_ports = require(ports_create(io_ports, RTC_PORTS.0, RTC_PORTS.1), 104);
+        // Ports the kernel keeps are out of reach even of the full range.
+        checks.check(
+            jarvis_user::port_in(io_ports, 0x3f8, 1) == Err(SysError::Denied),
+            "the kernel's console ports are reserved",
+        );
+        let lend_console = Some((console, Rights::WRITE | Rights::GRANT));
+        let image_pages = image_size.div_ceil(PAGE);
 
-    let role = |name, arg, budget, caps, expect| Role {
-        name,
-        arg,
-        budget,
-        caps,
-        expect,
-    };
-    let roles = [
-        role(
-            "client",
-            role::CLIENT,
-            64,
-            [Some((client_endpoint, Rights::SEND)), lend_console],
-            Expect::Exit(0),
-        ),
-        role(
-            "server",
-            role::SERVER,
-            64,
-            [Some((endpoint, Rights::RECV)), None],
-            Expect::Exit(0),
-        ),
-        role(
-            "spinner-a",
-            role::SPINNER,
-            64,
-            [None, None],
-            Expect::Exit(0),
-        ),
-        role(
-            "spinner-b",
-            role::SPINNER | 1 << 8,
-            64,
-            [None, None],
-            Expect::Exit(0),
-        ),
-        role(
-            "intruder",
-            role::INTRUDER,
-            64,
-            [None, None],
-            Expect::Fault(14),
-        ),
-        role(
-            "launcher",
-            role::LAUNCHER | image_pages << 8,
-            512,
-            [Some((image, Rights::READ | Rights::GRANT)), lend_console],
-            Expect::Exit(0),
-        ),
-        role(
-            "rtc",
-            role::RTC,
-            64,
-            [
-                Some((rtc_irq, Rights::READ)),
-                Some((rtc_ports, Rights::READ | Rights::WRITE)),
-            ],
-            Expect::Exit(0),
-        ),
-    ];
-    let mut started = [None; 7];
-    for (slot, role) in started.iter_mut().zip(&roles) {
-        match spawn(image, image_size, role.budget, role.arg, role.caps) {
-            Ok(process) => *slot = Some(process),
-            Err(error) => {
-                let _ = println!(console, "starting {}: {error:?}", role.name);
-                checks.failures += 1;
-            }
-        }
-    }
-    // Two spinners more than there are processors, so the timer has to
-    // share one between them, and the registers are checked across real
-    // preemptions. (With one more only, the spinner left over can take the
-    // processor init frees when it waits.)
-    let cpus = system_info().cpus.max(1);
-    let mut extra_spinners = [None; 16];
-    for (variant, slot) in extra_spinners.iter_mut().enumerate().take(cpus as usize) {
-        let arg = role::SPINNER | (variant as u64 + 2) << 8;
-        *slot = spawn(image, image_size, 64, arg, [None, None]).ok();
-        checks.check(slot.is_some(), "start another spinner");
-    }
-    for (process, role) in started.iter().zip(&roles) {
-        let Some(process) = process else { continue };
-        let ended = match wait(*process) {
-            Ok(Exit::Code(code)) => Expect::Exit(code),
-            Ok(Exit::Fault(number)) => Expect::Fault(number),
-            Ok(Exit::Killed(_)) | Err(_) => Expect::Exit(u64::MAX),
+        let role = |name, arg, budget, caps, expect| Role {
+            name,
+            arg,
+            budget,
+            caps,
+            expect,
         };
-        match ended {
-            Expect::Exit(code) => {
-                let _ = println!(console, "{}: exit code {code}", role.name);
-            }
-            Expect::Fault(number) => {
-                let _ = println!(console, "{}: stopped, fault {number}", role.name);
+        let roles = [
+            role(
+                "client",
+                role::CLIENT,
+                64,
+                [Some((client_endpoint, Rights::SEND)), lend_console],
+                Expect::Exit(0),
+            ),
+            role(
+                "server",
+                role::SERVER,
+                64,
+                [Some((endpoint, Rights::RECV)), None],
+                Expect::Exit(0),
+            ),
+            role(
+                "spinner-a",
+                role::SPINNER,
+                64,
+                [None, None],
+                Expect::Exit(0),
+            ),
+            role(
+                "spinner-b",
+                role::SPINNER | 1 << 8,
+                64,
+                [None, None],
+                Expect::Exit(0),
+            ),
+            role(
+                "intruder",
+                role::INTRUDER,
+                64,
+                [None, None],
+                Expect::Fault(14),
+            ),
+            role(
+                "launcher",
+                role::LAUNCHER | image_pages << 8,
+                512,
+                [Some((image, Rights::READ | Rights::GRANT)), lend_console],
+                Expect::Exit(0),
+            ),
+            role(
+                "rtc",
+                role::RTC,
+                64,
+                [
+                    Some((rtc_irq, Rights::READ)),
+                    Some((rtc_ports, Rights::READ | Rights::WRITE)),
+                ],
+                Expect::Exit(0),
+            ),
+        ];
+        let mut started = [None; 7];
+        for (slot, role) in started.iter_mut().zip(&roles) {
+            match spawn(image, image_size, role.budget, role.arg, role.caps) {
+                Ok(process) => *slot = Some(process),
+                Err(error) => {
+                    let _ = println!(console, "starting {}: {error:?}", role.name);
+                    checks.failures += 1;
+                }
             }
         }
-        checks.check(
-            ended == role.expect,
-            "process ended differently than expected",
+        // Two spinners more than there are processors, so the timer has to
+        // share one between them, and the registers are checked across real
+        // preemptions. (With one more only, the spinner left over can take the
+        // processor init frees when it waits.)
+        let cpus = system_info().cpus.max(1);
+        let mut extra_spinners = [None; 16];
+        for (variant, slot) in extra_spinners.iter_mut().enumerate().take(cpus as usize) {
+            let arg = role::SPINNER | (variant as u64 + 2) << 8;
+            *slot = spawn(image, image_size, 64, arg, [None, None]).ok();
+            checks.check(slot.is_some(), "start another spinner");
+        }
+        for (process, role) in started.iter().zip(&roles) {
+            let Some(process) = process else { continue };
+            let ended = match wait(*process) {
+                Ok(Exit::Code(code)) => Expect::Exit(code),
+                Ok(Exit::Fault(number)) => Expect::Fault(number),
+                Ok(Exit::Killed(_)) | Err(_) => Expect::Exit(u64::MAX),
+            };
+            match ended {
+                Expect::Exit(code) => {
+                    let _ = println!(console, "{}: exit code {code}", role.name);
+                }
+                Expect::Fault(number) => {
+                    let _ = println!(console, "{}: stopped, fault {number}", role.name);
+                }
+            }
+            checks.check(
+                ended == role.expect,
+                "process ended differently than expected",
+            );
+        }
+
+        for process in extra_spinners.iter().flatten() {
+            checks.check(
+                matches!(wait(*process), Ok(Exit::Code(0))),
+                "another spinner kept its registers",
+            );
+        }
+        let info = system_info();
+        let _ = println!(
+            console,
+            "scheduler: {} processors, {} preemptions, {} idle waits, {} ticks at {} Hz",
+            cpus,
+            info.preemptions,
+            info.idle_waits,
+            info.ticks,
+            info.tick_hz
         );
-    }
-
-    for process in extra_spinners.iter().flatten() {
+        checks.check(info.preemptions > 0, "the timer never preempted a thread");
         checks.check(
-            matches!(wait(*process), Ok(Exit::Code(0))),
-            "another spinner kept its registers",
+            info.idle_waits > 0,
+            "the CPU never idled while a driver waited",
         );
+
+        check_audit(
+            audit,
+            roles.len() + extra_spinners.iter().flatten().count(),
+            roles
+                .iter()
+                .filter(|r| matches!(r.expect, Expect::Fault(_)))
+                .count(),
+            checks,
+        );
+
+        // Everything the children used is back once they are gone. Init's own
+        // capabilities to them hold no memory.
+        let leaked = frames_before as i64 - system_info().free_frames as i64;
+        let _ = println!(console, "memory: {leaked} frames not returned");
+        checks.check(leaked == 0, "frames leaked");
     }
-    let info = system_info();
-    let _ = println!(
-        console,
-        "scheduler: {} processors, {} preemptions, {} idle waits, {} ticks at {} Hz",
-        cpus,
-        info.preemptions,
-        info.idle_waits,
-        info.ticks,
-        info.tick_hz
-    );
-    checks.check(info.preemptions > 0, "the timer never preempted a thread");
-    checks.check(
-        info.idle_waits > 0,
-        "the CPU never idled while a driver waited",
-    );
-
-    check_audit(
-        audit,
-        roles.len() + extra_spinners.iter().flatten().count(),
-        roles
-            .iter()
-            .filter(|r| matches!(r.expect, Expect::Fault(_)))
-            .count(),
-        checks,
-    );
-
-    // Everything the children used is back once they are gone. Init's own
-    // capabilities to them hold no memory.
-    let leaked = frames_before as i64 - system_info().free_frames as i64;
-    let _ = println!(console, "memory: {leaked} frames not returned");
-    checks.check(leaked == 0, "frames leaked");
 
     let mut buffer = require(MessageBuffer::install(MESSAGE_BUFFER), 109);
-    check_messages(&mut buffer, image, image_size, checks);
+    if checking() {
+        check_messages(&mut buffer, image, image_size, checks);
+    }
     let (block_layout, network_device) = check_devices(table, checks);
-    check_notifications(image, image_size, checks);
-    check_pipe(image, image_size, checks);
+    if checking() {
+        check_notifications(image, image_size, checks);
+        check_pipe(image, image_size, checks);
+    }
     let root = check_files(table, &mut buffer, image, image_size, checks);
     check_disks(table, &mut buffer, &block_layout, root, checks);
     match network_device {
@@ -326,24 +343,28 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
     let pipes = check_pipes(table, &mut buffer, image, image_size, checks);
     let manager = check_processes(table, &mut buffer, root, pipes, terminal, checks);
     setup_accounts(&mut buffer, root, checks);
-    check_accounts(&mut buffer, manager, root, pipes, checks);
-    if NETWORK.load(core::sync::atomic::Ordering::Relaxed) != u64::MAX {
+    if checking() {
+        check_accounts(&mut buffer, manager, root, pipes, checks);
+    }
+    if checking() && NETWORK.load(core::sync::atomic::Ordering::Relaxed) != u64::MAX {
         check_tls(&mut buffer, manager, root, pipes, checks);
     }
 
     // A blocking audit read wakes up when an event arrives. Older events
     // are taken first, so only a new one can end the wait.
-    while audit_read(audit, false).is_ok() {}
-    let quick = require(spawn(image, image_size, 64, role::QUICK, [None, None]), 105);
-    let mut saw_exit = false;
-    while !saw_exit {
-        match audit_read(audit, true) {
-            Ok(event) => saw_exit = event.kind == AuditKind::TaskExit,
-            Err(_) => break,
+    if checking() {
+        while audit_read(audit, false).is_ok() {}
+        let quick = require(spawn(image, image_size, 64, role::QUICK, [None, None]), 105);
+        let mut saw_exit = false;
+        while !saw_exit {
+            match audit_read(audit, true) {
+                Ok(event) => saw_exit = event.kind == AuditKind::TaskExit,
+                Err(_) => break,
+            }
         }
+        checks.check(saw_exit, "a blocking audit read saw the next exit");
+        checks.check(wait(quick) == Ok(Exit::Code(0)), "the quick process exited");
     }
-    checks.check(saw_exit, "a blocking audit read saw the next exit");
-    checks.check(wait(quick) == Ok(Exit::Code(0)), "the quick process exited");
 
     // The assistant reads the audit stream from now on, so it starts
     // after the checks that read it themselves.
@@ -743,7 +764,9 @@ fn check_disks(
             None => {
                 if !raw_checked {
                     raw_checked = true;
-                    check_raw_disk(buffer, disk, sectors, checks);
+                    if checking() {
+                        check_raw_disk(buffer, disk, sectors, checks);
+                    }
                 }
                 disk.close();
                 continue;
@@ -763,9 +786,9 @@ fn check_disks(
         }
         disk.close();
     }
-    checks.check(raw_checked, "check a raw disk");
+    checks.check(raw_checked, "find a raw disk");
     checks.check(mounted > 0, "mount an ext2 disk");
-    if mounted > 0 {
+    if mounted > 0 && checking() {
         check_mounted(buffer, root, checks);
     }
 }
@@ -1309,6 +1332,10 @@ fn check_files(
     let _ = cap_delete(endpoint);
     let root = File::from_cap(root_cap);
     let rw = READ_ACCESS | WRITE_ACCESS;
+    if !checking() {
+        install_programs(table, buffer, root, checks);
+        return root;
+    }
 
     checks.check(root.mkdir(buffer, "etc", 0o755).is_ok(), "make a directory");
     checks.check(root.mkdir(buffer, "home", 0o755).is_ok(), "make another");
@@ -1539,6 +1566,10 @@ fn check_pipes(
     require(spawn(server_image, server_size, 256, 0, caps), 152);
     let _ = cap_delete(endpoint);
 
+    if !checking() {
+        return factory;
+    }
+
     let (reader, writer) = require_file(factory.pipe(buffer), 153);
     let caps = [Some((writer.cap(), Rights::SEND | Rights::GRANT)), None];
     let child = require(
@@ -1611,6 +1642,11 @@ fn check_processes(
     let budget = system_info().free_frames / 4 * 3;
     require(spawn(server_image, server_size, budget, 0, caps), 162);
     let _ = cap_delete(endpoint);
+
+    if !checking() {
+        let _ = root.mkdir(buffer, "tmp", 0o777);
+        return manager;
+    }
 
     let program = require_file(root.open(buffer, "bin/jarvis-demo", READ_ACCESS, 0), 163);
     let run = |buffer: &mut MessageBuffer, args: &[&str], files: &[(u64, CapId)]| {
@@ -1741,8 +1777,17 @@ fn with_network(files: &[(u64, CapId)]) -> ([(u64, CapId); 8], usize) {
     (all, count)
 }
 
-/// Set when the kernel command line asks for a shell after the checks.
+/// Set when the kernel command line asks for a shell.
 static INTERACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Cleared when the kernel command line asks for a shell and not for the
+/// checks: the system is then only brought up. Starting the servers and
+/// checking them are interleaved below; whatever only checks is left out.
+static CHECKING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+fn checking() -> bool {
+    CHECKING.load(core::sync::atomic::Ordering::Relaxed)
+}
 
 /// The small model the inference check uses, on the data disk, and its
 /// tokenizer.
