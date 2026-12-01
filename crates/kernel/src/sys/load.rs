@@ -97,10 +97,19 @@ impl System {
             user: true,
             device: false,
         };
+        // The process pays for its page tables, the first of them here:
+        // the root, and those for the information page.
+        let info_end = info::ADDRESS + PAGE_SIZE;
+        // SAFETY: nothing else knows the new space yet.
+        let (created, made) = unsafe { space.create_tables(info::ADDRESS, info_end) };
+        let tables = 1 + created;
         // SAFETY: the information page is the kernel's; user code can only
         // read it. Being outside every memory object, it is never freed with
         // the process.
-        if unsafe { space.map_page(info::ADDRESS, self.info_frame, flags) }.is_err() {
+        if made.is_err()
+            || tables > budget
+            || unsafe { space.map_page(info::ADDRESS, self.info_frame, flags) }.is_err()
+        {
             // SAFETY: the space was never used.
             unsafe { space.destroy() };
             return Err(SysError::OutOfMemory);
@@ -112,7 +121,9 @@ impl System {
             parent,
             object,
             space: Some(space),
-            budget,
+            budget: budget - tables,
+            tables,
+            small: 0,
             mappings: Vec::new(),
             threads: 0,
             exit: None,

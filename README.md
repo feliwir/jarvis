@@ -27,7 +27,9 @@ shell prompt. There is no AI code yet.
   few ports for a driver. When init exits, the system shuts down.
 - **Resource budgets.** Each process has a memory budget, handed down from
   the process that started it and returned when it ends, so no process can
-  exhaust memory for the others. Unix programs start with 64 MiB and ask
+  exhaust memory for the others. What the kernel keeps on a process's
+  behalf comes out of the same budget: its page tables, its threads, and
+  the records behind its mappings, memory objects and endpoints. Unix programs start with 64 MiB and ask
   the process manager for more when they run out; it gives up to a limit
   per process.
 - **Audit stream.** The kernel records every security-relevant operation

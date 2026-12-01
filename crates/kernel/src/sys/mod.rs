@@ -32,6 +32,11 @@
 //! - Every memory object is charged to a live process (or to nobody, for
 //!   the kernel's own). When a process exits, its charges and its unused
 //!   budget pass to its parent.
+//! - What the kernel keeps for a process comes out of the same budget: its
+//!   page tables, its threads, and the small records behind its mappings,
+//!   memory objects, endpoints and notifications. A process can therefore
+//!   make the kernel use only as much memory as it was given, and the
+//!   kernel's heap grows into the frames so paid for.
 
 mod calls;
 mod load;
@@ -65,9 +70,20 @@ const CONSOLE_BACKLOG: usize = 4096;
 const CAPS_TOTAL: usize = 65000;
 const CAPS_PER_PROCESS: usize = 8192;
 const THREADS_PER_PROCESS: u32 = 32;
-/// Bounds the page tables a process can make the kernel allocate, which
-/// are not charged to its budget.
 const MAPPINGS_PER_PROCESS: usize = 8192;
+/// Small kernel records (a mapping, a memory object, an endpoint, a
+/// notification) a process gets for each frame of its budget. They take
+/// well under the 128 bytes this allows each.
+const SMALL_PER_FRAME: u64 = 32;
+/// Badges waiting to be reported as closed that an endpoint's owner gets
+/// for each frame of its budget.
+const CLOSED_PER_FRAME: usize = 512;
+
+/// Frames a thread costs its process: its registers and vector state,
+/// and a message of up to a page that waits with it for a receiver.
+fn thread_frames() -> u64 {
+    1 + (arch::FpuState::size() as u64 + 1024).div_ceil(PAGE_SIZE)
+}
 
 // Locked for the duration of each trap, by whichever processor took it.
 // Taken only through `lock_system`.
@@ -127,11 +143,44 @@ pub struct Process {
     space: Option<AddressSpace>,
     /// Frames the process may still have charged to it.
     budget: u64,
+    /// Frames of page tables, charged to the budget; they come back when
+    /// the address space goes.
+    tables: u64,
+    /// Small records charged to the budget, a frame for every
+    /// [`SMALL_PER_FRAME`] or part of them.
+    small: u64,
     mappings: Vec<Mapping>,
     threads: u32,
     pub exit: Option<Exit>,
     /// Threads waiting for this process to exit.
     waiters: Vec<Tid>,
+}
+
+impl Process {
+    /// Whether one more small record would cost another frame.
+    fn small_costs_frame(&self) -> bool {
+        self.small.is_multiple_of(SMALL_PER_FRAME)
+    }
+
+    /// Charges one small record. False, with nothing charged, if it would
+    /// cost a frame the budget does not have.
+    fn charge_small(&mut self) -> bool {
+        if self.small_costs_frame() {
+            if self.budget == 0 {
+                return false;
+            }
+            self.budget -= 1;
+        }
+        self.small += 1;
+        true
+    }
+
+    fn refund_small(&mut self) {
+        self.small -= 1;
+        if self.small_costs_frame() {
+            self.budget += 1;
+        }
+    }
 }
 
 struct Mapping {
@@ -248,6 +297,9 @@ struct Endpoint {
     /// No capability that may receive on it is left, and none can be made
     /// again: sending fails.
     orphaned: bool,
+    /// Who pays for its record and for the badges in `closed`: a frame
+    /// for every [`CLOSED_PER_FRAME`] or part of them.
+    charged_to: Option<Pid>,
 }
 
 /// A page of a memory object that has no frame yet: it gets one, zeroed,
@@ -269,6 +321,8 @@ struct Memory {
 struct Notification {
     bits: u64,
     waiter: Option<Tid>,
+    /// Who pays for its record.
+    charged_to: Option<Pid>,
 }
 
 /// A thread waiting in `CONSOLE_READ`, and where its buffer is.
@@ -409,11 +463,38 @@ impl System {
         ObjectId(2)
     }
 
-    pub fn create_endpoint(&mut self, watch: bool) -> ObjectId {
-        self.add_object(Object::Endpoint(Endpoint {
+    /// An endpoint whose record is charged to `pid`.
+    fn create_endpoint(&mut self, pid: Pid, watch: bool) -> Result<ObjectId, SysError> {
+        self.charge_small(pid)?;
+        Ok(self.add_object(Object::Endpoint(Endpoint {
             watch,
+            charged_to: Some(pid),
             ..Endpoint::default()
-        }))
+        })))
+    }
+
+    /// Charges `pid` for one small record.
+    fn charge_small(&mut self, pid: Pid) -> Result<(), SysError> {
+        let process = self.processes.get_mut(&pid).expect("live process");
+        if process.charge_small() {
+            Ok(())
+        } else {
+            Err(SysError::OutOfMemory)
+        }
+    }
+
+    /// Returns what a small record cost to whoever paid for it.
+    fn refund_small(&mut self, payer: Option<Pid>) {
+        if let Some(process) = payer.and_then(|pid| self.processes.get_mut(&pid)) {
+            process.refund_small();
+        }
+    }
+
+    /// Returns `frames` to the budget of whoever paid them.
+    fn refund(&mut self, payer: Option<Pid>, frames: u64) {
+        if let Some(process) = payer.and_then(|pid| self.processes.get_mut(&pid)) {
+            process.budget += frames;
+        }
     }
 
     /// A memory object holding a copy of `bytes`, charged to nobody.
@@ -605,10 +686,50 @@ impl System {
         if !queues.watch || queues.closed.contains(&badge) {
             return;
         }
-        match queues.receivers.pop_front() {
-            Some(receiver) => self.wake(receiver, OK, closed_values(badge)),
-            None => queues.closed.push_back(badge),
+        if let Some(receiver) = queues.receivers.pop_front() {
+            self.wake(receiver, OK, closed_values(badge));
+            return;
         }
+        // Nobody receives: the badge waits, at the expense of the
+        // endpoint's owner. An owner that neither receives nor has budget
+        // left for the list does not learn of this one.
+        if queues.closed.len().is_multiple_of(CLOSED_PER_FRAME) {
+            let payer = queues
+                .charged_to
+                .and_then(|pid| self.processes.get_mut(&pid));
+            match payer {
+                Some(process) if process.budget > 0 => process.budget -= 1,
+                Some(_) => return,
+                // The kernel's own.
+                None => {}
+            }
+        }
+        if queues.closed.try_reserve(1).is_ok() {
+            queues.closed.push_back(badge);
+        } else if queues.closed.len().is_multiple_of(CLOSED_PER_FRAME) {
+            let payer = queues.charged_to;
+            self.refund(payer, 1);
+        }
+    }
+
+    /// Takes the next badge to report as closed from `endpoint`'s list.
+    fn pop_closed(&mut self, endpoint: ObjectId) -> Option<u64> {
+        let Some(Object::Endpoint(queues)) = self.objects.get_mut(&endpoint.0) else {
+            return None;
+        };
+        let badge = queues.closed.pop_front()?;
+        let payer = queues.charged_to;
+        let frame_back = queues.closed.len().is_multiple_of(CLOSED_PER_FRAME);
+        // A list that was long once does not keep its memory.
+        if queues.closed.is_empty() {
+            queues.closed = VecDeque::new();
+        } else if queues.closed.len() * 4 < queues.closed.capacity() {
+            queues.closed.shrink_to(queues.closed.len() * 2);
+        }
+        if frame_back {
+            self.refund(payer, 1);
+        }
+        Some(badge)
     }
 
     /// If no capability that may receive on `endpoint` is left, nobody will
@@ -638,6 +759,11 @@ impl System {
                 let Some(Object::Endpoint(endpoint)) = self.objects.remove(&id.0) else {
                     unreachable!()
                 };
+                self.refund_small(endpoint.charged_to);
+                self.refund(
+                    endpoint.charged_to,
+                    endpoint.closed.len().div_ceil(CLOSED_PER_FRAME) as u64,
+                );
                 // Nobody can reach the endpoint any more, so whoever waits
                 // on it would wait forever.
                 for tid in endpoint.senders.into_iter().chain(endpoint.receivers) {
@@ -654,12 +780,8 @@ impl System {
                 for &frame in memory.frames.iter().filter(|&&f| f != ABSENT) {
                     mm::free_frame(frame);
                 }
-                if let Some(process) = memory
-                    .charged_to
-                    .and_then(|pid| self.processes.get_mut(&pid))
-                {
-                    process.budget += memory.frames.len() as u64;
-                }
+                self.refund(memory.charged_to, memory.frames.len() as u64);
+                self.refund_small(memory.charged_to);
             }
             Some(Object::Process(pid)) => {
                 let pid = *pid;
@@ -694,6 +816,7 @@ impl System {
                 let Some(Object::Notification(notification)) = self.objects.remove(&id.0) else {
                     unreachable!()
                 };
+                self.refund_small(notification.charged_to);
                 if let Some(tid) = notification.waiter {
                     self.wake(tid, SysError::PeerGone as u64, [0; 6]);
                 }
@@ -709,12 +832,16 @@ impl System {
     /// Charges `pages` to `pid` and creates a zero-filled memory object.
     fn create_memory(&mut self, pid: Pid, pages: u64) -> Result<ObjectId, SysError> {
         let process = self.processes.get_mut(&pid).expect("live process");
-        if pages == 0 || pages > process.budget {
-            return Err(if pages == 0 {
-                SysError::InvalidArgument
-            } else {
-                SysError::OutOfMemory
-            });
+        if pages == 0 {
+            return Err(SysError::InvalidArgument);
+        }
+        // The pages, and the object's record.
+        let record = process.small_costs_frame() as u64;
+        if pages
+            .checked_add(record)
+            .is_none_or(|all| all > process.budget)
+        {
+            return Err(SysError::OutOfMemory);
         }
         let mut frames = Vec::new();
         frames
@@ -722,6 +849,8 @@ impl System {
             .map_err(|_| SysError::OutOfMemory)?;
         frames.resize(pages as usize, ABSENT);
         process.budget -= pages;
+        let charged = process.charge_small();
+        debug_assert!(charged, "checked above");
         Ok(self.add_object(Object::Memory(Memory {
             frames,
             charged_to: Some(pid),
@@ -874,6 +1003,29 @@ impl System {
             .space
             .as_ref()
             .expect("live process has an address space");
+        // The mapping's record and the page tables for the whole range
+        // are paid for now, so that filling pages in later (on a fault)
+        // needs nothing but the frames the object was charged for.
+        let record = process.small.is_multiple_of(SMALL_PER_FRAME) as u64;
+        if space.tables_missing(start, end) + record > process.budget
+            || process.mappings.try_reserve(1).is_err()
+        {
+            return Err(SysError::OutOfMemory);
+        }
+        // SAFETY: only the system, which this processor has locked, edits
+        // a process's page tables.
+        let (created, tables) = unsafe { space.create_tables(start, end) };
+        process.budget -= created;
+        process.tables += created;
+        if tables.is_err() {
+            return Err(SysError::OutOfMemory);
+        }
+        let charged = process.charge_small();
+        debug_assert!(charged, "checked above");
+        let space = process
+            .space
+            .as_ref()
+            .expect("live process has an address space");
         // Pages not used yet are filled in when the process touches them.
         for (index, frame) in frames.iter().enumerate().filter(|(_, f)| **f != ABSENT) {
             let virt = start + index as u64 * PAGE_SIZE;
@@ -885,6 +1037,7 @@ impl System {
                     // the frames.
                     unsafe { space.unmap_page(start + done * PAGE_SIZE) };
                 }
+                process.refund_small();
                 // Other threads of the process may have touched them.
                 self.flush_process(pid);
                 return Err(SysError::OutOfMemory);
@@ -905,6 +1058,7 @@ impl System {
     fn unmap(&mut self, pid: Pid, index: usize) {
         let process = self.processes.get_mut(&pid).expect("live process");
         let mapping = process.mappings.swap_remove(index);
+        process.refund_small();
         if let Some(space) = &process.space {
             for page in 0..mapping.pages {
                 // SAFETY: the memory object, not the process, owns the
@@ -1028,6 +1182,10 @@ impl System {
         if process.threads >= THREADS_PER_PROCESS {
             return Err(SysError::LimitReached);
         }
+        if process.budget < thread_frames() {
+            return Err(SysError::OutOfMemory);
+        }
+        process.budget -= thread_frames();
         process.threads += 1;
         let root = process
             .space
@@ -1126,6 +1284,7 @@ impl System {
         }
         if let Some(process) = self.processes.get_mut(&thread.process) {
             process.threads -= 1;
+            process.budget += thread_frames();
         }
     }
 
@@ -1155,6 +1314,7 @@ impl System {
             // SAFETY: no thread of the process is left to use it, it is not
             // active, and every mapping is gone.
             unsafe { space.destroy() };
+            process.budget += core::mem::take(&mut process.tables);
         }
         let mut removed = Vec::new();
         self.caps.delete_space(pid, |r| removed.push(r));
@@ -1168,20 +1328,40 @@ impl System {
             }
             heir = ancestor.parent;
         }
+        // What it made and others still use: the heir pays from here on.
+        let mut inherited = 0;
         for object in self.objects.values_mut() {
-            if let Object::Memory(memory) = object
-                && memory.charged_to == Some(pid)
-            {
-                memory.charged_to = heir;
+            let payer = match object {
+                Object::Memory(memory) => &mut memory.charged_to,
+                Object::Endpoint(endpoint) => &mut endpoint.charged_to,
+                Object::Notification(notification) => &mut notification.charged_to,
+                _ => continue,
+            };
+            if *payer == Some(pid) {
+                *payer = heir;
+                inherited += 1;
             }
         }
         let process = self.processes.get_mut(&pid).expect("live process");
+        // Its small records are these objects' now, and the frames they
+        // cost go with its budget, for the heir to pay them from.
+        debug_assert_eq!(process.small, inherited, "records of a process that ended");
+        process.budget += core::mem::take(&mut process.small).div_ceil(SMALL_PER_FRAME);
         let budget = core::mem::take(&mut process.budget);
         process.exit = Some(exit);
         let waiters = core::mem::take(&mut process.waiters);
         let object = process.object;
         if let Some(heir) = heir.and_then(|h| self.processes.get_mut(&h)) {
             heir.budget += budget;
+            for _ in 0..inherited {
+                // Short by a frame at most, and only if the heir had no
+                // budget at all: records round up to frames for each
+                // process on its own.
+                if heir.small_costs_frame() {
+                    heir.budget = heir.budget.saturating_sub(1);
+                }
+                heir.small += 1;
+            }
         }
         for tid in waiters {
             self.wake(tid, OK, exit.wait_result());

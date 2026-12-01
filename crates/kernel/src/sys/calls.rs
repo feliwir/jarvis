@@ -218,7 +218,7 @@ impl System {
         self.drop_pending_reply(tid);
         let endpoint = self.endpoint(via.object);
         if endpoint.senders.is_empty()
-            && let Some(badge) = endpoint.closed.pop_front()
+            && let Some(badge) = self.pop_closed(via.object)
         {
             return Ok(Flow::Done(super::closed_values(badge)));
         }
@@ -489,7 +489,7 @@ impl System {
         if flags & !sc::WATCH_BADGES != 0 {
             return Err(SysError::InvalidArgument);
         }
-        let object = self.create_endpoint(flags & sc::WATCH_BADGES != 0);
+        let object = self.create_endpoint(pid, flags & sc::WATCH_BADGES != 0)?;
         let handle = self.insert_root(pid, object, Rights::SEND | Rights::RECV | Rights::GRANT)?;
         done(handle.to_raw())
     }
@@ -699,7 +699,11 @@ impl System {
     // ---- notifications ----
 
     fn notification_create(&mut self, pid: Pid) -> Result<Flow, SysError> {
-        let object = self.add_object(Object::Notification(Notification::default()));
+        self.charge_small(pid)?;
+        let object = self.add_object(Object::Notification(Notification {
+            charged_to: Some(pid),
+            ..Notification::default()
+        }));
         let handle = self.insert_root(pid, object, Rights::SEND | Rights::RECV | Rights::GRANT)?;
         done(handle.to_raw())
     }

@@ -840,11 +840,13 @@ impl Pal for Sys {
         // The kernel starts a thread 8 bytes below the stack top it is
         // given, as a function entry expects; the trampoline wants the
         // stack pointer right at the words prepared for it.
-        let id = kernel::thread_create(
-            __relibc_jarvis_thread_start as *const () as u64,
-            stack as u64 + 8,
-            0,
-        )?;
+        let id = vm::with_budget(|| {
+            kernel::thread_create(
+                __relibc_jarvis_thread_start as *const () as u64,
+                stack as u64 + 8,
+                0,
+            )
+        })?;
         Ok(pthread::OsTid {
             thread_id: id as usize,
         })

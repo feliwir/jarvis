@@ -10,14 +10,21 @@ use jarvis_kcore::sync::SpinLock;
 use crate::arch::paging::AddressSpace;
 use crate::arch::{self, BootInfo, MapFlags, PAGE_SIZE};
 
-/// Fixed for now; the heap does not grow.
-pub const HEAP_SIZE: u64 = 64 * 1024 * 1024;
+/// What the heap starts with. It grows as the kernel needs more, by
+/// [`HEAP_STEP`] or the size of the request, and never shrinks.
+pub const HEAP_SIZE: u64 = 16 * 1024 * 1024;
+const HEAP_STEP: u64 = 1024 * 1024;
+/// More than the kernel could use for its records on any machine it runs
+/// on; well inside the part of the address space set aside for the heap.
+const HEAP_LIMIT: u64 = 64 * 1024 * 1024 * 1024;
 
 // These locks are not interrupt-safe, so interrupt handlers must not
 // allocate frames or heap memory.
 static DIRECT_MAP_OFFSET: AtomicU64 = AtomicU64::new(0);
 static FRAMES: SpinLock<Option<FrameBitmap<'static>>> = SpinLock::new(None);
 static HEAP: SpinLock<Heap> = SpinLock::new(Heap::empty());
+/// Bytes of the heap's range that are mapped. Changed under the heap's lock.
+static HEAP_MAPPED: AtomicU64 = AtomicU64::new(0);
 
 struct KernelAllocator;
 
@@ -28,7 +35,17 @@ static ALLOCATOR: KernelAllocator = KernelAllocator;
 // and the lock serialises access.
 unsafe impl GlobalAlloc for KernelAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        HEAP.lock().alloc(layout)
+        let mut heap = HEAP.lock();
+        let block = heap.alloc(layout);
+        if !block.is_null() {
+            return block;
+        }
+        // Enough for the request even after aligning it.
+        let needed = (layout.size() as u64).saturating_add(layout.align() as u64 + 64);
+        if !grow_heap(&mut heap, needed.max(HEAP_STEP)) {
+            return core::ptr::null_mut();
+        }
+        heap.alloc(layout)
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -191,25 +208,55 @@ fn init_frames(boot: &BootInfo) {
 }
 
 fn init_heap() {
+    if !grow_heap(&mut HEAP.lock(), HEAP_SIZE) {
+        panic!("out of memory mapping the kernel heap");
+    }
+}
+
+/// Maps at least `bytes` more at the end of the heap and hands them to it.
+/// Returns false, with the heap as it was, if the frames or the room for
+/// them are not there.
+///
+/// Every address space sees the new pages: they share the kernel half's
+/// page tables below the root, and the heap's root entry exists from the
+/// start (see [`AddressSpace::new_user`]). No other processor can hold a
+/// translation for them, as they were never mapped before.
+fn grow_heap(heap: &mut Heap, bytes: u64) -> bool {
+    let bytes = bytes.next_multiple_of(PAGE_SIZE);
+    let mapped = HEAP_MAPPED.load(Ordering::Relaxed);
+    if bytes > HEAP_LIMIT - mapped {
+        return false;
+    }
+    let start = arch::KERNEL_HEAP_BASE + mapped;
     let space = AddressSpace::active();
-    for offset in (0..HEAP_SIZE).step_by(PAGE_SIZE as usize) {
-        let frame = alloc_frame().expect("out of memory mapping the kernel heap");
-        // SAFETY: the frame is freshly allocated and the heap range is
+    for offset in (0..bytes).step_by(PAGE_SIZE as usize) {
+        // SAFETY: the frame is freshly allocated and the heap's range is
         // reserved for this purpose, so the mapping aliases nothing.
-        let mapped = unsafe {
-            space.map_page(
-                arch::KERNEL_HEAP_BASE + offset,
-                frame,
-                MapFlags::KERNEL_DATA,
-            )
-        };
-        if let Err(error) = mapped {
-            panic!("mapping the kernel heap: {error:?}");
+        let page = alloc_frame().filter(|&frame| {
+            let mapped = unsafe { space.map_page(start + offset, frame, MapFlags::KERNEL_DATA) };
+            if mapped.is_err() {
+                free_frame(frame);
+            }
+            mapped.is_ok()
+        });
+        if page.is_none() {
+            for undo in (0..offset).step_by(PAGE_SIZE as usize) {
+                // SAFETY: mapped just above, and not handed to the heap.
+                if let Some(frame) = unsafe { space.unmap_page(start + undo) } {
+                    free_frame(frame);
+                }
+            }
+            return false;
         }
     }
-    // SAFETY: the range was just mapped writable and belongs to the heap alone.
-    unsafe {
-        HEAP.lock()
-            .add_region(arch::KERNEL_HEAP_BASE as *mut u8, HEAP_SIZE as usize)
-    };
+    HEAP_MAPPED.store(mapped + bytes, Ordering::Relaxed);
+    // SAFETY: the range was just mapped writable and belongs to the heap
+    // alone. It follows the heap's last region, with which it merges.
+    unsafe { heap.add_region(start as *mut u8, bytes as usize) };
+    true
+}
+
+/// Bytes the heap has mapped: what the kernel's own records take, at most.
+pub fn heap_mapped_bytes() -> u64 {
+    HEAP_MAPPED.load(Ordering::Relaxed)
 }

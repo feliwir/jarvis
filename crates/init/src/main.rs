@@ -57,9 +57,9 @@ const CLIENT_BADGE: u64 = 7;
 const RTC_LINE: u8 = 8;
 const RTC_PORTS: (u16, u16) = (0x70, 2);
 /// Processes the launcher starts: a worker, a crasher, one using the old
-/// system-call gate, one calling from the edge of user memory, and two
-/// that exit right away.
-const LAUNCHED: usize = 6;
+/// system-call gate, one calling from the edge of user memory, three
+/// that hoard, and two that exit right away.
+const LAUNCHED: usize = 9;
 const LAUNCHED_FAULTS: usize = 3;
 
 /// How a process is expected to end.

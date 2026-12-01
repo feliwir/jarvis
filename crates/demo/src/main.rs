@@ -35,6 +35,7 @@ mod role {
     pub const BLOCKER: u64 = 13;
     pub const PIPE_CLIENT: u64 = 14;
     pub const EDGE: u64 = 15;
+    pub const HOARDER: u64 = 16;
 }
 
 const PAGE: u64 = 4096;
@@ -78,6 +79,7 @@ extern "C" fn _start(arg: u64, first: u64, second: u64) -> ! {
         role::BLOCKER => "blocker",
         role::PIPE_CLIENT => "pipe-client",
         role::EDGE => "edge",
+        role::HOARDER => "hoarder",
         _ => "intruder",
     };
     check(set_name(name).is_ok(), 99);
@@ -106,6 +108,7 @@ extern "C" fn _start(arg: u64, first: u64, second: u64) -> ! {
             exit(2)
         }
         role::EDGE => edge(),
+        role::HOARDER => hoarder(detail),
         _ => intruder(),
     }
     exit(0)
@@ -369,6 +372,44 @@ fn edge() {
     }
 }
 
+/// Sleeps for good without ever touching a stack, so that any number of
+/// threads can start here with none of their own.
+#[unsafe(naked)]
+extern "C" fn parked(_: u64) -> ! {
+    core::arch::naked_asm!(
+        "2:",
+        "mov eax, {sleep}",
+        "mov rdi, -1",
+        "syscall",
+        "jmp 2b",
+        sleep = const jarvis_user::syscall::SLEEP,
+    )
+}
+
+/// Makes the kernel keep as much on its behalf as it will: page tables,
+/// threads or small records, by `kind`. Each comes out of the process's
+/// budget, so the kernel must refuse for lack of it, long before any
+/// fixed limit, and take nothing from anyone else.
+fn hoarder(kind: u64) {
+    let refusal = match kind {
+        // One page mapped again and again, a gigabyte apart: each mapping
+        // needs page tables of its own.
+        0 => {
+            let page = expect(memory_create(1), 1);
+            (1..8192u64)
+                .find_map(|n| map(page, n << 30, 0).err())
+                .unwrap_or(SysError::LimitReached)
+        }
+        1 => (0..64)
+            .find_map(|_| thread_create(parked, 16, 0).err())
+            .unwrap_or(SysError::LimitReached),
+        _ => (0..8192)
+            .find_map(|_| jarvis_user::endpoint_create().err())
+            .unwrap_or(SysError::LimitReached),
+    };
+    check(refusal == SysError::OutOfMemory, 2);
+}
+
 // ---- launcher: starting and waiting for processes ----
 
 /// Holds the program image and a console. Starts copies of this program
@@ -380,10 +421,12 @@ fn launcher(image: Option<CapId>, console: Option<CapId>, image_pages: u64) {
     let length = image_pages * PAGE;
     let budget = 64;
 
+    // The worker's threads, mappings and their page tables come out of
+    // its budget too.
     let worker = spawn(
         image,
         length,
-        budget,
+        2 * budget,
         role::WORKER,
         [Some((console, Rights::WRITE)), None],
     );
@@ -404,6 +447,17 @@ fn launcher(image: Option<CapId>, console: Option<CapId>, image_pages: u64) {
 
     let edge = expect(spawn(image, length, budget, role::EDGE, [None, None]), 22);
     check(wait(edge) == Ok(Exit::Fault(13)), 23);
+
+    for kind in 0..3 {
+        let hoarder = spawn(
+            image,
+            length,
+            budget,
+            role::HOARDER | kind << 8,
+            [None, None],
+        );
+        check(wait(expect(hoarder, 24)) == Ok(Exit::Code(0)), 25 + kind);
+    }
 
     // These only fit in the launcher's budget if the budgets of the
     // finished children came back.

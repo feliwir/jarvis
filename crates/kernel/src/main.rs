@@ -25,7 +25,7 @@ fn kmain(boot: &BootInfo) -> ! {
         "memory: {} MiB free in {} regions, {} KiB heap",
         mm::free_frames() as u64 * PAGE_SIZE / (1024 * 1024),
         boot.usable().len(),
-        mm::HEAP_SIZE / 1024
+        mm::heap_mapped_bytes() / 1024
     );
     self_check();
 
@@ -88,6 +88,17 @@ fn memory_check() {
         assert!(mm::heap_free_bytes() < heap_before);
     }
     assert_eq!(mm::heap_free_bytes(), heap_before);
+    // The heap grows when a request does not fit, and keeps what it got.
+    {
+        let mapped_before = mm::heap_mapped_bytes();
+        let mut large: Vec<u8> = Vec::new();
+        large
+            .try_reserve_exact(heap_before + 1)
+            .expect("the heap grows");
+        large.push(1);
+        assert!(mm::heap_mapped_bytes() > mapped_before);
+    }
+    assert!(mm::heap_free_bytes() > heap_before);
 }
 
 #[panic_handler]

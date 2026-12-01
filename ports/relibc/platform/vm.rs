@@ -96,7 +96,15 @@ pub fn map_anonymous(len: usize, fixed: Option<u64>) -> Result<u64> {
     // more budget is a message, which may itself need memory mapped (the
     // thread's message buffer).
     let memory = create(pages)?;
-    let mapped = with_space(|space| {
+    let mapped = with_budget(|| map_new(memory, pages, fixed));
+    if mapped.is_err() {
+        kernel::cap_delete(memory);
+    }
+    mapped
+}
+
+fn map_new(memory: CapId, pages: u64, fixed: Option<u64>) -> Result<u64> {
+    with_space(|space| {
         let start = match fixed {
             Some(address) => {
                 unmap_range(space, address, pages * PAGE as u64);
@@ -121,11 +129,7 @@ pub fn map_anonymous(len: usize, fixed: Option<u64>) -> Result<u64> {
             memory,
         });
         Ok(start)
-    });
-    if mapped.is_err() {
-        kernel::cap_delete(memory);
-    }
-    mapped
+    })
 }
 
 /// Maps the memory object `memory` (`len` bytes), writable, at a free
@@ -133,6 +137,10 @@ pub fn map_anonymous(len: usize, fixed: Option<u64>) -> Result<u64> {
 /// [`unmap`] deletes it.
 pub fn map_memory(memory: CapId, len: usize) -> Result<u64> {
     let pages = len.div_ceil(PAGE) as u64;
+    with_budget(|| map_existing(memory, pages))
+}
+
+fn map_existing(memory: CapId, pages: u64) -> Result<u64> {
     with_space(|space| {
         let slot = space
             .mappings
@@ -168,6 +176,27 @@ fn create(pages: u64) -> Result<CapId> {
             GROWING.set(false);
             grown?;
             kernel::memory_create(pages)
+        }
+        result => result,
+    }
+}
+
+/// Pages to ask for when a mapping or a new thread finds the budget
+/// spent: they cost a little of it too, for the kernel's page tables and
+/// records.
+const MAP_STEP: u64 = 64;
+
+/// Runs `map`, and once more after asking the process manager for more
+/// budget if the first try ran out of it. Outside the lock on the address
+/// space: asking is a message, which may itself need memory mapped.
+pub fn with_budget(mut map: impl FnMut() -> Result<u64>) -> Result<u64> {
+    match map() {
+        Err(error) if error.0 == ENOMEM && super::process::can_grow() && !GROWING.get() => {
+            GROWING.set(true);
+            let grown = super::process::grow(MAP_STEP);
+            GROWING.set(false);
+            grown?;
+            map()
         }
         result => result,
     }

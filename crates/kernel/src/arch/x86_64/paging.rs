@@ -23,6 +23,8 @@ const NO_EXECUTE: u64 = 1 << 63;
 const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 
 const ENTRIES: usize = 512;
+/// What one lowest-level table maps.
+const TABLE_SPAN: u64 = ENTRIES as u64 * PAGE_SIZE;
 /// Root-table entries below this index map the user half.
 const USER_ROOT_ENTRIES: usize = ENTRIES / 2;
 type Table = [u64; ENTRIES];
@@ -140,6 +142,20 @@ impl AddressSpace {
     /// # Safety
     /// The tables must be well-formed and nothing else may be editing them.
     unsafe fn walk(&self, virt: u64, create: bool) -> Result<Option<*mut u64>, MapError> {
+        // SAFETY: forwarded to the caller.
+        unsafe { self.walk_counting(virt, create, &mut 0) }
+    }
+
+    /// As [`walk`](Self::walk), adding the tables it allocates to `created`.
+    ///
+    /// # Safety
+    /// As for [`walk`](Self::walk).
+    unsafe fn walk_counting(
+        &self,
+        virt: u64,
+        create: bool,
+        created: &mut u64,
+    ) -> Result<Option<*mut u64>, MapError> {
         let user = virt < USER_END;
         let mut current = table(self.root);
         for level in [3, 2, 1] {
@@ -153,6 +169,7 @@ impl AddressSpace {
                 // SAFETY: the frame is fresh from the allocator, so nothing
                 // else refers to it, and it is in the direct map.
                 unsafe { mm::phys_to_virt(frame).write_bytes(0, PAGE_SIZE as usize) };
+                *created += 1;
                 // Permissions are enforced at the page entry, so tables allow
                 // everything that may be needed below them. Only tables in
                 // the user half are reachable from user mode.
@@ -164,6 +181,54 @@ impl AddressSpace {
         }
         // SAFETY: as above.
         Ok(Some(unsafe { &raw mut (*current)[index(virt, 0)] }))
+    }
+
+    /// How many page tables mapping pages anywhere in `[start, end)` would
+    /// still need: what [`create_tables`](Self::create_tables) would
+    /// allocate.
+    pub fn tables_missing(&self, start: u64, end: u64) -> u64 {
+        let first = start - start % TABLE_SPAN;
+        let mut missing = 0;
+        let mut virt = first;
+        while virt < end {
+            let mut current = Some(table(self.root));
+            for level in [3, 2, 1] {
+                let below = current.and_then(|table_at| {
+                    // SAFETY: the tables are well-formed and only read here.
+                    let entry = unsafe { (*table_at)[index(virt, level)] };
+                    (entry & PRESENT != 0).then(|| table(entry & ADDRESS))
+                });
+                // A missing table serves every span under its entry: it
+                // is counted at the first of them the range reaches.
+                let entry_span = 1u64 << (12 + 9 * level);
+                if below.is_none() && (virt == first || virt.is_multiple_of(entry_span)) {
+                    missing += 1;
+                }
+                current = below;
+            }
+            virt += TABLE_SPAN;
+        }
+        missing
+    }
+
+    /// Allocates the page tables for the pages in `[start, end)`, so that
+    /// mapping any of them later allocates nothing. Returns how many it
+    /// allocated, also when it ran out of frames part-way: what it made
+    /// stays.
+    ///
+    /// # Safety
+    /// As for [`walk`](Self::walk).
+    pub unsafe fn create_tables(&self, start: u64, end: u64) -> (u64, Result<(), MapError>) {
+        let mut created = 0;
+        let mut virt = start - start % TABLE_SPAN;
+        while virt < end {
+            // SAFETY: forwarded to the caller.
+            if let Err(error) = unsafe { self.walk_counting(virt, true, &mut created) } {
+                return (created, Err(error));
+            }
+            virt += TABLE_SPAN;
+        }
+        (created, Ok(()))
     }
 
     /// Maps the page at `virt` to the frame at `phys`.

@@ -51,6 +51,11 @@ impl Default for FpuState {
 }
 
 impl FpuState {
+    /// Bytes each thread's saved state takes.
+    pub fn size() -> usize {
+        SIZE.load(Ordering::Relaxed)
+    }
+
     /// Stores the CPU's current registers here.
     pub fn save(&mut self) {
         let area = self.0.as_mut_ptr().cast::<u8>();

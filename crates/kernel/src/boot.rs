@@ -16,9 +16,11 @@ use crate::sys::{InitialCap, System};
 
 /// The program started as init, among the boot programs.
 const INIT: &str = "jarvis-init";
-/// Frames kept back from init's budget, for page tables and the kernel's
-/// own needs.
+/// Frames kept back from init's budget for what the kernel keeps that no
+/// process pays for: a fixed part, and a share of memory for records that
+/// grow with it, such as the list of frames behind each memory object.
 const KERNEL_RESERVE: u64 = 2048;
+const KERNEL_RESERVE_SHARE: u64 = 256;
 
 pub fn run(boot: &BootInfo) -> ! {
     let mut system = System::new();
@@ -76,7 +78,8 @@ pub fn run(boot: &BootInfo) -> ! {
         panic!("no boot program named {INIT}");
     };
 
-    let budget = (mm::free_frames() as u64).saturating_sub(KERNEL_RESERVE);
+    let free = mm::free_frames() as u64;
+    let budget = free.saturating_sub(KERNEL_RESERVE + free / KERNEL_RESERVE_SHARE);
     let started = crate::sys::boot(&mut system, |system| {
         system.start_init(image, &caps, budget, boot.command_line)
     });
