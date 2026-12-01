@@ -47,6 +47,9 @@ pub enum ObjectKind {
     /// Authority over devices: map their registers, and learn where memory
     /// is so they can reach it directly (DMA).
     DeviceAuthority = 10,
+    /// The system's wall-clock time. Holding it with [`Rights::WRITE`] is
+    /// the right to set that time.
+    Clock = 11,
 }
 
 pub mod boot;

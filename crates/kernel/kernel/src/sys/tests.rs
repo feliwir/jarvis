@@ -27,7 +27,7 @@ use crate::mm;
 
 /// Simulated memory: 128 MiB.
 const FRAMES: usize = 32768;
-const LAST_SYSCALL: u64 = sc::PROCESS_START;
+const LAST_SYSCALL: u64 = sc::CLOCK_SET;
 
 struct Random(u64);
 
@@ -89,6 +89,8 @@ fn boot(image: &[u8]) -> (System, Pid) {
     add("ports", system.capability(ports, all, 0), 0);
     let devices = system.create_device_authority();
     add("devices", system.capability(devices, all, 0), 0);
+    let clock = system.create_clock();
+    add("clock", system.capability(clock, all, 0), 0);
     let irqs = system.create_irq_control();
     add("irqs", system.capability(irqs, all, 0), 0);
     let program = system
@@ -299,6 +301,7 @@ impl Harness {
             sc::DEVICE_MEMORY | sc::MEMORY_PHYSICAL => Some(ObjectKind::DeviceAuthority),
             sc::DEBUG_WRITE | sc::CONSOLE_WRITE | sc::CONSOLE_READ => Some(ObjectKind::Console),
             sc::AUDIT_READ => Some(ObjectKind::AuditStream),
+            sc::CLOCK_SET => Some(ObjectKind::Clock),
             _ => None,
         };
         let h = match kind {

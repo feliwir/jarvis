@@ -6,7 +6,6 @@ mod mmu;
 pub mod paging;
 mod pic;
 mod port;
-mod rtc;
 mod smp;
 mod syscall;
 mod trap;
@@ -95,11 +94,6 @@ pub fn is_device_range(base: u64, length: u64) -> bool {
         let overlaps = base < region.base + region.length && region.base < end;
         !overlaps || matches!(region.kind, RESERVED | FRAMEBUFFER)
     })
-}
-
-/// Unix time from the hardware clock, if it can be read.
-pub fn wall_clock() -> Option<u64> {
-    rtc::now()
 }
 
 pub fn shutdown(success: bool) -> ! {

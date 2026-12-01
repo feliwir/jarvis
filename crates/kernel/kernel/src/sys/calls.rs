@@ -97,6 +97,7 @@ impl System {
             sc::PROCESS_MEMORY => self.process_memory(pid, args[0], args[1]),
             sc::PROCESS_MAP => self.process_map(pid, args[0], args[1], args[2], args[3]),
             sc::PROCESS_START => self.process_start(pid, args),
+            sc::CLOCK_SET => self.clock_set(pid, args[0], args[1]),
             sc::WAIT => self.wait(tid, pid, args[0], args[1] != 0),
             sc::SET_NAME => self.set_name(pid, args[0], args[1]),
             sc::AUDIT_READ => self.audit_read(tid, pid, args[0], args[1] != 0),
@@ -395,6 +396,15 @@ impl System {
         } else {
             Err(SysError::PeerGone)
         }
+    }
+
+    fn clock_set(&mut self, pid: Pid, clock: u64, now: u64) -> Result<Flow, SysError> {
+        self.lookup(pid, clock, ObjectKind::Clock, Rights::WRITE)?;
+        // Kept as the time at tick 0: programs add the ticks themselves.
+        let since_boot = crate::time::ticks() / crate::time::TICK_HZ as u64;
+        self.boot_time = now.saturating_sub(since_boot);
+        self.update_info();
+        DONE
     }
 
     fn budget_give(&mut self, pid: Pid, handle: u64, frames: u64) -> Result<Flow, SysError> {

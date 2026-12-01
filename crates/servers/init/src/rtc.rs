@@ -1,34 +1,36 @@
-//! Reads the date and time from the CMOS real-time clock once, at boot.
-//! Afterwards the clock belongs to whichever driver init hands its ports to.
+//! Reads the date and time from the CMOS real-time clock.
+//!
+//! The kernel keeps time in ticks since it started and knows nothing of
+//! dates; init reads the hardware's clock once, here, and tells it
+//! ([`jarvis_user::clock_set`]).
 
-use super::port;
+use jarvis_user::{CapId, port_in, port_out};
 
 const INDEX: u16 = 0x70;
 const DATA: u16 = 0x71;
+/// The ports of the clock: its index and its data register.
+pub const PORTS: (u16, u16) = (INDEX, 2);
 
-fn read(register: u8) -> u8 {
-    // SAFETY: the CMOS ports are not handed to anyone before the system
-    // starts; bit 7 of the index keeps non-maskable interrupts enabled.
-    unsafe {
-        port::outb(INDEX, register);
-        port::inb(DATA)
-    }
+fn read(ports: CapId, register: u8) -> u8 {
+    // Bit 7 of the index is clear, which keeps non-maskable interrupts
+    // enabled.
+    let _ = port_out(ports, INDEX, 1, register as u32);
+    port_in(ports, DATA, 1).unwrap_or(0xff) as u8
 }
 
-fn updating() -> bool {
-    read(0x0a) & 0x80 != 0
+fn updating(ports: CapId) -> bool {
+    read(ports, 0x0a) & 0x80 != 0
+}
+
+/// Waits out an update in progress; gives up on a clock that never ends
+/// one (or is not there: it then reads as all ones).
+fn settle(ports: CapId) -> Option<()> {
+    (0..100_000).any(|_| !updating(ports)).then_some(())
 }
 
 /// Seconds, minutes, hours, day, month, year (two digits).
-fn snapshot() -> [u8; 6] {
-    [
-        read(0x00),
-        read(0x02),
-        read(0x04),
-        read(0x07),
-        read(0x08),
-        read(0x09),
-    ]
+fn snapshot(ports: CapId) -> [u8; 6] {
+    [0x00, 0x02, 0x04, 0x07, 0x08, 0x09].map(|register| read(ports, register))
 }
 
 /// Days from 1970-01-01 to the given date (proleptic Gregorian).
@@ -43,19 +45,15 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 }
 
 /// Unix time now, if the clock reads as a valid date (taken as UTC, in
-/// 2000-2099).
-pub fn now() -> Option<u64> {
+/// 2000-2099). `ports` must cover [`PORTS`].
+pub fn now(ports: CapId) -> Option<u64> {
     // Read until two reads agree outside an update, so no field is torn.
     let mut tries = 0;
     let raw = loop {
-        while updating() {
-            core::hint::spin_loop();
-        }
-        let first = snapshot();
-        while updating() {
-            core::hint::spin_loop();
-        }
-        if snapshot() == first {
+        settle(ports)?;
+        let first = snapshot(ports);
+        settle(ports)?;
+        if snapshot(ports) == first {
             break first;
         }
         tries += 1;
@@ -63,7 +61,7 @@ pub fn now() -> Option<u64> {
             return None;
         }
     };
-    let status = read(0x0b);
+    let status = read(ports, 0x0b);
     let binary = status & 0x04 != 0;
     let decode = |value: u8| {
         if binary {

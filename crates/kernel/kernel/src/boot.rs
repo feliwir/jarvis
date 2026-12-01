@@ -51,6 +51,12 @@ pub fn run(boot: &BootInfo) -> ! {
         cap: system.capability(devices, Rights::READ | Rights::WRITE | Rights::GRANT, 0),
         size: 0,
     });
+    let clock = system.create_clock();
+    caps.push(InitialCap {
+        name: boot::CLOCK,
+        cap: system.capability(clock, Rights::WRITE | Rights::GRANT, 0),
+        size: 0,
+    });
     let irq_control = system.create_irq_control();
     let irq_control = system.capability(irq_control, Rights::READ | Rights::GRANT, 0);
     caps.push(InitialCap {

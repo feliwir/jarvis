@@ -8,7 +8,7 @@ use crate::{CapId, ObjectKind};
 
 /// Where the table is mapped in init.
 pub const TABLE_ADDRESS: u64 = 0x0000_7fff_ffe0_0000;
-pub const MAX_ENTRIES: usize = 32;
+pub const MAX_ENTRIES: usize = 48;
 pub const NAME_LEN: usize = 24;
 
 /// Names of the capabilities that are always there. Each boot program is
@@ -21,6 +21,8 @@ pub const IO_PORTS: &str = "io-ports";
 /// Authority over device memory and DMA.
 pub const DEVICES: &str = "devices";
 pub const IRQ_CONTROL: &str = "irq-control";
+/// Sets the wall-clock time.
+pub const CLOCK: &str = "clock";
 
 #[repr(C)]
 #[derive(Clone, Copy)]

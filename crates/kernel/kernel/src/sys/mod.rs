@@ -277,6 +277,8 @@ enum Object {
     Reply(Option<Tid>),
     /// Authority over device memory and DMA.
     DeviceAuthority,
+    /// The wall-clock time (`System::boot_time`).
+    Clock,
 }
 
 impl Object {
@@ -293,6 +295,7 @@ impl Object {
             Object::IoPorts { .. } => ObjectKind::IoPorts,
             Object::Reply(_) => ObjectKind::Reply,
             Object::DeviceAuthority => ObjectKind::DeviceAuthority,
+            Object::Clock => ObjectKind::Clock,
         }
     }
 }
@@ -420,9 +423,8 @@ impl System {
             // Id 0 is the kernel itself.
             next_id: 1,
             init: None,
-            boot_time: arch::wall_clock().map_or(0, |now| {
-                now.saturating_sub(crate::time::ticks() / crate::time::TICK_HZ as u64)
-            }),
+            // Until whoever reads the hardware's clock says (`CLOCK_SET`).
+            boot_time: 0,
             timed_waits: alloc::collections::BTreeSet::new(),
             issued: 0,
             unpaid: 0,
@@ -552,6 +554,11 @@ impl System {
     /// Authority over device memory and DMA.
     pub fn create_device_authority(&mut self) -> ObjectId {
         self.add_object(Object::DeviceAuthority)
+    }
+
+    /// The wall-clock time, for whoever is to set it.
+    pub fn create_clock(&mut self) -> ObjectId {
+        self.add_object(Object::Clock)
     }
 
     /// Authority to create interrupt objects for single lines.

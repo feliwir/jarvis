@@ -8,7 +8,6 @@
 //!   input, signalled through [`crate::sys::on_irq`]
 //! - `shutdown(success: bool) -> !`: power off, or halt where that is impossible
 //! - `halt() -> !`: stop this CPU for good
-//! - `wall_clock() -> Option<u64>`: Unix time from the hardware clock
 //! - `is_device_range(base, length)`: whether a physical range is free of
 //!   RAM, so it may be mapped as device memory
 //! - `start_timer(hz)`: periodic interrupt that calls [`crate::time::tick`]
@@ -82,7 +81,7 @@ pub struct BootInfo {
 impl BootInfo {
     pub const MAX_REGIONS: usize = 64;
     /// What the boot table has room for beside the kernel's own entries.
-    pub const MAX_MODULES: usize = 28;
+    pub const MAX_MODULES: usize = 40;
 
     pub fn modules(&self) -> &[(&'static str, &'static [u8])] {
         &self.modules[..self.module_count]

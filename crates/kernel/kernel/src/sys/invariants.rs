@@ -263,7 +263,8 @@ impl System {
                 | Object::Console
                 | Object::AuditStream
                 | Object::IrqControl
-                | Object::DeviceAuthority => {}
+                | Object::DeviceAuthority
+                | Object::Clock => {}
             }
         }
     }

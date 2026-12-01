@@ -36,6 +36,8 @@ const NET_SERVER: &str = "jarvis-net";
 const PAGE: u64 = 4096;
 
 /// Role numbers, as the test program knows them.
+mod rtc;
+
 mod role {
     pub const CLIENT: u64 = 0;
     pub const SERVER: u64 = 1;
@@ -150,12 +152,33 @@ extern "C" fn _start(table: u64) -> ! {
     exit(checks.failures as u64)
 }
 
+/// Sets the system's time from the hardware's clock, which only init can
+/// reach: the kernel has no driver for it.
+fn set_clock(table: &BootTable, io_ports: CapId, checks: &mut Checks) {
+    let (clock, _) = initial(table, boot::CLOCK);
+    let now = ports_create(io_ports, rtc::PORTS.0, rtc::PORTS.1)
+        .ok()
+        .and_then(|ports| {
+            let now = rtc::now(ports);
+            let _ = cap_delete(ports);
+            now
+        });
+    let set = now.is_some_and(|now| jarvis_user::clock_set(clock, now).is_ok());
+    checks.check(set, "read the hardware clock and set the time");
+    // A time in this century, and the information page shows it.
+    checks.check(
+        system_info().boot_time > 946_684_800,
+        "the time is set for every process to see",
+    );
+}
+
 fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
     let console = checks.console;
     let (image, image_size) = initial(table, DEMO);
     let (audit, _) = initial(table, boot::AUDIT);
     let (io_ports, _) = initial(table, boot::IO_PORTS);
     let (irq_control, _) = initial(table, boot::IRQ_CONTROL);
+    set_clock(table, io_ports, checks);
     // Starting a program maps its image and its segments into windows in
     // this process, whose page tables stay. One program is started first,
     // so that the count of frames below does not take them for a leak.

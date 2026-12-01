@@ -137,6 +137,14 @@ pub const PROCESS_MAP: u64 = 45;
 /// entry point, two transfers. The entry point receives the argument and
 /// the handles of the transferred capabilities.
 pub const PROCESS_START: u64 = 46;
+
+// ---- time ----
+
+/// Set the wall-clock time. Arguments: clock ([`Rights::WRITE`]), the
+/// time now in seconds since 1970. The kernel keeps no clock of its own
+/// but the ticks: whoever reads the hardware's tells it, and every
+/// process sees the result on the information page.
+pub const CLOCK_SET: u64 = 47;
 /// Wait for a process to end. Arguments: process ([`Rights::READ`]), and
 /// 1 to fail with [`SysError::TryAgain`] instead of waiting (else 0).
 /// Values: [`EXITED`] and the exit code, [`FAULTED`] and the fault

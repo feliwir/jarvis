@@ -548,6 +548,11 @@ fn wait_with(process: CapId, poll: bool) -> Result<Exit, SysError> {
     })
 }
 
+/// Sets the wall-clock time: `now` in seconds since 1970.
+pub fn clock_set(clock: CapId, now: u64) -> Result<(), SysError> {
+    call(syscall::CLOCK_SET, [clock.to_raw(), now, 0, 0, 0, 0]).map(drop)
+}
+
 /// Gives `frames` of this process's memory budget to `process`.
 pub fn budget_give(process: CapId, frames: u64) -> Result<(), SysError> {
     call(syscall::BUDGET_GIVE, [process.to_raw(), frames, 0, 0, 0, 0]).map(drop)

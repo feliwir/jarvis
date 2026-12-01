@@ -122,10 +122,6 @@ pub fn halt() -> ! {
     panic!("the processor was halted")
 }
 
-pub fn wall_clock() -> Option<u64> {
-    None
-}
-
 /// Nothing above the simulated memory is RAM.
 pub fn is_device_range(base: u64, _length: u64) -> bool {
     base >= 1 << 40
