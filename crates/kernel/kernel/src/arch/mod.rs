@@ -3,9 +3,8 @@
 //! Each architecture module provides the same items:
 //!
 //! - `NAME: &str`
-//! - `console_putc(u8)`: blocking write to the debug console
-//! - `console_getc`, `console_enable_input`, `CONSOLE_IRQ_LINE`: console
-//!   input, signalled through [`crate::sys::on_irq`]
+//! - `console_putc(u8)`: blocking write to the debug console (reading it
+//!   is a driver's business, in userspace)
 //! - `shutdown(success: bool) -> !`: power off, or halt where that is impossible
 //! - `halt() -> !`: stop this CPU for good
 //! - `is_device_range(base, length)`: whether a physical range is free of

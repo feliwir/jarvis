@@ -50,22 +50,6 @@ fn serial_init() {
     }
 }
 
-/// Interrupt line of the console's input.
-pub const CONSOLE_IRQ_LINE: u8 = 4;
-
-/// Lets the console interrupt when input arrives.
-pub fn console_enable_input() {
-    // SAFETY: COM1 belongs to the kernel console.
-    unsafe { port::outb(COM1 + 1, 0x01) };
-    pic::unmask(CONSOLE_IRQ_LINE);
-}
-
-/// A byte typed on the console, if one is waiting.
-pub fn console_getc() -> Option<u8> {
-    // SAFETY: as in `serial_init`.
-    unsafe { (port::inb(COM1 + 5) & 0x01 != 0).then(|| port::inb(COM1)) }
-}
-
 pub fn console_putc(byte: u8) {
     // SAFETY: as in `serial_init`.
     unsafe {
@@ -111,8 +95,7 @@ pub fn start_timer(hz: u32) {
 /// Interrupt lines that can be handed to userspace drivers: all but the
 /// timer and the cascade.
 pub fn irq_line_assignable(line: u8) -> bool {
-    (line as u64) < pic::LINES
-        && ![pic::TIMER_LINE, pic::CASCADE_LINE, CONSOLE_IRQ_LINE].contains(&line)
+    (line as u64) < pic::LINES && ![pic::TIMER_LINE, pic::CASCADE_LINE].contains(&line)
 }
 
 pub fn irq_mask(line: u8) {
@@ -127,13 +110,12 @@ pub fn irq_unmask(line: u8) {
 pub const PORT_COUNT: u32 = 0x1_0000;
 
 /// Ports the kernel drives itself, which no capability may reach.
-const RESERVED_PORTS: [(u16, u16); 7] = [
+const RESERVED_PORTS: [(u16, u16); 6] = [
     (0x20, 2), // primary interrupt controller
     (0x40, 4), // interval timer
     (0x61, 1), // gate of the timer channel used to calibrate the others
     (0xa0, 2), // secondary interrupt controller
     (DEBUG_EXIT, 4),
-    (COM1, 8),  // kernel console
     (0x4d0, 2), // interrupt trigger mode
 ];
 

@@ -68,8 +68,6 @@ pub type Pid = u32;
 pub type Tid = u32;
 
 const AUDIT_EVENTS: usize = 512;
-/// Console input kept until someone reads it.
-const CONSOLE_BACKLOG: usize = 4096;
 /// Capabilities in the whole system, and in any one process.
 const CAPS_TOTAL: usize = 65000;
 const CAPS_PER_PROCESS: usize = 8192;
@@ -239,8 +237,6 @@ enum State {
     WaitAudit,
     /// Waiting for a notification bit.
     WaitNotification,
-    /// Waiting for console input.
-    WaitConsole,
 }
 
 /// A message on its way from a sender to a receiver.
@@ -344,13 +340,6 @@ struct Notification {
     charged_to: Option<Pid>,
 }
 
-/// A thread waiting in `CONSOLE_READ`, and where its buffer is.
-struct ConsoleReader {
-    tid: Tid,
-    address: u64,
-    len: u64,
-}
-
 struct Irq {
     line: u8,
     /// Fired while nobody was waiting.
@@ -366,9 +355,6 @@ pub struct System {
     audit: AuditRing,
     /// The thread waiting in `AUDIT_READ`, if any.
     audit_reader: Option<Tid>,
-    /// Console input not yet read, oldest first.
-    console_input: VecDeque<u8>,
-    console_reader: Option<ConsoleReader>,
     /// The frame behind the information page, mapped into every process.
     info_frame: u64,
     /// The address space to run in while no process's own applies.
@@ -416,8 +402,6 @@ impl System {
             caps: CapStore::new(CAPS_TOTAL, CAPS_PER_PROCESS),
             audit: AuditRing::new(AUDIT_EVENTS),
             audit_reader: None,
-            console_input: VecDeque::new(),
-            console_reader: None,
             info_frame,
             kernel_space: AddressSpace::active(),
             // Id 0 is the kernel itself.
@@ -1162,25 +1146,6 @@ impl System {
         Ok(())
     }
 
-    /// Copies `bytes` into `pid`'s memory, which must be writable by the
-    /// process itself.
-    fn write_user(&mut self, pid: Pid, address: u64, bytes: &[u8]) -> Result<(), SysError> {
-        let mut copied = 0;
-        while copied < bytes.len() {
-            let virt = address
-                .checked_add(copied as u64)
-                .ok_or(SysError::BadAddress)?;
-            let phys = self.user_phys(pid, virt, true)?;
-            let chunk = ((PAGE_SIZE - virt % PAGE_SIZE) as usize).min(bytes.len() - copied);
-            // SAFETY: as in `read_user`.
-            unsafe {
-                mm::phys_to_virt(phys).copy_from_nonoverlapping(bytes[copied..].as_ptr(), chunk)
-            };
-            copied += chunk;
-        }
-        Ok(())
-    }
-
     /// Copies `length` bytes from one process's memory to another's (or
     /// to its own), without a copy in between. What was copied before a
     /// failure stays copied.
@@ -1223,26 +1188,6 @@ impl System {
             page += PAGE_SIZE;
         }
         Ok(())
-    }
-
-    /// Hands waiting console input to the reader, if there is both.
-    fn serve_console_reader(&mut self) {
-        if self.console_input.is_empty() {
-            return;
-        }
-        let Some(reader) = self.console_reader.take() else {
-            return;
-        };
-        let pid = self.threads[&reader.tid].process;
-        let count = self.console_input.len().min(reader.len as usize);
-        let bytes: Vec<u8> = self.console_input.iter().take(count).copied().collect();
-        match self.write_user(pid, reader.address, &bytes) {
-            Ok(()) => {
-                self.console_input.drain(..count);
-                self.wake(reader.tid, OK, [count as u64, 0, 0, 0, 0, 0]);
-            }
-            Err(error) => self.wake(reader.tid, error as u64, [0; 6]),
-        }
     }
 
     /// Reads or writes the 4-aligned `u32` at a user address. Returns the
@@ -1352,7 +1297,6 @@ impl System {
                 }
             }
             State::WaitAudit => self.audit_reader = None,
-            State::WaitConsole => self.console_reader = None,
             State::WaitNotification => {
                 for (&id, object) in self.objects.iter_mut() {
                     if let Object::Notification(notification) = object
@@ -1764,26 +1708,14 @@ pub fn on_irq(context: &mut Context, line: u8) {
     arch::irq_mask(line);
     with_system(|system| {
         system.sched().save(context);
-        if line == arch::CONSOLE_IRQ_LINE {
-            // The kernel drives the console itself: take what was typed
-            // and let the line interrupt again.
-            while let Some(byte) = arch::console_getc() {
-                if system.console_input.len() < CONSOLE_BACKLOG {
-                    system.console_input.push_back(byte);
-                }
-            }
-            arch::irq_unmask(line);
-            system.serve_console_reader();
-        } else {
-            let irq = system.objects.values_mut().find_map(|object| match object {
-                Object::Irq(irq) if irq.line == line => Some(irq),
-                _ => None,
-            });
-            if let Some(irq) = irq {
-                match irq.waiter.take() {
-                    Some(tid) => system.wake(tid, OK, [0; 6]),
-                    None => irq.pending = true,
-                }
+        let irq = system.objects.values_mut().find_map(|object| match object {
+            Object::Irq(irq) if irq.line == line => Some(irq),
+            _ => None,
+        });
+        if let Some(irq) = irq {
+            match irq.waiter.take() {
+                Some(tid) => system.wake(tid, OK, [0; 6]),
+                None => irq.pending = true,
             }
         }
         system.sched().resume(context, false);
@@ -1848,7 +1780,7 @@ impl System {
         let interrupt_may_help = self
             .threads
             .values()
-            .any(|t| matches!(t.state, State::WaitIrq | State::WaitConsole));
+            .any(|t| matches!(t.state, State::WaitIrq));
         let timed = !self.timed_waits.is_empty();
         let sched = self.sched();
         if sched.all_idle() && !sched.any_deadline() && !timed && !interrupt_may_help {

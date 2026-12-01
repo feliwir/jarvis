@@ -98,6 +98,5 @@ pub fn run(boot: &BootInfo) -> ! {
         budget * arch::PAGE_SIZE / (1024 * 1024)
     );
     arch::start_timer(crate::time::TICK_HZ);
-    arch::console_enable_input();
     crate::sys::start(system)
 }

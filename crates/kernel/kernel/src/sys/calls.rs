@@ -10,8 +10,8 @@ use jarvis_abi::syscall::{self as sc, NAME_MAX, NO_CAP, OK, SysError};
 use jarvis_abi::{AuditKind, CapId, ObjectId, ObjectKind, Rights};
 
 use super::{
-    CAPS_PER_PROCESS, ConsoleReader, Endpoint, Exit, Irq, Message, Name, Notification, Object, Pid,
-    State, System, Tid, cap_error,
+    CAPS_PER_PROCESS, Endpoint, Exit, Irq, Message, Name, Notification, Object, Pid, State, System,
+    Tid, cap_error,
 };
 use crate::arch::{self, Context, MapFlags};
 use crate::{kprintln, mm};
@@ -105,8 +105,6 @@ impl System {
             sc::NOTIFICATION_CREATE => self.notification_create(pid),
             sc::SIGNAL => self.signal(pid, args[0]),
             sc::NOTIFICATION_WAIT => self.notification_wait(tid, pid, args[0], args[1]),
-            sc::CONSOLE_READ => self.console_read(tid, pid, args[0], args[1], args[2]),
-            sc::CONSOLE_WRITE => self.console_write(pid, args[0], args[1], args[2]),
             sc::PORTS_CREATE => self.ports_create(pid, args[0], args[1], args[2]),
             sc::IRQ_WAIT => self.irq_wait(tid, pid, args[0]),
             sc::PORT_IN => self.port_in(pid, args[0], args[1], args[2]),
@@ -144,23 +142,6 @@ impl System {
             self.processes[&pid].name.as_str(),
             text.trim_end_matches('\n')
         );
-        DONE
-    }
-
-    fn console_write(
-        &mut self,
-        pid: Pid,
-        console: u64,
-        address: u64,
-        length: u64,
-    ) -> Result<Flow, SysError> {
-        self.lookup(pid, console, ObjectKind::Console, Rights::WRITE)?;
-        let mut buffer = [0; sc::DEBUG_WRITE_MAX];
-        let buffer = buffer
-            .get_mut(..length as usize)
-            .ok_or(SysError::InvalidArgument)?;
-        self.read_user(pid, address, buffer)?;
-        buffer.iter().for_each(|&byte| arch::console_putc(byte));
         DONE
     }
 
@@ -837,31 +818,6 @@ impl System {
         let notification = self.notification(cap.object);
         notification.waiter = Some(tid);
         self.block_on(tid, State::WaitNotification);
-        Ok(Flow::Handled)
-    }
-
-    // ---- console input ----
-
-    fn console_read(
-        &mut self,
-        tid: Tid,
-        pid: Pid,
-        handle: u64,
-        address: u64,
-        len: u64,
-    ) -> Result<Flow, SysError> {
-        self.lookup(pid, handle, ObjectKind::Console, Rights::READ)?;
-        if len == 0 {
-            return done(0);
-        }
-        // Fail now, not when input arrives, if the buffer is unusable.
-        self.user_phys(pid, address, true)?;
-        if self.console_reader.is_some() {
-            return Err(SysError::InvalidArgument);
-        }
-        self.console_reader = Some(ConsoleReader { tid, address, len });
-        self.block_on(tid, State::WaitConsole);
-        self.serve_console_reader();
         Ok(Flow::Handled)
     }
 

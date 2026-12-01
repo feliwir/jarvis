@@ -83,23 +83,6 @@ pub fn debug_write(console: CapId, text: &str) -> Result<(), SysError> {
     .map(drop)
 }
 
-/// Writes raw bytes to the console, as a terminal would. At most
-/// [`syscall::DEBUG_WRITE_MAX`] bytes.
-pub fn console_write(console: CapId, bytes: &[u8]) -> Result<(), SysError> {
-    call(
-        syscall::CONSOLE_WRITE,
-        [
-            console.to_raw(),
-            bytes.as_ptr() as u64,
-            bytes.len() as u64,
-            0,
-            0,
-            0,
-        ],
-    )
-    .map(drop)
-}
-
 pub fn yield_now() {
     let _ = call(syscall::YIELD, [0; 6]);
 }
@@ -588,22 +571,6 @@ pub fn notification_wait_until(notification: CapId, deadline: u64) -> Result<u64
         [notification.to_raw(), deadline, 0, 0, 0, 0],
     )
     .map(|v| v[0])
-}
-
-// ---- console input ----
-
-/// Reads what was typed on the console into `buffer`, waiting for at least
-/// one byte. Returns how many bytes were read.
-pub fn console_read(console: CapId, buffer: &mut [u8]) -> Result<usize, SysError> {
-    let args = [
-        console.to_raw(),
-        buffer.as_mut_ptr() as u64,
-        buffer.len() as u64,
-        0,
-        0,
-        0,
-    ];
-    call(syscall::CONSOLE_READ, args).map(|v| v[0] as usize)
 }
 
 // ---- system information ----

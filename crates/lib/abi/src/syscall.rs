@@ -202,18 +202,10 @@ pub const NOTIFICATION_WAIT: u64 = 31;
 
 // ---- console input ----
 
-/// Read bytes typed on the console, waiting until there is at least one.
-/// Arguments: console ([`Rights::READ`]), buffer, its length. Value: number
-/// of bytes read. The kernel keeps a limited backlog; bytes beyond it are
-/// dropped.
-pub const CONSOLE_READ: u64 = 32;
-
 /// The size of a memory object, in pages. Argument: memory (any right).
 pub const MEMORY_SIZE: u64 = 33;
-/// Write raw bytes to the console, as a terminal would: no prefix, no
-/// newline translation, any bytes. Arguments: console ([`Rights::WRITE`]),
-/// pointer, length (at most [`DEBUG_WRITE_MAX`]).
-pub const CONSOLE_WRITE: u64 = 34;
+// (32 and 34 read and wrote the console's serial port, which the terminal
+// server now drives itself.)
 
 // ---- messages, continued ----
 

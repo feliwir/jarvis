@@ -199,8 +199,8 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
         let rtc_ports = require(ports_create(io_ports, RTC_PORTS.0, RTC_PORTS.1), 104);
         // Ports the kernel keeps are out of reach even of the full range.
         checks.check(
-            jarvis_user::port_in(io_ports, 0x3f8, 1) == Err(SysError::Denied),
-            "the kernel's console ports are reserved",
+            jarvis_user::port_in(io_ports, 0x20, 1) == Err(SysError::Denied),
+            "the kernel's interrupt controller ports are reserved",
         );
         let lend_console = Some((console, Rights::WRITE | Rights::GRANT));
         let image_pages = image_size.div_ceil(PAGE);
@@ -1532,23 +1532,47 @@ fn require_file<T>(result: Result<T, jarvis_user::file::Error>, code: u64) -> T 
     result.unwrap_or_else(|_| exit(code))
 }
 
+/// The first serial port: its registers and its interrupt line.
+const SERIAL_PORTS: (u16, u16) = (0x3f8, 8);
+const SERIAL_LINE: u8 = 4;
+/// The message that hands the terminal server its interrupt line.
+const TERMINAL_SETUP: u64 = 100;
+
 /// Starts the terminal server and uses it for output and mode changes.
 /// Typed input needs a person, so it is not part of the boot checks.
 fn check_terminal(table: &BootTable, buffer: &mut MessageBuffer, checks: &mut Checks) -> File {
     use jarvis_user::file::{Error, FileError, Kind, NONBLOCK, TTY_CANONICAL, TTY_ECHO};
-    let console = checks.console;
     let (server_image, server_size) = initial(table, CONSOLE_SERVER);
     let endpoint = require(jarvis_user::endpoint_create_watching(), 140);
     let terminal = File::from_cap(require(
         cap_derive(endpoint, Rights::SEND | Rights::GRANT, 1),
         141,
     ));
+    // The terminal server drives the serial port itself: it gets the
+    // port's registers when it starts and its interrupt line in a first
+    // message, as the kernel starts a process with two capabilities.
+    let (io_ports, _) = initial(table, boot::IO_PORTS);
+    let (irq_control, _) = initial(table, boot::IRQ_CONTROL);
+    let ports = require(ports_create(io_ports, SERIAL_PORTS.0, SERIAL_PORTS.1), 143);
+    let irq = require(irq_create(irq_control, SERIAL_LINE), 144);
     let caps = [
         Some((endpoint, Rights::SEND | Rights::RECV | Rights::GRANT)),
-        Some((console, Rights::READ | Rights::WRITE)),
+        Some((ports, Rights::READ | Rights::WRITE)),
     ];
     require(spawn(server_image, server_size, 256, 0, caps), 142);
     let _ = cap_delete(endpoint);
+    let _ = cap_delete(ports);
+    let configured = buffer.call(
+        terminal.cap(),
+        [TERMINAL_SETUP, 0, 0, 0],
+        Some((irq, Rights::READ)),
+        0,
+    );
+    let _ = cap_delete(irq);
+    checks.check(
+        configured.is_ok_and(|reply| reply.words[0] == 0),
+        "give the terminal server the serial port's interrupt",
+    );
     checks.check(
         terminal
             .write(

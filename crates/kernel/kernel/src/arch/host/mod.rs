@@ -48,7 +48,6 @@ pub const KERNEL_HEAP_BASE: u64 = 0xffff_c000_0000_0000;
 pub const USER_END: u64 = 0x0000_8000_0000_0000;
 pub const USER_STACK_TOP: u64 = 0x0000_7fff_ffff_f000;
 pub const ELF_MACHINE: u16 = jarvis_abi::elf::MACHINE_X86_64;
-pub const CONSOLE_IRQ_LINE: u8 = 4;
 pub const PORT_COUNT: u32 = 0x1_0000;
 
 /// What a thread would have in its registers, as far as the system looks:
@@ -107,12 +106,6 @@ impl FpuState {
 
 pub fn console_putc(_byte: u8) {}
 
-pub fn console_getc() -> Option<u8> {
-    None
-}
-
-pub fn console_enable_input() {}
-
 /// The tests keep init alive, so the system never asks for this.
 pub fn shutdown(success: bool) -> ! {
     panic!("the system shut down (success: {success})")
@@ -128,7 +121,7 @@ pub fn is_device_range(base: u64, _length: u64) -> bool {
 }
 
 pub fn irq_line_assignable(line: u8) -> bool {
-    line < 16 && ![0, 2, CONSOLE_IRQ_LINE].contains(&line)
+    line < 16 && ![0, 2].contains(&line)
 }
 
 pub fn irq_mask(_line: u8) {}

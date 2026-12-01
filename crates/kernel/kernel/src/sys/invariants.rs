@@ -322,9 +322,6 @@ impl System {
             process.waiters.iter().for_each(|&tid| list(tid, "process"));
         }
         self.audit_reader.iter().for_each(|&tid| list(tid, "audit"));
-        self.console_reader
-            .iter()
-            .for_each(|reader| list(reader.tid, "console"));
         for thread in self.threads.values() {
             thread.reply_to.iter().for_each(|&tid| list(tid, "reply"));
         }
@@ -359,7 +356,6 @@ impl System {
                 State::WaitIrq => &["interrupt"],
                 State::WaitAudit => &["audit"],
                 State::WaitNotification => &["notification"],
-                State::WaitConsole => &["console"],
             };
             let found = listed.get(tid).map_or(&[][..], Vec::as_slice);
             rule!(

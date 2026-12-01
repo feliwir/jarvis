@@ -121,7 +121,7 @@ struct Harness {
 }
 
 /// Calls after which a thread may wait for another, or be gone.
-const WAITS_OR_ENDS: [u64; 14] = [
+const WAITS_OR_ENDS: [u64; 13] = [
     sc::SEND,
     sc::RECV,
     sc::CALL,
@@ -131,7 +131,6 @@ const WAITS_OR_ENDS: [u64; 14] = [
     sc::IRQ_WAIT,
     sc::AUDIT_READ,
     sc::NOTIFICATION_WAIT,
-    sc::CONSOLE_READ,
     sc::SLEEP,
     sc::EXIT,
     sc::THREAD_EXIT,
@@ -299,7 +298,7 @@ impl Harness {
             sc::IRQ_CREATE => Some(ObjectKind::IrqControl),
             sc::PORT_IN | sc::PORT_OUT | sc::PORTS_CREATE => Some(ObjectKind::IoPorts),
             sc::DEVICE_MEMORY | sc::MEMORY_PHYSICAL => Some(ObjectKind::DeviceAuthority),
-            sc::DEBUG_WRITE | sc::CONSOLE_WRITE | sc::CONSOLE_READ => Some(ObjectKind::Console),
+            sc::DEBUG_WRITE => Some(ObjectKind::Console),
             sc::AUDIT_READ => Some(ObjectKind::AuditStream),
             sc::CLOCK_SET => Some(ObjectKind::Clock),
             _ => None,
@@ -352,7 +351,7 @@ impl Harness {
                     0,
                 ];
             }
-            sc::DEBUG_WRITE | sc::CONSOLE_WRITE | sc::CONSOLE_READ => {
+            sc::DEBUG_WRITE => {
                 args = [h, self.address(), self.small(), 0, 0, 0];
             }
             sc::SET_NAME => args = [self.address(), self.small(), 0, 0, 0, 0],
