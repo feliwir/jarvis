@@ -247,6 +247,18 @@ impl Canvas {
         );
     }
 
+    /// A straight line of `width`, with round ends.
+    pub fn line(&mut self, from: Point, to: Point, width: f64, color: Color) {
+        let mut path = BezPath::new();
+        path.move_to(from);
+        path.line_to(to);
+        self.context.set_paint(color.paint());
+        self.context.set_stroke(
+            vello_cpu::kurbo::Stroke::new(width).with_caps(vello_cpu::kurbo::Cap::Round),
+        );
+        self.context.stroke_path(&path);
+    }
+
     pub fn fill_path(&mut self, path: &BezPath, color: Color) {
         self.context.set_paint(color.paint());
         self.context.fill_path(path);

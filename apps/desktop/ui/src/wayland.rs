@@ -1,0 +1,577 @@
+//! Running an application in a Wayland window.
+//!
+//! [`run`] connects to the compositor (`WAYLAND_DISPLAY`), opens an
+//! `xdg_toplevel` window and drives the application: input becomes
+//! [`Event`]s, messages go to `update`, and whenever something changed
+//! the view is rebuilt, drawn into a shared-memory buffer and committed,
+//! paced by the compositor's frame callbacks. The window draws its own
+//! frame (a [`title_bar`](crate::title_bar) in the view).
+//!
+//! Only the pure-Rust side of `wayland-client` is used: no libwayland.
+
+use std::os::fd::{AsFd, OwnedFd};
+use std::time::{Duration, Instant};
+
+use gfx::{Canvas, Fonts, Point, Size};
+use wayland_client::protocol::{
+    wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
+    wl_shm_pool, wl_surface,
+};
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+use crate::keys::{self, Modifiers};
+use crate::{App, Context, Event, Frame, Request, State};
+
+/// Size of a window the compositor leaves to the application.
+const DEFAULT_SIZE: (u32, u32) = (720, 480);
+/// How often `App::tick` runs, and the longest wait for an event.
+const TICK: Duration = Duration::from_millis(100);
+/// Linux's left mouse button.
+const BUTTON_LEFT: u32 = 0x110;
+
+/// Why a window could not run.
+#[derive(Debug)]
+pub enum Error {
+    /// No compositor to connect to.
+    Connect(String),
+    /// The compositor lacks something needed (named).
+    Missing(&'static str),
+    Protocol(String),
+    Memory(String),
+}
+
+/// One of two pixel buffers, in one shared memory file.
+struct Buffer {
+    buffer: wl_buffer::WlBuffer,
+    /// Byte offset in the mapping.
+    offset: usize,
+    busy: bool,
+}
+
+struct Window<A: App> {
+    app: A,
+    compositor: Option<wl_compositor::WlCompositor>,
+    shm: Option<wl_shm::WlShm>,
+    seat: Option<wl_seat::WlSeat>,
+    wm_base: Option<xdg_wm_base::XdgWmBase>,
+    surface: Option<wl_surface::WlSurface>,
+    toplevel: Option<xdg_toplevel::XdgToplevel>,
+    configured: bool,
+    /// Size asked for by the compositor; 0 for ours to choose.
+    asked: (u32, u32),
+    size: (u32, u32),
+    /// Buffers for `size`, their memory and mapping.
+    buffers: Vec<Buffer>,
+    memory: Option<(OwnedFd, *mut u8, usize)>,
+    buffer_size: (u32, u32),
+    canvas: Canvas,
+    fonts: Fonts,
+    state: State,
+    frame: Option<Frame<A::Message>>,
+    /// The view must be built again (a message, a size change).
+    dirty: bool,
+    /// Something must be drawn again.
+    repaint: bool,
+    /// A frame callback is outstanding: draw when it comes.
+    waiting_frame: bool,
+    pointer: Point,
+    last_press: u32,
+    modifiers: Modifiers,
+    closed: bool,
+}
+
+impl<A: App + 'static> Window<A> {
+    fn handle_events(&mut self, events: Vec<Event>) {
+        if events.is_empty() {
+            return;
+        }
+        let mut messages = Vec::new();
+        let mut requests = Vec::new();
+        let Some(frame) = self.frame.as_mut() else {
+            return;
+        };
+        let mut cx = Context {
+            fonts: &mut self.fonts,
+            state: &mut self.state,
+            messages: &mut messages,
+            repaint: false,
+            requests: &mut requests,
+        };
+        for event in &events {
+            frame.event(event, &mut cx);
+        }
+        let repaint = cx.repaint;
+        self.repaint |= repaint;
+        for message in messages {
+            self.app.update(message);
+            self.dirty = true;
+        }
+        for request in requests {
+            match request {
+                Request::Close => self.closed = true,
+                Request::Move => {
+                    if let (Some(toplevel), Some(seat)) = (&self.toplevel, &self.seat) {
+                        toplevel._move(seat, self.last_press);
+                    }
+                }
+                Request::Minimize => {
+                    if let Some(toplevel) = &self.toplevel {
+                        toplevel.set_minimized();
+                    }
+                }
+                Request::ToggleMaximize => {
+                    if let Some(toplevel) = &self.toplevel {
+                        toplevel.set_maximized();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Makes buffers for the current size, if they do not fit.
+    fn ensure_buffers(&mut self, qh: &QueueHandle<Self>) -> Result<(), Error> {
+        if self.buffer_size == self.size && !self.buffers.is_empty() {
+            return Ok(());
+        }
+        for buffer in self.buffers.drain(..) {
+            buffer.buffer.destroy();
+        }
+        if let Some((_, address, length)) = self.memory.take() {
+            // SAFETY: mapped below, with this length, and no buffer uses it now.
+            unsafe {
+                let _ = rustix::mm::munmap(address.cast(), length);
+            }
+        }
+        let (width, height) = self.size;
+        let stride = width as usize * 4;
+        let one = stride * height as usize;
+        let length = one * 2;
+        let fd = memory_file().map_err(|e| Error::Memory(e.to_string()))?;
+        rustix::fs::ftruncate(&fd, length as u64).map_err(|e| Error::Memory(e.to_string()))?;
+        // SAFETY: a fresh shared mapping of a file of this length.
+        let address = unsafe {
+            rustix::mm::mmap(
+                std::ptr::null_mut(),
+                length,
+                rustix::mm::ProtFlags::READ | rustix::mm::ProtFlags::WRITE,
+                rustix::mm::MapFlags::SHARED,
+                &fd,
+                0,
+            )
+        }
+        .map_err(|e| Error::Memory(e.to_string()))?;
+        let shm = self.shm.as_ref().ok_or(Error::Missing("wl_shm"))?;
+        let pool = shm.create_pool(fd.as_fd(), length as i32, qh, ());
+        for index in 0..2 {
+            let buffer = pool.create_buffer(
+                (index * one) as i32,
+                width as i32,
+                height as i32,
+                stride as i32,
+                wl_shm::Format::Argb8888,
+                qh,
+                index,
+            );
+            self.buffers.push(Buffer {
+                buffer,
+                offset: index * one,
+                busy: false,
+            });
+        }
+        pool.destroy();
+        self.memory = Some((fd, address.cast(), length));
+        self.buffer_size = self.size;
+        Ok(())
+    }
+
+    /// Builds, draws and commits a frame if one is due.
+    fn draw(&mut self, qh: &QueueHandle<Self>) -> Result<(), Error> {
+        if !self.configured || self.waiting_frame || !(self.dirty || self.repaint) {
+            return Ok(());
+        }
+        self.ensure_buffers(qh)?;
+        let Some(index) = self.buffers.iter().position(|b| !b.busy) else {
+            return Ok(());
+        };
+        let (width, height) = self.size;
+        let size = Size::new(width as f64, height as f64);
+        let mut messages = Vec::new();
+        let mut requests = Vec::new();
+        let mut cx = Context {
+            fonts: &mut self.fonts,
+            state: &mut self.state,
+            messages: &mut messages,
+            repaint: false,
+            requests: &mut requests,
+        };
+        if self.dirty || self.frame.is_none() {
+            self.frame = Some(Frame::new(self.app.view(), size, &mut cx));
+        }
+        let frame = self.frame.as_mut().expect("built above");
+        self.canvas.begin(width as u16, height as u16);
+        frame.paint(&mut self.canvas, &mut cx);
+        let (_, address, length) = self.memory.as_ref().expect("made with the buffers");
+        // SAFETY: the mapping is `length` bytes; this buffer is not with
+        // the compositor (not busy).
+        let memory = unsafe { std::slice::from_raw_parts_mut(*address, *length) };
+        let buffer = &mut self.buffers[index];
+        let one = width as usize * 4 * height as usize;
+        self.canvas.finish_bgra(
+            &mut memory[buffer.offset..buffer.offset + one],
+            width as usize * 4,
+        );
+        buffer.busy = true;
+        let surface = self.surface.as_ref().expect("made at start");
+        surface.attach(Some(&buffer.buffer), 0, 0);
+        surface.damage_buffer(0, 0, width as i32, height as i32);
+        surface.frame(qh, ());
+        surface.commit();
+        self.waiting_frame = true;
+        self.dirty = false;
+        self.repaint = false;
+        Ok(())
+    }
+}
+
+/// A new, empty memory file for window contents.
+#[cfg(not(target_os = "redox"))]
+fn memory_file() -> std::io::Result<OwnedFd> {
+    Ok(rustix::fs::memfd_create(
+        "jarvis-window",
+        rustix::fs::MemfdFlags::CLOEXEC,
+    )?)
+}
+
+/// A new, empty memory file for window contents: Jarvis's C library has
+/// `memfd_create`, which rustix offers only on Linux.
+#[cfg(target_os = "redox")]
+fn memory_file() -> std::io::Result<OwnedFd> {
+    use std::os::fd::FromRawFd;
+    unsafe extern "C" {
+        fn memfd_create(name: *const std::ffi::c_char, flags: std::ffi::c_uint) -> std::ffi::c_int;
+    }
+    // SAFETY: a NUL-terminated name; the result is a new descriptor or -1.
+    let fd = unsafe { memfd_create(c"jarvis-window".as_ptr(), 1) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: just made, owned by nobody else.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Runs `app` in a window until it is closed.
+pub fn run<A: App + 'static>(app: A) -> Result<(), Error> {
+    let connection = Connection::connect_to_env().map_err(|e| Error::Connect(e.to_string()))?;
+    let mut queue: EventQueue<Window<A>> = connection.new_event_queue();
+    let qh = queue.handle();
+    connection.display().get_registry(&qh, ());
+    let title = app.title();
+    let mut window = Window {
+        app,
+        compositor: None,
+        shm: None,
+        seat: None,
+        wm_base: None,
+        surface: None,
+        toplevel: None,
+        configured: false,
+        asked: (0, 0),
+        size: DEFAULT_SIZE,
+        buffers: Vec::new(),
+        memory: None,
+        buffer_size: (0, 0),
+        canvas: Canvas::new(1, 1),
+        fonts: Fonts::new(),
+        state: State::default(),
+        frame: None,
+        dirty: true,
+        repaint: true,
+        waiting_frame: false,
+        pointer: Point::ORIGIN,
+        last_press: 0,
+        modifiers: Modifiers::default(),
+        closed: false,
+    };
+    queue
+        .roundtrip(&mut window)
+        .map_err(|e| Error::Protocol(e.to_string()))?;
+    let compositor = window
+        .compositor
+        .clone()
+        .ok_or(Error::Missing("wl_compositor"))?;
+    let wm_base = window
+        .wm_base
+        .clone()
+        .ok_or(Error::Missing("xdg_wm_base"))?;
+    window.shm.as_ref().ok_or(Error::Missing("wl_shm"))?;
+    let surface = compositor.create_surface(&qh, ());
+    let xdg = wm_base.get_xdg_surface(&surface, &qh, ());
+    let toplevel = xdg.get_toplevel(&qh, ());
+    toplevel.set_title(title);
+    toplevel.set_app_id("jarvis".into());
+    surface.commit();
+    window.surface = Some(surface);
+    window.toplevel = Some(toplevel);
+
+    let mut last_tick = Instant::now();
+    while !window.closed {
+        window.draw(&qh)?;
+        queue.flush().map_err(|e| Error::Protocol(e.to_string()))?;
+        // Wait for events, at most until the next tick.
+        if let Some(guard) = queue.prepare_read() {
+            let wait = TICK.saturating_sub(last_tick.elapsed());
+            let fd = guard.connection_fd();
+            let mut fds = [rustix::event::PollFd::new(
+                &fd,
+                rustix::event::PollFlags::IN,
+            )];
+            let timeout = rustix::event::Timespec::try_from(wait).ok();
+            let ready = rustix::event::poll(&mut fds, timeout.as_ref()).unwrap_or(0);
+            if ready > 0 {
+                guard.read().map_err(|e| Error::Protocol(e.to_string()))?;
+            }
+        }
+        queue
+            .dispatch_pending(&mut window)
+            .map_err(|e| Error::Protocol(e.to_string()))?;
+        if last_tick.elapsed() >= TICK {
+            last_tick = Instant::now();
+            if window.app.tick() {
+                window.dirty = true;
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---- protocol events ----
+
+impl<A: App + 'static> Dispatch<wl_registry::WlRegistry, ()> for Window<A> {
+    fn event(
+        window: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_compositor" => {
+                    window.compositor = Some(registry.bind(name, version.min(5), qh, ()));
+                }
+                "wl_shm" => window.shm = Some(registry.bind(name, 1, qh, ())),
+                "wl_seat" => window.seat = Some(registry.bind(name, version.min(7), qh, ())),
+                "xdg_wm_base" => window.wm_base = Some(registry.bind(name, 1, qh, ())),
+                _ => {}
+            }
+        }
+    }
+}
+
+impl<A: App + 'static> Dispatch<xdg_wm_base::XdgWmBase, ()> for Window<A> {
+    fn event(
+        _: &mut Self,
+        base: &xdg_wm_base::XdgWmBase,
+        event: xdg_wm_base::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            base.pong(serial);
+        }
+    }
+}
+
+impl<A: App + 'static> Dispatch<xdg_surface::XdgSurface, ()> for Window<A> {
+    fn event(
+        window: &mut Self,
+        surface: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            surface.ack_configure(serial);
+            let (width, height) = window.asked;
+            let size = (
+                if width == 0 { window.size.0 } else { width },
+                if height == 0 { window.size.1 } else { height },
+            );
+            if size != window.size || !window.configured {
+                window.size = size;
+                window.dirty = true;
+            }
+            window.configured = true;
+        }
+    }
+}
+
+impl<A: App + 'static> Dispatch<xdg_toplevel::XdgToplevel, ()> for Window<A> {
+    fn event(
+        window: &mut Self,
+        _: &xdg_toplevel::XdgToplevel,
+        event: xdg_toplevel::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            xdg_toplevel::Event::Configure { width, height, .. } => {
+                window.asked = (width.max(0) as u32, height.max(0) as u32);
+            }
+            xdg_toplevel::Event::Close => window.closed = true,
+            _ => {}
+        }
+    }
+}
+
+impl<A: App + 'static> Dispatch<wl_callback::WlCallback, ()> for Window<A> {
+    fn event(
+        window: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            window.waiting_frame = false;
+        }
+    }
+}
+
+impl<A: App + 'static> Dispatch<wl_buffer::WlBuffer, usize> for Window<A> {
+    fn event(
+        window: &mut Self,
+        _: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        index: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = event
+            && let Some(buffer) = window.buffers.get_mut(*index)
+        {
+            buffer.busy = false;
+        }
+    }
+}
+
+impl<A: App + 'static> Dispatch<wl_seat::WlSeat, ()> for Window<A> {
+    fn event(
+        _: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(capabilities),
+        } = event
+        {
+            if capabilities.contains(wl_seat::Capability::Pointer) {
+                seat.get_pointer(qh, ());
+            }
+            if capabilities.contains(wl_seat::Capability::Keyboard) {
+                seat.get_keyboard(qh, ());
+            }
+        }
+    }
+}
+
+impl<A: App + 'static> Dispatch<wl_pointer::WlPointer, ()> for Window<A> {
+    fn event(
+        window: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let events = match event {
+            wl_pointer::Event::Enter {
+                surface_x,
+                surface_y,
+                ..
+            }
+            | wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                window.pointer = Point::new(surface_x, surface_y);
+                vec![Event::PointerMove(window.pointer)]
+            }
+            wl_pointer::Event::Leave { .. } => vec![Event::PointerLeave],
+            wl_pointer::Event::Button {
+                serial,
+                button: BUTTON_LEFT,
+                state: WEnum::Value(state),
+                ..
+            } => {
+                if state == wl_pointer::ButtonState::Pressed {
+                    window.last_press = serial;
+                    vec![Event::PointerDown(window.pointer)]
+                } else {
+                    vec![Event::PointerUp(window.pointer)]
+                }
+            }
+            wl_pointer::Event::Axis {
+                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                value,
+                ..
+            } => vec![Event::Scroll(window.pointer, value * 2.0)],
+            _ => Vec::new(),
+        };
+        window.handle_events(events);
+    }
+}
+
+impl<A: App + 'static> Dispatch<wl_keyboard::WlKeyboard, ()> for Window<A> {
+    fn event(
+        window: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(state),
+                ..
+            } => {
+                let pressed = state == wl_keyboard::KeyState::Pressed;
+                if window.modifiers.update(key, pressed) || !pressed {
+                    return;
+                }
+                let event = if let Some(special) = keys::key(key) {
+                    Event::Key(special)
+                } else if let Some(character) = keys::text(key, window.modifiers) {
+                    Event::Text(character.to_string())
+                } else {
+                    return;
+                };
+                window.handle_events(vec![event]);
+            }
+            wl_keyboard::Event::Leave { .. } => window.modifiers = Modifiers::default(),
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(@<A: App + 'static> Window<A>: ignore wl_compositor::WlCompositor);
+delegate_noop!(@<A: App + 'static> Window<A>: ignore wl_surface::WlSurface);
+delegate_noop!(@<A: App + 'static> Window<A>: ignore wl_shm::WlShm);
+delegate_noop!(@<A: App + 'static> Window<A>: ignore wl_shm_pool::WlShmPool);

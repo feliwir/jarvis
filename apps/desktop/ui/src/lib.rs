@@ -1,0 +1,183 @@
+//! Jarvis's UI toolkit.
+//!
+//! An application is a state, an `update` that changes it in answer to a
+//! message, and a `view` that describes what it looks like now: a tree of
+//! [`Element`]s, built anew after every change (the Elm architecture, as
+//! Skift's Karm UI has it with a reducer). What must outlive a rebuild —
+//! hover and press, focus, scroll positions, text being edited — lives in
+//! a [`State`] store, found again by each widget's place in the tree and
+//! its type.
+//!
+//! Layout goes as in Flutter: a parent gives each child the largest size
+//! it may take, the child answers the size it wants, the parent places it.
+//! Rows and columns share what is left among children marked to grow.
+//!
+//! Drawing goes through `gfx`; the window comes from the [`wayland`]
+//! backend, so an application runs on Jarvis's desktop and on any Wayland
+//! desktop alike. [`render`] draws a view without a window, for tests.
+
+pub mod keys;
+pub mod wayland;
+pub mod widget;
+
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
+
+pub use gfx::{Canvas, Color, Fonts, Point, Rect, Size, TextStyle};
+pub use widget::*;
+
+/// What a user did, as a widget sees it: positions are in the window.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    PointerMove(Point),
+    /// The pointer left the window.
+    PointerLeave,
+    PointerDown(Point),
+    PointerUp(Point),
+    /// Wheel or touchpad: how far to scroll, in pixels (positive: down).
+    Scroll(Point, f64),
+    Key(Key),
+    /// Text typed (one or more characters), for the focused widget.
+    Text(String),
+}
+
+/// Keys that are not text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    Enter,
+    Backspace,
+    Delete,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    Tab,
+    Escape,
+    PageUp,
+    PageDown,
+}
+
+/// A widget's place in the tree: the child indices from the root.
+pub type Path = Vec<u32>;
+
+/// What outlives a rebuild of the view, by place and type.
+#[derive(Default)]
+pub struct State {
+    entries: HashMap<(Path, TypeId), Box<dyn Any>>,
+    /// The focused widget, which gets keys and text.
+    pub focus: Option<Path>,
+    /// Entries used in the current frame; the others are dropped after it.
+    used: Vec<(Path, TypeId)>,
+}
+
+impl State {
+    /// The state of type `T` kept for the widget at `path`, made with
+    /// `Default` the first time.
+    pub fn get<T: Any + Default>(&mut self, path: &Path) -> &mut T {
+        let key = (path.clone(), TypeId::of::<T>());
+        self.used.push(key.clone());
+        self.entries
+            .entry(key)
+            .or_insert_with(|| Box::new(T::default()))
+            .downcast_mut()
+            .expect("keyed by type")
+    }
+
+    /// Forgets the state of widgets no longer in the view.
+    fn sweep(&mut self) {
+        let used: std::collections::HashSet<_> = self.used.drain(..).collect();
+        self.entries.retain(|key, _| used.contains(key));
+    }
+}
+
+/// What widgets share while the view is laid out, drawn and used.
+pub struct Context<'a, M> {
+    pub fonts: &'a mut Fonts,
+    pub state: &'a mut State,
+    /// Messages for `update`, from this frame's events.
+    pub messages: &'a mut Vec<M>,
+    /// Set when something needs drawing again (hover changed, say).
+    pub repaint: bool,
+    /// Requests to the window (move, close), from widgets like a title bar.
+    pub requests: &'a mut Vec<Request>,
+}
+
+/// What a widget can ask of its window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Request {
+    /// Start moving the window with the pointer (a title bar was pressed).
+    Move,
+    Close,
+    Minimize,
+    ToggleMaximize,
+}
+
+/// An application.
+pub trait App {
+    type Message: 'static;
+
+    fn title(&self) -> String;
+
+    fn update(&mut self, message: Self::Message);
+
+    fn view(&self) -> Element<Self::Message>;
+
+    /// Called between frames, about every 100 ms: for applications that
+    /// watch something outside (a clock, a file, a socket). Returns
+    /// whether the view changed.
+    fn tick(&mut self) -> bool {
+        false
+    }
+}
+
+/// A view laid out at a size: built, laid out, ready to draw and to take
+/// events.
+pub struct Frame<M> {
+    pub root: Element<M>,
+    pub size: Size,
+}
+
+impl<M: 'static> Frame<M> {
+    /// Builds `root` into a frame of `size`.
+    pub fn new(mut root: Element<M>, size: Size, cx: &mut Context<M>) -> Self {
+        let path = Vec::new();
+        root.layout(cx, &path, size);
+        root.place(Point::ORIGIN);
+        cx.state.sweep();
+        Self { root, size }
+    }
+
+    pub fn paint(&mut self, canvas: &mut Canvas, cx: &mut Context<M>) {
+        canvas.fill_rect(
+            Rect::from_origin_size(Point::ORIGIN, self.size),
+            gfx::palette::BACKGROUND,
+        );
+        self.root.paint(canvas, cx, &Vec::new());
+    }
+
+    /// Hands an event to the widgets; returns whether any took it.
+    pub fn event(&mut self, event: &Event, cx: &mut Context<M>) -> bool {
+        self.root.event(event, cx, &Vec::new())
+    }
+}
+
+/// Renders `app`'s view at `size` into premultiplied RGBA, without a
+/// window: for tests and screenshots.
+pub fn render<A: App>(app: &A, size: Size, fonts: &mut Fonts, state: &mut State) -> Vec<u8> {
+    let mut messages = Vec::new();
+    let mut requests = Vec::new();
+    let mut cx = Context {
+        fonts,
+        state,
+        messages: &mut messages,
+        repaint: false,
+        requests: &mut requests,
+    };
+    let mut frame = Frame::new(app.view(), size, &mut cx);
+    let mut canvas = Canvas::new(size.width as u16, size.height as u16);
+    canvas.begin(size.width as u16, size.height as u16);
+    frame.paint(&mut canvas, &mut cx);
+    canvas.finish_rgba()
+}
