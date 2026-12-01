@@ -31,7 +31,7 @@ use jarvis_user::server::{Answer, serve};
 use jarvis_user::syscall::MAP_WRITE;
 use jarvis_user::{
     CapId, MessageBuffer, Received, Rights, cap_delete, cap_derive, exit, irq_wait, map,
-    memory_create, recv, reply, reply_save, set_name, sleep_until, system_info, thread_create,
+    memory_create, recv, reply, reply_save, set_name, system_info, thread_create,
 };
 use jarvis_virtio::Layout;
 use jarvis_virtio_net::{MTU, Net};
@@ -70,6 +70,9 @@ const FIRST_EPHEMERAL: u16 = 49152;
 
 /// The tick the timer thread should wake at.
 static WAKE_AT: AtomicU64 = AtomicU64::new(0);
+/// Changed, with a wake-up for the timer thread, whenever [`WAKE_AT`]
+/// moves earlier: the thread is asleep until the time it read before.
+static WAKE_AT_MOVED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// Set once the device has interrupted: frames no longer need looking
 /// for on every tick.
 static INTERRUPTS: AtomicBool = AtomicBool::new(false);
@@ -95,13 +98,31 @@ extern "C" fn timer_main(_: u64) -> ! {
         jarvis_user::thread_exit(core::ptr::null())
     };
     loop {
+        let moved = WAKE_AT_MOVED.load(Ordering::Relaxed);
         let ticks = system_info().ticks;
         let mut at = WAKE_AT.load(Ordering::Relaxed);
         if !INTERRUPTS.load(Ordering::Relaxed) {
             // Without interrupts, frames are looked for every tick.
             at = at.min(ticks + 1);
         }
-        sleep_until(at.max(ticks + 1));
+        // Until then, or until the server wants to be woken earlier
+        // than that: a connection it has just begun, say, whose first
+        // retry is due long before whatever the stack was waiting for.
+        let _ = jarvis_user::raw_syscall(
+            jarvis_user::syscall::FUTEX_WAIT,
+            [
+                WAKE_AT_MOVED.as_ptr() as u64,
+                moved as u64,
+                at.max(ticks + 1),
+                0,
+                0,
+                0,
+            ],
+        );
+        if WAKE_AT_MOVED.load(Ordering::Relaxed) != moved {
+            // The time changed: look at it again.
+            continue;
+        }
         let _ = buffer.send(endpoint, [0; 4], None, 0);
     }
 }
@@ -357,7 +378,11 @@ impl Server {
             .interface
             .poll_at(at, &self.sockets)
             .unwrap_or(at + Duration::from_secs(1));
-        WAKE_AT.store(ticks_from(next), Ordering::Relaxed);
+        let wake_at = ticks_from(next);
+        if wake_at < WAKE_AT.swap(wake_at, Ordering::Relaxed) {
+            WAKE_AT_MOVED.fetch_add(1, Ordering::Relaxed);
+            let _ = jarvis_user::futex_wake(WAKE_AT_MOVED.as_ptr(), 1);
+        }
     }
 
     fn dhcp_events(&mut self) {
