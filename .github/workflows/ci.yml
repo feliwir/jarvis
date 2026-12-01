@@ -8,8 +8,6 @@
 #   fuzz  a short run of each fuzz target
 #   prove the Kani proofs of the packing of system-call arguments and of
 #         the kernel's portable logic
-#
-# Actions are pinned to commits, as the ports and the bootloader are.
 name: CI
 
 on:
@@ -34,13 +32,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7
       - name: Install the Rust toolchain
         # The one rust-toolchain.toml names, with its targets.
         run: |
           rustup toolchain install
           rustup component add rustfmt clippy
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -68,7 +66,7 @@ jobs:
     env:
       JARVIS_MEMORY: 4G
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7
       - name: Install QEMU and the UEFI firmware
         run: |
           sudo apt-get update
@@ -84,7 +82,7 @@ jobs:
       - name: Install the Rust toolchain
         run: rustup toolchain install
       - name: Cache the language models
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache@v6
         with:
           path: disk/models
           key: models-${{ hashFiles('tools/fetch-model.sh') }}
@@ -93,7 +91,7 @@ jobs:
         run: tools/fetch-model.sh
       - name: Cache dependencies and the ports
         # relibc and coreutils are cloned and built inside target/ports.
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -115,11 +113,11 @@ jobs:
     env:
       CARGO_FUZZ_VERSION: 0.13.2
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7
       - name: Install a nightly toolchain
         # libFuzzer's instrumentation needs one.
         run: rustup toolchain install nightly --profile minimal
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/bin/cargo-fuzz
@@ -147,9 +145,9 @@ jobs:
       # What uploading results needs in a private repository.
       actions: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7
       - name: Check the proofs
-        uses: model-checking/kani-github-action@f838096619a707b0f6b2118cf435eaccfa33e51f # v1.1
+        uses: model-checking/kani-github-action@v1.1
         with:
           kani-version: 0.68.0
           args: -p jarvis-abi -p jarvis-kcore --output-format terse --sarif kani.sarif
@@ -161,7 +159,7 @@ jobs:
         if: >-
           always() && hashFiles('kani.sarif') != '' &&
           (!github.event.repository.private || vars.CODE_SCANNING == 'true')
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: kani.sarif
           category: kani
