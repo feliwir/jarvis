@@ -171,6 +171,42 @@ impl Fonts {
     }
 }
 
+/// A picture to draw: pixels kept as the renderer wants them.
+#[derive(Clone)]
+pub struct Image {
+    pixmap: Arc<Pixmap>,
+}
+
+impl Image {
+    /// From premultiplied BGRA pixels (Wayland's ARGB8888), `stride` bytes
+    /// per line. `opaque` says every pixel is (XRGB8888: alpha ignored).
+    pub fn from_bgra(width: u16, height: u16, stride: usize, bgra: &[u8], opaque: bool) -> Self {
+        let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+        for y in 0..height as usize {
+            let line = &bgra[y * stride..y * stride + width as usize * 4];
+            for pixel in line.as_chunks::<4>().0 {
+                rgba.extend_from_slice(&[
+                    pixel[2],
+                    pixel[1],
+                    pixel[0],
+                    if opaque { 255 } else { pixel[3] },
+                ]);
+            }
+        }
+        let metadata = vello_cpu::PixelMetadata {
+            may_have_transparency: !opaque,
+            alpha_type: vello_cpu::peniko::ImageAlphaType::AlphaPremultiplied,
+        };
+        Self {
+            pixmap: Arc::new(Pixmap::from_parts(rgba, width, height, metadata)),
+        }
+    }
+
+    pub fn size(&self) -> Size {
+        Size::new(self.pixmap.width() as f64, self.pixmap.height() as f64)
+    }
+}
+
 /// Text laid out, ready to draw.
 pub struct Text {
     layout: Layout<()>,
@@ -278,6 +314,21 @@ impl Canvas {
 
     pub fn pop_clip(&mut self) {
         self.context.pop_clip();
+    }
+
+    /// Draws `image` with its top left corner at `origin`, pixel for pixel.
+    pub fn image(&mut self, image: &Image, origin: Point) {
+        let brush = vello_cpu::peniko::ImageBrush {
+            image: vello_cpu::ImageSource::Pixmap(image.pixmap.clone()),
+            sampler: vello_cpu::peniko::ImageSampler::new()
+                .with_quality(vello_cpu::peniko::ImageQuality::Low),
+        };
+        self.context.set_paint(brush);
+        self.context
+            .set_paint_transform(Affine::translate(origin.to_vec2()));
+        self.context
+            .fill_rect(&Rect::from_origin_size(origin, image.size()));
+        self.context.reset_paint_transform();
     }
 
     /// Draws `text` with its top left corner at `origin`.

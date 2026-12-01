@@ -114,6 +114,11 @@ pub const SLOT_SERVE: u64 = SLOT_SPECIAL + 4;
 /// The network server (see `crate::net`).
 pub const SLOT_NET: u64 = SLOT_SPECIAL + 5;
 
+/// The screen: the framebuffer's device memory, for the display server.
+/// Not inherited. Its geometry comes in the environment
+/// (`JARVIS_FRAMEBUFFER`: width, height, pitch, bits per pixel).
+pub const SLOT_FRAMEBUFFER: u64 = SLOT_SPECIAL + 7;
+
 /// The local socket server: Unix domain sockets (see `crate::local`).
 pub const SLOT_LOCAL: u64 = SLOT_SPECIAL + 6;
 

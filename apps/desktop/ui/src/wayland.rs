@@ -293,9 +293,16 @@ pub fn run<A: App + 'static>(app: A) -> Result<(), Error> {
         modifiers: Modifiers::default(),
         closed: false,
     };
+    let debug = std::env::var("UI_DEBUG").is_ok();
+    if debug {
+        eprintln!("ui: connected");
+    }
     queue
         .roundtrip(&mut window)
         .map_err(|e| Error::Protocol(e.to_string()))?;
+    if debug {
+        eprintln!("ui: globals bound");
+    }
     let compositor = window
         .compositor
         .clone()
@@ -316,7 +323,11 @@ pub fn run<A: App + 'static>(app: A) -> Result<(), Error> {
 
     let mut last_tick = Instant::now();
     while !window.closed {
+        let drew = window.dirty || window.repaint;
         window.draw(&qh)?;
+        if debug && drew && !window.dirty && !window.repaint {
+            eprintln!("ui: drew a frame of {:?}", window.size);
+        }
         queue.flush().map_err(|e| Error::Protocol(e.to_string()))?;
         // Wait for events, at most until the next tick.
         if let Some(guard) = queue.prepare_read() {

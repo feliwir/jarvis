@@ -1,0 +1,16 @@
+[package]
+name = "desktop"
+description = "Jarvis's desktop: the Wayland compositor and the shell around the windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gfx = { path = "../gfx" }
+ui = { path = "../ui" }
+wayland-server = "0.31"
+wayland-protocols = { version = "0.32", features = ["server"] }
+rustix = { version = "1", features = ["fs", "mm", "event", "net"] }
+
+[target.'cfg(target_os = "redox")'.dependencies]
+jarvis-native = { path = "../../system/native" }

@@ -8,7 +8,7 @@
 
 pub use jarvis_abi::syscall::{self, MESSAGE_DATA_MAX, SysError};
 pub use jarvis_abi::{AuditEvent, AuditKind, CapId, ObjectId, Rights, TaskId};
-pub use jarvis_proto::process::{SLOT_ASSISTANT, SLOT_AUDIT, SLOT_SERVE};
+pub use jarvis_proto::process::{SLOT_ASSISTANT, SLOT_AUDIT, SLOT_FRAMEBUFFER, SLOT_SERVE};
 
 unsafe extern "C" {
     fn jarvis_slot(slot: u64) -> u64;
@@ -119,6 +119,14 @@ pub fn write_file(cap: CapId, data: &[u8]) -> Result<(), SysError> {
         }
     }
     Ok(())
+}
+
+/// Maps the memory object `memory` at `address` (page-aligned, outside
+/// what the C library hands out: it uses 0x2000_0000_0000 to
+/// 0x6000_0000_0000). `flags`: `syscall::MAP_WRITE`, and for device
+/// memory `syscall::MAP_WRITE_COMBINE`.
+pub fn map(memory: CapId, address: u64, flags: u64) -> Result<(), SysError> {
+    call(syscall::MAP, [memory.to_raw(), address, flags, 0, 0, 0]).map(drop)
 }
 
 /// Deletes the program's capability `cap`.

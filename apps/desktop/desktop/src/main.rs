@@ -1,0 +1,602 @@
+//! Jarvis's desktop: the Wayland compositor and the shell around the
+//! windows.
+//!
+//! Applications are Wayland clients. The desktop takes their buffers
+//! (`wl_shm`), keeps one picture per window, and draws the screen: the
+//! background, the windows back to front with soft shadows, the top bar
+//! and the pointer. Input comes from the input drivers' event files and
+//! goes to the window under the pointer (pointer) or the focused one
+//! (keyboard); a click focuses and raises a window, and a window's
+//! `move` request (its title bar) drags it.
+//!
+//! On Jarvis, init starts it with the framebuffer (slot
+//! `SLOT_FRAMEBUFFER`, geometry in `JARVIS_FRAMEBUFFER`) and the input
+//! devices as descriptors 3 and up. Elsewhere `DESKTOP_HEADLESS=WxH`
+//! runs it without a screen, writing the frame to `DESKTOP_SCREENSHOT`
+//! (a raw RGBA file, or PNG-less) after `DESKTOP_SCREENSHOT_AFTER`
+//! seconds: for testing on a development machine.
+//!
+//! Started programs: `DESKTOP_START` (a command line, run once the
+//! socket is up).
+
+mod clients;
+mod input;
+mod screen;
+
+use std::collections::HashMap;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gfx::palette::*;
+use gfx::{Canvas, Color, Fonts, Image, Point, Rect, Size, TextStyle};
+use wayland_protocols::xdg::shell::server::{xdg_surface, xdg_toplevel};
+use wayland_server::backend::ObjectId;
+use wayland_server::protocol::{wl_callback, wl_keyboard, wl_pointer, wl_surface};
+use wayland_server::{Display, ListeningSocket, Resource};
+
+use screen::Screen;
+
+/// Height of the top bar.
+const BAR: f64 = 32.0;
+/// How long to wait for something to happen when nothing is animating.
+const IDLE: Duration = Duration::from_millis(500);
+/// The shortest time between frames.
+const FRAME: Duration = Duration::from_millis(16);
+
+/// A toplevel window.
+pub struct Window {
+    pub surface: wl_surface::WlSurface,
+    pub xdg: xdg_surface::XdgSurface,
+    pub toplevel: xdg_toplevel::XdgToplevel,
+    pub title: String,
+    /// Top left corner on the screen.
+    pub position: Point,
+    pub image: Option<Image>,
+    /// Shown: it has committed a buffer.
+    pub mapped: bool,
+}
+
+impl Window {
+    fn rect(&self) -> Rect {
+        let size = self.image.as_ref().map_or(Size::ZERO, Image::size);
+        Rect::from_origin_size(self.position, size)
+    }
+}
+
+/// Everything the desktop knows.
+pub struct Desktop {
+    pub screen: Screen,
+    canvas: Canvas,
+    fonts: Fonts,
+    /// Back to front.
+    pub windows: Vec<Window>,
+    /// Frame callbacks to answer after the next frame, by surface.
+    pub callbacks: HashMap<ObjectId, Vec<wl_callback::WlCallback>>,
+    pub pointers: Vec<wl_pointer::WlPointer>,
+    pub keyboards: Vec<wl_keyboard::WlKeyboard>,
+    pub pointer: Point,
+    /// The surface under the pointer, as clients were told.
+    pointer_focus: Option<wl_surface::WlSurface>,
+    keyboard_focus: Option<wl_surface::WlSurface>,
+    /// A window being dragged: its surface, and the pointer's offset in it.
+    drag: Option<(ObjectId, Point)>,
+    pub serial: u32,
+    pub dirty: bool,
+    started: Instant,
+    /// Where new windows go, so they do not all land in the same place.
+    cascade: f64,
+    /// The keymap clients get (a memory file), and its size.
+    pub keymap: Option<(OwnedFd, u32)>,
+    pub input: input::Input,
+}
+
+impl Desktop {
+    pub fn next_serial(&mut self) -> u32 {
+        self.serial = self.serial.wrapping_add(1);
+        self.serial
+    }
+
+    /// Milliseconds since start, for event timestamps.
+    pub fn now(&self) -> u32 {
+        self.started.elapsed().as_millis() as u32
+    }
+
+    /// A window was created: place it.
+    pub fn add_window(&mut self, window: Window) {
+        let mut window = window;
+        let (width, height) = (self.screen.width as f64, self.screen.height as f64);
+        window.position = Point::new(
+            (width / 2.0 - 360.0 + self.cascade).max(16.0),
+            (BAR + (height - BAR) / 2.0 - 240.0 + self.cascade).max(BAR + 16.0),
+        );
+        self.cascade = (self.cascade + 32.0) % 192.0;
+        self.windows.push(window);
+        self.dirty = true;
+    }
+
+    pub fn window_mut(&mut self, surface: &ObjectId) -> Option<&mut Window> {
+        self.windows.iter_mut().find(|w| &w.surface.id() == surface)
+    }
+
+    /// A surface is gone: its window goes with it.
+    pub fn remove_surface(&mut self, surface: &ObjectId) {
+        self.windows.retain(|w| &w.surface.id() != surface);
+        self.callbacks.remove(surface);
+        if self
+            .pointer_focus
+            .as_ref()
+            .is_some_and(|s| &s.id() == surface)
+        {
+            self.pointer_focus = None;
+        }
+        if self
+            .keyboard_focus
+            .as_ref()
+            .is_some_and(|s| &s.id() == surface)
+        {
+            self.keyboard_focus = None;
+            // The next window down takes the keyboard.
+            if let Some(top) = self.windows.last().map(|w| w.surface.clone()) {
+                self.focus(&top);
+            }
+        }
+        if self.drag.as_ref().is_some_and(|(s, _)| s == surface) {
+            self.drag = None;
+        }
+        self.dirty = true;
+    }
+
+    /// The topmost shown window under `at`.
+    fn window_at(&self, at: Point) -> Option<usize> {
+        self.windows
+            .iter()
+            .rposition(|w| w.mapped && w.rect().contains(at))
+    }
+
+    /// Gives `surface` the keyboard.
+    pub fn focus(&mut self, surface: &wl_surface::WlSurface) {
+        if self.keyboard_focus.as_ref() == Some(surface) {
+            return;
+        }
+        let serial = self.next_serial();
+        if let Some(old) = self.keyboard_focus.take() {
+            for keyboard in self.keyboards.iter().filter(|k| same_client(*k, &old)) {
+                keyboard.leave(serial, &old);
+            }
+        }
+        for keyboard in self.keyboards.iter().filter(|k| same_client(*k, surface)) {
+            keyboard.enter(serial, surface, Vec::new());
+            keyboard.modifiers(serial, self.input.modifier_mask(), 0, 0, 0);
+        }
+        self.keyboard_focus = Some(surface.clone());
+        self.dirty = true;
+    }
+
+    /// The pointer moved to `at`.
+    pub fn pointer_moved(&mut self, at: Point) {
+        let (width, height) = (self.screen.width as f64, self.screen.height as f64);
+        self.pointer = Point::new(at.x.clamp(0.0, width - 1.0), at.y.clamp(0.0, height - 1.0));
+        self.dirty = true;
+        if let Some((surface, offset)) = self.drag.clone() {
+            let pointer = self.pointer;
+            if let Some(window) = self.window_mut(&surface) {
+                window.position = Point::new(pointer.x - offset.x, (pointer.y - offset.y).max(BAR));
+            }
+            return;
+        }
+        let under = self
+            .window_at(self.pointer)
+            .map(|i| self.windows[i].surface.clone());
+        let time = self.now();
+        if under != self.pointer_focus {
+            let serial = self.next_serial();
+            if let Some(old) = self.pointer_focus.take() {
+                for pointer in self.pointers.iter().filter(|p| same_client(*p, &old)) {
+                    pointer.leave(serial, &old);
+                    frame(pointer);
+                }
+            }
+            if let Some(new) = &under {
+                let local = self.local(new);
+                for pointer in self.pointers.iter().filter(|p| same_client(*p, new)) {
+                    pointer.enter(serial, new, local.x, local.y);
+                    frame(pointer);
+                }
+            }
+            self.pointer_focus = under;
+        } else if let Some(surface) = &self.pointer_focus {
+            let local = self.local(surface);
+            for pointer in self.pointers.iter().filter(|p| same_client(*p, surface)) {
+                pointer.motion(time, local.x, local.y);
+                frame(pointer);
+            }
+        }
+    }
+
+    /// Where the pointer is in `surface`'s window.
+    fn local(&self, surface: &wl_surface::WlSurface) -> Point {
+        self.windows
+            .iter()
+            .find(|w| &w.surface == surface)
+            .map_or(Point::ORIGIN, |w| {
+                Point::new(self.pointer.x - w.position.x, self.pointer.y - w.position.y)
+            })
+    }
+
+    /// A mouse button changed (`code`: Linux's `BTN_*`).
+    pub fn button(&mut self, code: u32, pressed: bool) {
+        if !pressed && self.drag.take().is_some() {
+            return;
+        }
+        if pressed && let Some(index) = self.window_at(self.pointer) {
+            // Raise and focus.
+            let window = self.windows.remove(index);
+            let surface = window.surface.clone();
+            self.windows.push(window);
+            self.focus(&surface);
+            // Super held: drag the window, whatever is under the pointer.
+            if self.input.modifiers.logo {
+                let local = self.local(&surface);
+                self.drag = Some((surface.id(), local));
+                return;
+            }
+        }
+        let Some(surface) = self.pointer_focus.clone() else {
+            return;
+        };
+        let serial = self.next_serial();
+        let time = self.now();
+        let state = if pressed {
+            wl_pointer::ButtonState::Pressed
+        } else {
+            wl_pointer::ButtonState::Released
+        };
+        for pointer in self.pointers.iter().filter(|p| same_client(*p, &surface)) {
+            pointer.button(serial, time, code, state);
+            frame(pointer);
+        }
+        self.dirty = true;
+    }
+
+    /// The wheel turned: `steps` notches, positive down.
+    pub fn scroll(&mut self, steps: i32) {
+        let Some(surface) = self.pointer_focus.clone() else {
+            return;
+        };
+        let time = self.now();
+        for pointer in self.pointers.iter().filter(|p| same_client(*p, &surface)) {
+            pointer.axis(time, wl_pointer::Axis::VerticalScroll, steps as f64 * 15.0);
+            frame(pointer);
+        }
+    }
+
+    /// A key changed (`code`: Linux's `KEY_*`).
+    pub fn key(&mut self, code: u32, pressed: bool) {
+        let Some(surface) = self.keyboard_focus.clone() else {
+            return;
+        };
+        let serial = self.next_serial();
+        let time = self.now();
+        let state = if pressed {
+            wl_keyboard::KeyState::Pressed
+        } else {
+            wl_keyboard::KeyState::Released
+        };
+        let mask = self.input.modifier_mask();
+        for keyboard in self.keyboards.iter().filter(|k| same_client(*k, &surface)) {
+            keyboard.key(serial, time, code, state);
+            keyboard.modifiers(serial, mask, 0, 0, 0);
+        }
+    }
+
+    /// A window asked to be moved (its title bar was pressed).
+    pub fn start_move(&mut self, surface: &wl_surface::WlSurface) {
+        let local = self.local(surface);
+        self.drag = Some((surface.id(), local));
+    }
+
+    /// Draws the screen and answers frame callbacks.
+    fn render(&mut self) {
+        let (width, height) = (self.screen.width as u16, self.screen.height as u16);
+        let canvas = &mut self.canvas;
+        canvas.begin(width, height);
+        let screen = Rect::new(0.0, 0.0, width as f64, height as f64);
+        canvas.fill_rect(screen, BACKGROUND);
+        // A quiet glow behind the windows.
+        canvas.shadow(
+            Rect::new(
+                width as f64 * 0.25,
+                height as f64 * 0.3,
+                width as f64 * 0.75,
+                height as f64 * 0.8,
+            ),
+            200.0,
+            400.0,
+            VIOLET[9].alpha(0.35),
+        );
+        let focused = self.keyboard_focus.clone();
+        for window in self.windows.iter().filter(|w| w.mapped) {
+            let Some(image) = &window.image else { continue };
+            let rect = window.rect();
+            let lifted = focused.as_ref() == Some(&window.surface);
+            let blur = if lifted { 48.0 } else { 16.0 };
+            canvas.shadow(
+                rect + gfx::Vec2::new(0.0, blur / 4.0),
+                RADIUS_WINDOW,
+                blur,
+                Color::BLACK.alpha(0.55),
+            );
+            canvas.image(image, window.position);
+            canvas.stroke_rounded(rect, 0.0, 1.0, if lifted { ZINC[7] } else { BORDER });
+        }
+        draw_bar(
+            canvas,
+            &mut self.fonts,
+            width as f64,
+            focused.and_then(|s| {
+                self.windows
+                    .iter()
+                    .find(|w| w.surface == s)
+                    .map(|w| w.title.clone())
+            }),
+        );
+        draw_pointer(canvas, self.pointer);
+        self.screen.present(canvas);
+        let time = self.now();
+        for (_, callbacks) in self.callbacks.drain() {
+            for callback in callbacks {
+                callback.done(time);
+            }
+        }
+        self.dirty = false;
+    }
+}
+
+fn frame(pointer: &wl_pointer::WlPointer) {
+    if pointer.version() >= 5 {
+        pointer.frame();
+    }
+}
+
+/// Whether `object` belongs to the same client as `surface`.
+fn same_client(object: &impl Resource, surface: &wl_surface::WlSurface) -> bool {
+    object.client().map(|c| c.id()) == surface.client().map(|c| c.id())
+}
+
+/// The top bar: the system's name on the left, the focused window's title
+/// in the middle, the time on the right.
+fn draw_bar(canvas: &mut Canvas, fonts: &mut Fonts, width: f64, title: Option<String>) {
+    canvas.fill_rect(Rect::new(0.0, 0.0, width, BAR), Color::BLACK);
+    canvas.fill_rect(Rect::new(0.0, BAR - 1.0, width, BAR), BORDER);
+    let name = fonts.layout("Jarvis", &TextStyle::sans(BODY).semibold(), None);
+    let pill = Rect::new(
+        SPACE_2,
+        4.0,
+        SPACE_2 + name.size().width + 2.0 * SPACE_3,
+        BAR - 5.0,
+    );
+    canvas.fill_rounded(pill, RADIUS_PILL, SURFACE);
+    canvas.text(
+        &name,
+        Point::new(
+            pill.x0 + SPACE_3,
+            pill.center().y - name.size().height / 2.0,
+        ),
+        TEXT,
+    );
+    if let Some(title) = title {
+        let laid = fonts.layout(&title, &TextStyle::sans(BODY), None);
+        let size = laid.size();
+        canvas.text(
+            &laid,
+            Point::new(
+                width / 2.0 - size.width / 2.0,
+                BAR / 2.0 - size.height / 2.0,
+            ),
+            TEXT_MUTED,
+        );
+    }
+    let clock = fonts.layout(&clock_text(), &TextStyle::sans(BODY).semibold(), None);
+    let size = clock.size();
+    canvas.text(
+        &clock,
+        Point::new(width - size.width - SPACE_4, BAR / 2.0 - size.height / 2.0),
+        TEXT,
+    );
+}
+
+/// The time of day, UTC, as HH:MM.
+fn clock_text() -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    format!("{:02}:{:02}", seconds / 3600 % 24, seconds / 60 % 60)
+}
+
+/// An arrow, its tip at `at`.
+fn draw_pointer(canvas: &mut Canvas, at: Point) {
+    let mut arrow = gfx::BezPath::new();
+    let p = |x: f64, y: f64| Point::new(at.x + x, at.y + y);
+    arrow.move_to(p(0.0, 0.0));
+    arrow.line_to(p(0.0, 17.0));
+    arrow.line_to(p(4.5, 13.0));
+    arrow.line_to(p(7.5, 19.5));
+    arrow.line_to(p(10.0, 18.5));
+    arrow.line_to(p(7.0, 12.0));
+    arrow.line_to(p(12.5, 12.0));
+    arrow.close_path();
+    canvas.shadow(
+        Rect::new(at.x, at.y + 2.0, at.x + 10.0, at.y + 18.0),
+        4.0,
+        6.0,
+        Color::BLACK.alpha(0.4),
+    );
+    canvas.fill_path(&arrow, Color::BLACK);
+    let mut white = gfx::BezPath::new();
+    white.move_to(p(1.5, 3.5));
+    white.line_to(p(1.5, 13.5));
+    white.line_to(p(5.0, 10.5));
+    white.line_to(p(8.0, 17.3));
+    white.line_to(p(8.6, 17.0));
+    white.line_to(p(5.6, 10.5));
+    white.line_to(p(9.5, 10.5));
+    white.close_path();
+    canvas.fill_path(&white, Color::WHITE);
+}
+
+/// The keymap clients get, in a memory file: the US layout, NUL ended.
+fn make_keymap() -> Option<(OwnedFd, u32)> {
+    let text = ui::keys::XKB_KEYMAP;
+    let fd = screen::memory_file().ok()?;
+    let mut file = std::fs::File::from(fd);
+    use std::io::Write;
+    file.write_all(text.as_bytes()).ok()?;
+    file.write_all(&[0]).ok()?;
+    Some((OwnedFd::from(file), text.len() as u32 + 1))
+}
+
+fn main() {
+    let screen = match Screen::open() {
+        Ok(screen) => screen,
+        Err(error) => {
+            eprintln!("desktop: no screen: {error}");
+            std::process::exit(1);
+        }
+    };
+    let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run/user/0".into());
+    let _ = std::fs::create_dir_all(&runtime);
+    // SAFETY: before any thread starts.
+    unsafe { std::env::set_var("XDG_RUNTIME_DIR", &runtime) };
+    let mut display: Display<Desktop> = match Display::new() {
+        Ok(display) => display,
+        Err(error) => {
+            eprintln!("desktop: {error}");
+            std::process::exit(1);
+        }
+    };
+    let socket_name = std::env::var("DESKTOP_SOCKET").unwrap_or_else(|_| "wayland-0".into());
+    let listener = match ListeningSocket::bind(&socket_name) {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("desktop: cannot listen on {runtime}/{socket_name}: {error}");
+            std::process::exit(1);
+        }
+    };
+    clients::create_globals(&display.handle(), &screen);
+    let (width, height) = (screen.width, screen.height);
+    let mut desktop = Desktop {
+        canvas: Canvas::new(width as u16, height as u16),
+        screen,
+        fonts: Fonts::new(),
+        windows: Vec::new(),
+        callbacks: HashMap::new(),
+        pointers: Vec::new(),
+        keyboards: Vec::new(),
+        pointer: Point::new(width as f64 / 2.0, height as f64 / 2.0),
+        pointer_focus: None,
+        keyboard_focus: None,
+        drag: None,
+        serial: 0,
+        dirty: true,
+        started: Instant::now(),
+        cascade: 0.0,
+        keymap: make_keymap(),
+        input: input::Input::open(),
+    };
+    eprintln!(
+        "desktop: {width}x{height}, listening on {runtime}/{socket_name}, {} input devices",
+        desktop.input.devices()
+    );
+    if let Ok(command) = std::env::var("DESKTOP_START") {
+        for program in command.split(';').filter(|c| !c.trim().is_empty()) {
+            let mut words = program.split_whitespace();
+            if let Some(name) = words.next() {
+                let started = std::process::Command::new(name)
+                    .args(words)
+                    .env("WAYLAND_DISPLAY", &socket_name)
+                    .env("XDG_RUNTIME_DIR", &runtime)
+                    .spawn();
+                if let Err(error) = started {
+                    eprintln!("desktop: cannot start {name}: {error}");
+                }
+            }
+        }
+    }
+    let screenshot = std::env::var("DESKTOP_SCREENSHOT").ok();
+    let screenshot_after = std::env::var("DESKTOP_SCREENSHOT_AFTER")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok());
+    let mut last_frame = Instant::now() - FRAME;
+    let mut last_minute = clock_text();
+    let debug = std::env::var("DESKTOP_DEBUG").is_ok();
+    let mut last_beat = Instant::now();
+    let mut turns = 0u64;
+    loop {
+        turns += 1;
+        if debug && last_beat.elapsed() > Duration::from_secs(2) {
+            last_beat = Instant::now();
+            eprintln!(
+                "desktop: alive, {turns} turns, {} windows, {} mapped",
+                desktop.windows.len(),
+                desktop.windows.iter().filter(|w| w.mapped).count()
+            );
+        }
+        // Wait for clients, new connections or input.
+        let wait = if desktop.dirty {
+            FRAME.saturating_sub(last_frame.elapsed())
+        } else {
+            IDLE
+        };
+        {
+            let backend_fd = display.backend().poll_fd().as_raw_fd();
+            // SAFETY: the display outlives this borrow.
+            let backend = unsafe { std::os::fd::BorrowedFd::borrow_raw(backend_fd) };
+            let mut fds = vec![
+                rustix::event::PollFd::new(&listener, rustix::event::PollFlags::IN),
+                rustix::event::PollFd::new(&backend, rustix::event::PollFlags::IN),
+            ];
+            let input_fds = desktop.input.fds();
+            for fd in &input_fds {
+                fds.push(rustix::event::PollFd::new(fd, rustix::event::PollFlags::IN));
+            }
+            let timeout = rustix::event::Timespec::try_from(wait).ok();
+            let _ = rustix::event::poll(&mut fds, timeout.as_ref());
+        }
+        while let Ok(Some(stream)) = listener.accept() {
+            let inserted = display
+                .handle()
+                .insert_client(stream, Arc::new(clients::ClientState));
+            if debug {
+                eprintln!(
+                    "desktop: a client connected: {:?}",
+                    inserted.map(|c| c.id())
+                );
+            }
+        }
+        for event in desktop.input.read() {
+            input::apply(&mut desktop, event);
+        }
+        if let Err(error) = display.dispatch_clients(&mut desktop) {
+            eprintln!("desktop: dispatching: {error}");
+        }
+        let minute = clock_text();
+        if minute != last_minute {
+            last_minute = minute;
+            desktop.dirty = true;
+        }
+        if desktop.dirty && last_frame.elapsed() >= FRAME {
+            last_frame = Instant::now();
+            desktop.render();
+        }
+        let _ = display.flush_clients();
+        if let (Some(path), Some(after)) = (&screenshot, screenshot_after)
+            && desktop.started.elapsed().as_secs_f64() > after
+        {
+            desktop.render();
+            let _ = std::fs::write(path, desktop.screen.rgba());
+            eprintln!("desktop: wrote {path}");
+            std::process::exit(0);
+        }
+    }
+}

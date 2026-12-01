@@ -135,7 +135,10 @@ extern "C" fn _start(table: u64) -> ! {
             .split_whitespace()
             .any(|word| word == wanted)
     };
-    let interactive = asked("shell");
+    // "desktop" is like "shell", with the graphical desktop on the screen.
+    let desktop = asked("desktop");
+    DESKTOP.store(desktop, core::sync::atomic::Ordering::Relaxed);
+    let interactive = asked("shell") || desktop;
     INTERACTIVE.store(interactive, core::sync::atomic::Ordering::Relaxed);
     CHECKING.store(
         asked("checks") || !interactive,
@@ -407,6 +410,39 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
     // The assistant reads the audit stream from now on, so it starts
     // after the checks that read it themselves.
     let assistant = start_assistant(&mut buffer, manager, root, pipes, terminal, audit, checks);
+    if checking() {
+        check_desktop(
+            table,
+            &mut buffer,
+            manager,
+            root,
+            pipes,
+            terminal,
+            assistant,
+            checks,
+        );
+    }
+    if DESKTOP.load(core::sync::atomic::Ordering::Relaxed) {
+        // The desktop until it ends; then the terminal's login as usual.
+        let started = start_desktop(
+            table,
+            &mut buffer,
+            manager,
+            root,
+            pipes,
+            terminal,
+            assistant,
+            None,
+        );
+        match started {
+            Ok(pid) => {
+                let _ = manager.wait(&mut buffer, pid as i64, 0);
+            }
+            Err(error) => {
+                let _ = println!(checks.console, "desktop: cannot start: {error:?}");
+            }
+        }
+    }
     if INTERACTIVE.load(core::sync::atomic::Ordering::Relaxed) {
         interactive_shell(
             &mut buffer,
@@ -2096,8 +2132,10 @@ fn check_processes(
 static NETWORK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
 
 /// `files` with the network added, if there is one.
-fn with_network(files: &[(u64, CapId)]) -> ([(u64, CapId); 8], usize) {
-    let mut all = [(0, files[0].1); 8];
+fn with_network(files: &[(u64, CapId)]) -> ([(u64, CapId); 16], usize) {
+    // Room for the files and the two slots added here.
+    assert!(files.len() <= 14, "too many files for with_network");
+    let mut all = [(0, files[0].1); 16];
     all[..files.len()].copy_from_slice(files);
     let mut count = files.len();
     if let Some(network) = CapId::from_raw(NETWORK.load(core::sync::atomic::Ordering::Relaxed)) {
@@ -2143,6 +2181,8 @@ static INTERACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicB
 /// checks: the system is then only brought up. Starting the servers and
 /// checking them are interleaved below; whatever only checks is left out.
 static CHECKING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+/// Set when the kernel command line asks for the graphical desktop.
+static DESKTOP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 fn checking() -> bool {
     CHECKING.load(core::sync::atomic::Ordering::Relaxed)
@@ -2392,6 +2432,13 @@ mod alloc_path {
             let end = (self.len + more.len()).min(self.bytes.len());
             self.bytes[self.len..end].copy_from_slice(&more.as_bytes()[..end - self.len]);
             self.len = end;
+        }
+    }
+
+    impl core::fmt::Write for Long {
+        fn write_str(&mut self, text: &str) -> core::fmt::Result {
+            self.push(text);
+            Ok(())
         }
     }
 
@@ -2717,6 +2764,201 @@ fn check_tls(
     let _ = println!(
         checks.console,
         "network: TLS 1.3 with rustls to the host's test server"
+    );
+}
+
+/// Starts the desktop (/bin/desktop) on the framebuffer, with the input
+/// devices, and the assistant's window in it. With `screenshot`, the
+/// desktop writes its screen there after a few seconds and ends.
+#[allow(clippy::too_many_arguments)]
+fn start_desktop(
+    table: &BootTable,
+    buffer: &mut MessageBuffer,
+    manager: jarvis_user::process::Manager,
+    root: File,
+    pipes: File,
+    terminal: File,
+    assistant: Option<CapId>,
+    screenshot: Option<&str>,
+) -> Result<u64, jarvis_user::process::Error> {
+    use core::fmt::Write as _;
+    use jarvis_user::file::READ_ACCESS;
+    use jarvis_user::process::{SLOT_ASSISTANT, SLOT_PIPES, SLOT_ROOT};
+    let not_found =
+        jarvis_user::process::Error::Process(jarvis_user::process::ProcessError::NotFound);
+    let screen = table.framebuffer().ok_or(not_found)?;
+    let (devices, _) = initial(table, boot::DEVICES);
+    let offset = screen.address % PAGE;
+    let framebuffer = jarvis_user::device_memory(
+        devices,
+        screen.address - offset,
+        (offset + screen.size()).div_ceil(PAGE),
+    )
+    .map_err(|_| not_found)?;
+    let mut geometry = alloc_path::Long::new("JARVIS_FRAMEBUFFER=");
+    let _ = write!(
+        geometry,
+        "{},{},{},{}",
+        screen.width, screen.height, screen.pitch, screen.bits_per_pixel
+    );
+    // The input devices go as descriptors 3 and up.
+    let mut files = [(0u64, terminal.cap()); 12];
+    let mut count = 0;
+    let mut input = alloc_path::Long::new("JARVIS_INPUT=");
+    for slot in &INPUTS {
+        let Some(file) = CapId::from_raw(slot.load(core::sync::atomic::Ordering::Relaxed)) else {
+            continue;
+        };
+        let info = buffer
+            .call(file, [jarvis_proto::input::INFO, 0, 0, 0], None, 0)
+            .ok()
+            .filter(|reply| reply.words[0] == 0)
+            .and_then(|_| jarvis_proto::input::Info::from_bytes(buffer.data()));
+        let Some(info) = info else { continue };
+        let fd = 3 + count;
+        let kind = match info.kind {
+            jarvis_proto::input::KEYBOARD => "keyboard",
+            jarvis_proto::input::MOUSE => "mouse",
+            _ => "tablet",
+        };
+        let separator = if count == 0 { "" } else { "," };
+        let _ = write!(
+            input,
+            "{separator}{fd}:{kind}:{}:{}",
+            info.max_x, info.max_y
+        );
+        files[count] = (fd as u64, file);
+        count += 1;
+    }
+    let base = [
+        (0, terminal.cap()),
+        (1, terminal.cap()),
+        (2, terminal.cap()),
+        (SLOT_ROOT, root.cap()),
+        (SLOT_PIPES, pipes.cap()),
+    ];
+    for entry in base {
+        files[count] = entry;
+        count += 1;
+    }
+    if let Some(assistant) = assistant {
+        files[count] = (SLOT_ASSISTANT, assistant);
+        count += 1;
+    }
+    let (with_net, with_count) = with_network(&files[..count]);
+    let mut screenshot_env = alloc_path::Long::new("DESKTOP_SCREENSHOT=");
+    if let Some(path) = screenshot {
+        screenshot_env.push(path);
+    }
+    let env = [
+        "PATH=/bin",
+        "HOME=/root",
+        "TERM=vt100",
+        "XDG_RUNTIME_DIR=/run/user/0",
+        "DESKTOP_START=/bin/assistant",
+        "JARVIS_MEMORY_MB=256",
+        &geometry,
+        &input,
+        &screenshot_env,
+        "DESKTOP_SCREENSHOT_AFTER=8",
+        "DESKTOP_DEBUG=1",
+        "UI_DEBUG=1",
+    ];
+    let env_count = if screenshot.is_some() {
+        env.len()
+    } else {
+        env.len() - 2
+    };
+    let program = root
+        .open(buffer, "bin/desktop", READ_ACCESS, 0)
+        .map_err(|_| not_found)?;
+    let started = manager.spawn_with(
+        buffer,
+        program,
+        &["desktop"],
+        &env[..env_count],
+        "/",
+        &with_net[..with_count],
+        &[(
+            jarvis_proto::process::SLOT_FRAMEBUFFER,
+            framebuffer,
+            Rights::READ | Rights::WRITE,
+        )],
+    );
+    program.close();
+    let _ = cap_delete(framebuffer);
+    started
+}
+
+/// The desktop runs with the assistant's window and shows it: the
+/// screenshot it writes must hold the window (its accent-blue Ask button)
+/// and the top bar.
+#[allow(clippy::too_many_arguments)]
+fn check_desktop(
+    table: &BootTable,
+    buffer: &mut MessageBuffer,
+    manager: jarvis_user::process::Manager,
+    root: File,
+    pipes: File,
+    terminal: File,
+    assistant: Option<CapId>,
+    checks: &mut Checks,
+) {
+    use jarvis_user::file::READ_ACCESS;
+    use jarvis_user::process::EXITED;
+    let Some(screen) = table.framebuffer() else {
+        return;
+    };
+    const SHOT: &str = "/tmp/desktop-check.rgba";
+    let started = start_desktop(
+        table,
+        buffer,
+        manager,
+        root,
+        pipes,
+        terminal,
+        assistant,
+        Some(SHOT),
+    );
+    let ended = started.and_then(|pid| manager.wait(buffer, pid as i64, 0));
+    checks.check(
+        ended.is_ok_and(|s| s.how == EXITED && s.value == 0),
+        "the desktop ran with a window and ended",
+    );
+    // Count the screenshot's accent-blue pixels and its top bar's black ones.
+    let Ok(file) = root.open(buffer, &SHOT[1..], READ_ACCESS, 0) else {
+        checks.check(false, "the desktop wrote a screenshot");
+        return;
+    };
+    let (mut total, mut blue, mut black_bar) = (0usize, 0usize, 0usize);
+    let width = screen.width as usize;
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = file.read(buffer, &mut chunk).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        for pixel in chunk[..n].as_chunks::<4>().0 {
+            let index = total;
+            total += 1;
+            if pixel[..3] == [0x3b, 0x82, 0xf6] {
+                blue += 1;
+            }
+            // A line in the middle of the top bar, away from its text.
+            if index / width == 2 && pixel[..3] == [0, 0, 0] {
+                black_bar += 1;
+            }
+        }
+    }
+    file.close();
+    let _ = root.unlink(buffer, &SHOT[1..], false);
+    let _ = println!(
+        checks.console,
+        "desktop: screenshot of {total} pixels, {blue} accent blue, top bar {black_bar} of {width}"
+    );
+    checks.check(
+        total == width * screen.height as usize && blue > 200 && black_bar > width / 2,
+        "the desktop showed the assistant's window under its top bar",
     );
 }
 

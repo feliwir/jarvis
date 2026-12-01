@@ -1,0 +1,15 @@
+[package]
+name = "assistant"
+description = "The assistant in a window: ask Jarvis, see the tools it uses and its answer as it is written"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gfx = { path = "../gfx" }
+ui = { path = "../ui" }
+libc = "0.2"
+
+[target.'cfg(target_os = "redox")'.dependencies]
+jarvis-native = { path = "../../system/native" }
+jarvis-proto = { path = "../../../crates/lib/proto" }
