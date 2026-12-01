@@ -25,6 +25,7 @@ use jarvis_proto::file::{self as proto, Error, Kind, Stat};
 use jarvis_tty::{LineDiscipline, Mode};
 use jarvis_user::server::{Answer, serve};
 use jarvis_user::syscall::MAP_WRITE;
+use jarvis_user::watch::Watchers;
 use jarvis_user::{
     CapId, MessageBuffer, Received, Rights, cap_derive, console_read, console_write, exit, map,
     memory_create, set_name, thread_create,
@@ -91,6 +92,14 @@ struct Terminal {
     tty: LineDiscipline,
     waiting: VecDeque<Waiting>,
     nonblocking: bool,
+    /// Who waits for input (`proto::WATCH`).
+    watchers: Watchers,
+}
+
+/// Output never waits; input is ready once a line (or the end of input)
+/// is.
+fn readiness(tty: &LineDiscipline) -> u64 {
+    proto::WRITABLE | if tty.has_input() { proto::READABLE } else { 0 }
 }
 
 impl Terminal {
@@ -122,6 +131,7 @@ impl Terminal {
             // The reader may be gone; its input is lost with it.
             let _ = buffer.reply_to(waiting.reply, [proto::OK, n as u64, 0, 0], None, n);
         }
+        self.watchers.ready(readiness(&self.tty));
     }
 
     fn request(&mut self, buffer: &mut MessageBuffer, request: &Received) -> Result<Answer, Error> {
@@ -173,6 +183,11 @@ impl Terminal {
                     flags |= proto::NONBLOCK;
                 }
                 Ok(Answer::words([proto::OK, flags, 0, 0]))
+            }
+            proto::WATCH => {
+                let notification = request.cap.ok_or(Error::BadRequest)?;
+                let now = self.watchers.watch(a, notification, readiness(&self.tty));
+                Ok(Answer::words([proto::OK, now, 0, 0]))
             }
             proto::SET_FLAGS => {
                 self.nonblocking = a & proto::NONBLOCK != 0;
@@ -238,6 +253,7 @@ extern "C" fn _start(_arg: u64, endpoint: u64, console: u64) -> ! {
         tty: LineDiscipline::new(),
         waiting: VecDeque::new(),
         nonblocking: false,
+        watchers: Watchers::new(),
     };
     serve(endpoint, &mut buffer, |buffer, request| {
         terminal.handle(buffer, request)

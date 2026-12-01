@@ -385,6 +385,14 @@ impl Server {
             return Answer::Later;
         }
         self.fs.now = now();
+        // Files and directories never make a reader or writer wait.
+        if request.words[0] == proto::WATCH {
+            if let Some(cap) = request.cap {
+                let _ = jarvis_user::cap_delete(cap);
+            }
+            let ready = request.words[1] & (proto::READABLE | proto::WRITABLE);
+            return Answer::words([proto::OK, ready, 0, 0]);
+        }
         // The request's data, before disk calls reuse the buffer.
         let data = buffer.data()[..request.length].to_vec();
         match self.request(&request, &data) {

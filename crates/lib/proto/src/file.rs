@@ -93,6 +93,19 @@ pub const SHARE_SIZE: usize = 256 * 1024;
 /// as it is. Root only, except that the owner may give the file to a group
 /// it is in.
 pub const CHOWN: u64 = 13;
+/// `[events]` ([`READABLE`], [`WRITABLE`], [`HANGUP`]), capability: a
+/// notification (send right) → `[events ready now]`. If none of `events`
+/// is ready, the server keeps the notification and signals it once when
+/// one becomes ready, then lets go of it (one shot; ask again to keep
+/// watching). This is what `poll` and `epoll` are made of. A file whose
+/// server does not know it (`NotSupported`) is always ready.
+pub const WATCH: u64 = 14;
+
+/// Events for [`WATCH`]: a read would not wait, a write would not wait,
+/// the other end is gone.
+pub const READABLE: u64 = 1;
+pub const WRITABLE: u64 = 2;
+pub const HANGUP: u64 = 4;
 
 // ---- operations on directories ----
 

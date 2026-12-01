@@ -12,6 +12,7 @@ mod loader;
 pub mod process;
 pub mod server;
 pub mod shared;
+pub mod watch;
 
 pub use loader::spawn;
 

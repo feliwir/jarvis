@@ -81,6 +81,26 @@ pub fn cap_copy(cap: CapId) -> Result<CapId> {
     check(sc::CAP_DERIVE, [cap.to_raw(), rights.bits() as u64, 0, 0, 0, 0]).map(|v| handle(v[0]))
 }
 
+/// A copy of `cap` with `rights` and `badge` (for a notification, the bits
+/// a signal through the copy sets).
+pub fn cap_derive(cap: CapId, rights: Rights, badge: u64) -> Result<CapId> {
+    check(sc::CAP_DERIVE, [cap.to_raw(), rights.bits() as u64, badge, 0, 0, 0]).map(|v| handle(v[0]))
+}
+
+pub fn notification_create() -> Result<CapId> {
+    check(sc::NOTIFICATION_CREATE, [0; 6]).map(|v| handle(v[0]))
+}
+
+/// Waits until bits are signalled and takes them; with a deadline (in
+/// ticks), gives up then and returns no bits.
+pub fn notification_wait(notification: CapId, deadline: Option<u64>) -> Result<u64> {
+    match call(sc::NOTIFICATION_WAIT, [notification.to_raw(), deadline.unwrap_or(0), 0, 0, 0, 0]) {
+        Ok(values) => Ok(values[0]),
+        Err(SysError::TimedOut) => Ok(0),
+        Err(error) => Err(errno(error)),
+    }
+}
+
 pub fn memory_create(pages: u64) -> Result<CapId> {
     check(sc::MEMORY_CREATE, [pages, 0, 0, 0, 0, 0]).map(|v| handle(v[0]))
 }

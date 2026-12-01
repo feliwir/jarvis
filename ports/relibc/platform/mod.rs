@@ -25,7 +25,7 @@ use crate::{
         dirent::dirent,
         errno::*,
         fcntl::*,
-        poll::{POLLIN, POLLOUT, pollfd},
+        poll::pollfd,
         signal::sigevent,
         sys_resource::{RLIM_INFINITY, rlimit, rusage},
         sys_select::timeval,
@@ -48,6 +48,7 @@ mod epoll;
 mod fd;
 mod fork;
 mod ids;
+mod poll;
 mod ipc;
 mod kernel;
 mod native;
@@ -819,24 +820,16 @@ impl Pal for Sys {
         Ok(())
     }
 
-    fn poll(fds: &mut [pollfd], _timeout: c_int) -> Result<c_int> {
-        // Without readiness reports from servers, every open file counts
-        // as ready; a read or write then waits as long as it must.
-        let mut ready = 0;
-        for entry in fds.iter_mut() {
-            entry.revents = 0;
-            if entry.fd >= 0 && fd::entry(entry.fd).is_ok() {
-                entry.revents = entry.events & (POLLIN | POLLOUT);
-                if entry.revents != 0 {
-                    ready += 1;
-                }
-            }
-        }
-        Ok(ready)
+    fn poll(fds: &mut [pollfd], timeout: c_int) -> Result<c_int> {
+        poll_until(fds, poll::deadline(timeout as i64))
     }
 
-    fn ppoll(fds: &mut [pollfd], _timeout: Option<&timespec>, _sigmask: Option<&sigset_t>) -> Result<c_int> {
-        Self::poll(fds, 0)
+    fn ppoll(fds: &mut [pollfd], timeout: Option<&timespec>, _sigmask: Option<&sigset_t>) -> Result<c_int> {
+        let deadline = match timeout {
+            None => None,
+            Some(t) => poll::deadline(t.tv_sec as i64 * 1000 + (t.tv_nsec as i64 + 999_999) / 1_000_000),
+        };
+        poll_until(fds, deadline)
     }
 
     fn posix_fallocate(_fd: c_int, _offset: u64, _length: NonZeroU64) -> Result<()> {
@@ -1135,4 +1128,49 @@ pub fn terminal_size(fildes: c_int) -> Result<(u16, u16)> {
 
 pub fn write_bytes(fildes: c_int, bytes: &[u8]) -> Result<usize> {
     fd::write(fd::cap(fildes)?, bytes)
+}
+
+/// `poll` until `deadline` (ticks; `None` for none): asks each file's server
+/// what is ready (`poll::watch`), and sleeps until one may be.
+fn poll_until(fds: &mut [pollfd], deadline: Option<u64>) -> Result<c_int> {
+    use crate::header::poll::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, POLLRDNORM, POLLWRNORM};
+    loop {
+        let mut ready = 0;
+        for (index, entry) in fds.iter_mut().enumerate() {
+            entry.revents = 0;
+            if entry.fd < 0 {
+                continue;
+            }
+            let mut events = proto::HANGUP;
+            if entry.events & (POLLIN | POLLRDNORM) != 0 {
+                events |= proto::READABLE;
+            }
+            if entry.events & (POLLOUT | POLLWRNORM) != 0 {
+                events |= proto::WRITABLE;
+            }
+            entry.revents = match poll::watch(entry.fd, events, index as u32) {
+                Ok(now) => {
+                    let mut revents = 0;
+                    if now & proto::READABLE != 0 {
+                        revents |= entry.events & (POLLIN | POLLRDNORM);
+                    }
+                    if now & proto::WRITABLE != 0 {
+                        revents |= entry.events & (POLLOUT | POLLWRNORM);
+                    }
+                    if now & proto::HANGUP != 0 {
+                        revents |= POLLHUP;
+                    }
+                    revents
+                }
+                Err(Errno(EBADF)) => POLLNVAL,
+                Err(_) => POLLERR,
+            };
+            if entry.revents != 0 {
+                ready += 1;
+            }
+        }
+        if ready > 0 || !poll::wait(deadline)? {
+            return Ok(ready);
+        }
+    }
 }

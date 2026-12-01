@@ -21,6 +21,7 @@ use alloc::vec::Vec;
 
 use jarvis_proto::file::{self as proto, Error, Kind, Stat};
 use jarvis_user::server::{Answer, serve};
+use jarvis_user::watch::Watchers;
 use jarvis_user::{CapId, MessageBuffer, Received, Rights, cap_derive, exit, set_name};
 
 const FACTORY_BADGE: u64 = 1;
@@ -48,6 +49,41 @@ struct Pipe {
     writers: u32,
     waiting_reads: VecDeque<WaitingRead>,
     waiting_writes: VecDeque<WaitingWrite>,
+    /// Who waits for the read end, and the write end, to be ready
+    /// (`proto::WATCH`).
+    watch_read: Watchers,
+    watch_write: Watchers,
+}
+
+impl Pipe {
+    /// What is ready on the read end, or the write end.
+    fn readiness(&self, write: bool) -> u64 {
+        if write {
+            if self.readers == 0 {
+                proto::WRITABLE | proto::HANGUP
+            } else if self.data.len() < CAPACITY && self.waiting_writes.is_empty() {
+                proto::WRITABLE
+            } else {
+                0
+            }
+        } else {
+            let mut ready = 0;
+            if !self.data.is_empty() || self.writers == 0 {
+                ready |= proto::READABLE;
+            }
+            if self.writers == 0 {
+                ready |= proto::HANGUP;
+            }
+            ready
+        }
+    }
+
+    /// Tells watchers what is ready now.
+    fn refresh(&mut self) {
+        let (read, write) = (self.readiness(false), self.readiness(true));
+        self.watch_read.ready(read);
+        self.watch_write.ready(write);
+    }
 }
 
 struct End {
@@ -87,8 +123,19 @@ impl Server {
         } else if let Some(&random) = self.nulls.get(&request.badge) {
             self.null_request(buffer, &request, random)
         } else {
-            self.request(buffer, &request)
+            let pipe = self.ends.get(&request.badge).map(|end| end.pipe);
+            let result = self.request(buffer, &request);
+            // Whatever the call did may have made an end ready.
+            if let Some(pipe) = pipe.and_then(|id| self.pipes.get_mut(&id)) {
+                pipe.refresh();
+            }
+            result
         };
+        if result.is_err()
+            && let Some(cap) = request.cap
+        {
+            let _ = jarvis_user::cap_delete(cap);
+        }
         result.unwrap_or_else(|error| Answer::words(status(error)))
     }
 
@@ -184,6 +231,14 @@ impl Server {
                 0,
             ])),
             proto::SET_FLAGS => Ok(Answer::status(proto::OK)),
+            // Always ready.
+            proto::WATCH => {
+                if let Some(cap) = request.cap {
+                    let _ = jarvis_user::cap_delete(cap);
+                }
+                let ready = request.words[1] & (proto::READABLE | proto::WRITABLE);
+                Ok(Answer::words([proto::OK, ready, 0, 0]))
+            }
             _ => Err(Error::NotSupported),
         }
     }
@@ -284,6 +339,18 @@ impl Server {
                 end.nonblocking = a & proto::NONBLOCK != 0;
                 Ok(Answer::status(proto::OK))
             }
+            proto::WATCH => {
+                let notification = request.cap.ok_or(Error::BadRequest)?;
+                let pipe = self.pipes.get_mut(&id).expect("ends belong to live pipes");
+                let ready = pipe.readiness(write);
+                let watchers = if write {
+                    &mut pipe.watch_write
+                } else {
+                    &mut pipe.watch_read
+                };
+                let now = watchers.watch(a, notification, ready);
+                Ok(Answer::words([proto::OK, now, 0, 0]))
+            }
             _ => Err(Error::NotSupported),
         }
     }
@@ -348,7 +415,9 @@ impl Server {
             }
         }
         if pipe.readers == 0 && pipe.writers == 0 {
-            let pipe = self.pipes.remove(&end.pipe).expect("just seen");
+            let mut pipe = self.pipes.remove(&end.pipe).expect("just seen");
+            pipe.watch_read.close();
+            pipe.watch_write.close();
             // Nobody can be waiting without holding an end, but answer
             // anything left rather than leave it hanging.
             for read in pipe.waiting_reads {
@@ -360,6 +429,9 @@ impl Server {
             return;
         }
         self.pump(buffer, end.pipe, None);
+        if let Some(pipe) = self.pipes.get_mut(&end.pipe) {
+            pipe.refresh();
+        }
     }
 }
 

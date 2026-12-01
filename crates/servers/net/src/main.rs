@@ -29,6 +29,7 @@ use jarvis_proto::file::{self as proto, Error, Kind, Stat};
 use jarvis_proto::net::{self, NETWORK_BADGE};
 use jarvis_user::server::{Answer, serve};
 use jarvis_user::syscall::MAP_WRITE;
+use jarvis_user::watch::Watchers;
 use jarvis_user::{
     CapId, MessageBuffer, Received, Rights, cap_delete, cap_derive, exit, irq_wait, map,
     memory_create, recv, reply, reply_save, set_name, system_info, thread_create,
@@ -264,6 +265,8 @@ struct Socket {
     /// When a connect began, to tell a timeout from a refusal.
     connecting_since: Option<Instant>,
     waiting: Option<Wait>,
+    /// Who waits for it to be ready (`proto::WATCH`).
+    watchers: Watchers,
 }
 
 struct Server {
@@ -365,6 +368,7 @@ impl Server {
                 break;
             }
         }
+        self.refresh_watchers();
         self.closing.retain(|&handle| {
             let state = self.sockets.get::<tcp::Socket>(handle).state();
             let gone = matches!(state, tcp::State::Closed | tcp::State::TimeWait);
@@ -382,6 +386,65 @@ impl Server {
         if wake_at < WAKE_AT.swap(wake_at, Ordering::Relaxed) {
             WAKE_AT_MOVED.fetch_add(1, Ordering::Relaxed);
             let _ = jarvis_user::futex_wake(WAKE_AT_MOVED.as_ptr(), 1);
+        }
+    }
+
+    /// What is ready on a socket now.
+    fn readiness(&self, role: &Role) -> u64 {
+        match role {
+            Role::Tcp(handle) => {
+                let tcp = self.sockets.get::<tcp::Socket>(*handle);
+                let mut ready = 0;
+                if tcp.can_recv() || (!tcp.may_recv() && !connecting(tcp.state())) {
+                    ready |= proto::READABLE;
+                }
+                if tcp.can_send() {
+                    ready |= proto::WRITABLE;
+                }
+                if tcp.state() == tcp::State::Closed || !tcp.may_recv() && !connecting(tcp.state())
+                {
+                    // Gone, or the peer finished: a write fails or a read
+                    // ends, at once.
+                    ready |= proto::HANGUP;
+                    if tcp.state() == tcp::State::Closed {
+                        ready |= proto::WRITABLE;
+                    }
+                }
+                ready
+            }
+            Role::Listener(handles) => {
+                let any = handles.iter().any(|&handle| {
+                    !matches!(
+                        self.sockets.get::<tcp::Socket>(handle).state(),
+                        tcp::State::Listen | tcp::State::SynReceived
+                    )
+                });
+                if any { proto::READABLE } else { 0 }
+            }
+            Role::Udp(handle) => {
+                let udp = self.sockets.get::<udp::Socket>(*handle);
+                let mut ready = 0;
+                if udp.can_recv() {
+                    ready |= proto::READABLE;
+                }
+                if udp.can_send() {
+                    ready |= proto::WRITABLE;
+                }
+                ready
+            }
+        }
+    }
+
+    /// Tells every socket's watchers what is ready now.
+    fn refresh_watchers(&mut self) {
+        let badges: Vec<u64> = self.open.keys().copied().collect();
+        for badge in badges {
+            let ready = self.readiness(&self.open[&badge].kind);
+            self.open
+                .get_mut(&badge)
+                .expect("listed above")
+                .watchers
+                .ready(ready);
         }
     }
 
@@ -460,6 +523,7 @@ impl Server {
                 nonblocking: false,
                 connecting_since: None,
                 waiting: None,
+                watchers: Watchers::new(),
             },
         );
         Ok(Answer::Reply {
@@ -490,6 +554,8 @@ impl Server {
         if let Some(wait) = socket.waiting {
             let _ = cap_delete(wait.reply());
         }
+        let mut watchers = socket.watchers;
+        watchers.close();
         match socket.kind {
             Role::Tcp(handle) => {
                 let tcp = self.sockets.get_mut::<tcp::Socket>(handle);
@@ -562,6 +628,17 @@ impl Server {
                     _ => net::TCP,
                 };
                 done([flags, protocol, 0])
+            }
+            proto::WATCH => {
+                let notification = request.cap.ok_or(Error::BadRequest)?;
+                let ready = self.readiness(&socket.kind);
+                let now = self
+                    .open
+                    .get_mut(&badge)
+                    .expect("found above")
+                    .watchers
+                    .watch(a, notification, ready);
+                done([now, 0, 0])
             }
             proto::SET_FLAGS => {
                 self.open.get_mut(&badge).expect("found above").nonblocking =
@@ -954,6 +1031,11 @@ impl Server {
             }
         }
     }
+}
+
+/// Whether a TCP socket is still being connected.
+fn connecting(state: tcp::State) -> bool {
+    matches!(state, tcp::State::SynSent | tcp::State::SynReceived)
 }
 
 fn send_answer(buffer: &mut MessageBuffer, reply: CapId, outcome: Outcome) {

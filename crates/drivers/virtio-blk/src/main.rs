@@ -276,6 +276,18 @@ impl Driver {
                 0,
                 0,
             ])),
+            // A disk never makes a reader or writer wait.
+            proto::WATCH => {
+                if let Some(cap) = request.cap {
+                    let _ = jarvis_user::cap_delete(cap);
+                }
+                Ok(Answer::words([
+                    proto::OK,
+                    a & (proto::READABLE | proto::WRITABLE),
+                    0,
+                    0,
+                ]))
+            }
             _ => Err(Error::NotSupported),
         }
     }

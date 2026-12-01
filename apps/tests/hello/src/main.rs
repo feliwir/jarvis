@@ -222,6 +222,55 @@ fn main() {
     check(std::fs::read(PRIVATE).is_ok(), "with root's rights again");
     let _ = std::fs::remove_dir_all("/tmp/private");
 
+    // Waiting for files: poll and epoll on a pipe.
+    unsafe {
+        let mut ends = [0; 2];
+        libc::pipe(ends.as_mut_ptr());
+        let [reader, writer] = ends;
+        let mut entry = libc::pollfd {
+            fd: reader,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        check(libc::poll(&mut entry, 1, 0) == 0, "poll: an empty pipe is not ready");
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            libc::write(writer, b"x".as_ptr().cast(), 1);
+        });
+        let started = Instant::now();
+        let woke = libc::poll(&mut entry, 1, -1) == 1 && entry.revents & libc::POLLIN != 0;
+        check(
+            woke && started.elapsed() >= Duration::from_millis(40),
+            "poll: wakes when another thread writes",
+        );
+        late.join().unwrap();
+        let epoll = libc::epoll_create1(0);
+        let mut event: libc::epoll_event = std::mem::zeroed();
+        event.events = libc::EPOLLIN as u32;
+        event.u64 = 7;
+        libc::epoll_ctl(epoll, libc::EPOLL_CTL_ADD, reader, &mut event);
+        let mut events: [libc::epoll_event; 4] = std::mem::zeroed();
+        let n = libc::epoll_wait(epoll, events.as_mut_ptr(), 4, 0);
+        check(
+            n == 1 && events[0].u64 == 7 && events[0].events & libc::EPOLLIN as u32 != 0,
+            "epoll: a pipe with data is ready",
+        );
+        let mut byte = 0u8;
+        libc::read(reader, (&raw mut byte).cast(), 1);
+        check(
+            libc::epoll_wait(epoll, events.as_mut_ptr(), 4, 0) == 0,
+            "epoll: and not once it is read",
+        );
+        libc::close(writer);
+        let n = libc::epoll_wait(epoll, events.as_mut_ptr(), 4, 0);
+        check(
+            n == 1 && events[0].events & libc::EPOLLHUP as u32 != 0,
+            "epoll: the writer's end is reported",
+        );
+        libc::close(epoll);
+        libc::close(reader);
+    }
+
     // The network: TCP to the echo service the host provides for the
     // checks (see tools/run-x86.sh).
     let echoed = (|| {
