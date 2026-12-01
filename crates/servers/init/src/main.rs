@@ -156,6 +156,13 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
     let (audit, _) = initial(table, boot::AUDIT);
     let (io_ports, _) = initial(table, boot::IO_PORTS);
     let (irq_control, _) = initial(table, boot::IRQ_CONTROL);
+    // Starting a program maps its image and its segments into windows in
+    // this process, whose page tables stay. One program is started first,
+    // so that the count of frames below does not take them for a leak.
+    if checking() {
+        let quick = require(spawn(image, image_size, 64, role::QUICK, [None, None]), 100);
+        let _ = wait(quick);
+    }
     let frames_before = system_info().free_frames;
 
     if checking() {
@@ -302,7 +309,9 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
 
         check_audit(
             audit,
-            roles.len() + extra_spinners.iter().flatten().count(),
+            // The roles, the further spinners, and the program started
+            // before the frames were counted.
+            roles.len() + extra_spinners.iter().flatten().count() + 1,
             roles
                 .iter()
                 .filter(|r| matches!(r.expect, Expect::Fault(_)))

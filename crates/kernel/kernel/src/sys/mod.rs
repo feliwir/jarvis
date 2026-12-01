@@ -155,6 +155,12 @@ pub struct Process {
     small: u64,
     mappings: Vec<Mapping>,
     threads: u32,
+    /// Its first thread was started. Until then whoever holds the process
+    /// may put memory into it; and nobody was told of it yet.
+    started: bool,
+    /// Being ended: its capabilities and mappings are going, and what
+    /// that sets off must not end it a second time.
+    ending: bool,
     pub exit: Option<Exit>,
     /// Threads waiting for this process to exit.
     waiters: Vec<Tid>,
@@ -803,9 +809,14 @@ impl System {
             }
             Some(Object::Process(pid)) => {
                 let pid = *pid;
-                if self.processes[&pid].exit.is_some() {
+                let process = &self.processes[&pid];
+                if process.exit.is_some() {
                     self.objects.remove(&id.0);
                     self.processes.remove(&pid);
+                } else if !process.started && !process.ending {
+                    // Nobody can start it any more. Ending it returns what
+                    // it was given and comes back here for the record.
+                    self.terminate(pid, Exit::Killed(0), true);
                 }
             }
             Some(Object::Irq(_)) => {
@@ -1313,6 +1324,10 @@ impl System {
     /// for it learns how it ended. With `quiet`, nothing is audited, for a
     /// process that never started.
     fn terminate(&mut self, pid: Pid, exit: Exit, quiet: bool) {
+        // A process that never started was never announced either.
+        let process = self.processes.get_mut(&pid).expect("live process");
+        let quiet = quiet || !process.started;
+        process.ending = true;
         self.evict_process(pid);
         let tids: Vec<Tid> = self
             .threads

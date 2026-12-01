@@ -50,6 +50,7 @@ pub enum ObjectKind {
 }
 
 pub mod boot;
+pub mod elf;
 pub mod info;
 pub mod syscall;
 

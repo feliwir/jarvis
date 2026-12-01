@@ -3,7 +3,7 @@
 //! panicking, and what it accepts must be what the loader relies on.
 #![no_main]
 
-use jarvis_kcore::elf::{Elf, MACHINE_X86_64};
+use jarvis_abi::elf::{Elf, MACHINE_X86_64};
 use libfuzzer_sys::fuzz_target;
 
 fn check(image: &[u8]) {

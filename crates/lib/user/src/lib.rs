@@ -8,9 +8,12 @@
 pub mod file;
 #[cfg(all(feature = "heap", target_os = "none"))]
 pub mod heap;
+mod loader;
 pub mod process;
 pub mod server;
 pub mod shared;
+
+pub use loader::spawn;
 
 use core::fmt;
 
@@ -475,21 +478,54 @@ pub enum Exit {
     Killed(u64),
 }
 
-/// Starts a program from the ELF image in `image`, giving it `budget`
-/// frames out of this process's own and copies of up to two capabilities.
-pub fn spawn(
-    image: CapId,
-    length: u64,
-    budget: u64,
-    arg: u64,
-    caps: [Option<(CapId, Rights)>; 2],
-) -> Result<CapId, SysError> {
-    let [first, second] = caps.map(transfer);
+/// Makes a process with an empty address space and no thread, giving it
+/// `budget` frames out of this process's own. Until [`process_start`], it
+/// ends when its last capability goes.
+pub fn process_create(budget: u64) -> Result<CapId, SysError> {
+    call(syscall::PROCESS_CREATE, [budget, 0, 0, 0, 0, 0]).map(|v| handle(v[0]))
+}
+
+/// Creates a zero-filled memory object of `pages` pages charged to
+/// `process`, which must not have been started.
+pub fn process_memory(process: CapId, pages: u64) -> Result<CapId, SysError> {
     call(
-        syscall::SPAWN,
-        [image.to_raw(), length, budget, arg, first, second],
+        syscall::PROCESS_MEMORY,
+        [process.to_raw(), pages, 0, 0, 0, 0],
     )
     .map(|v| handle(v[0]))
+}
+
+/// Maps `memory` at `address` in `process`, which must not have been
+/// started. Flags as for [`map`].
+pub fn process_map(
+    process: CapId,
+    memory: CapId,
+    address: u64,
+    flags: u64,
+) -> Result<(), SysError> {
+    call(
+        syscall::PROCESS_MAP,
+        [process.to_raw(), memory.to_raw(), address, flags, 0, 0],
+    )
+    .map(drop)
+}
+
+/// Starts `process` at `entry` on the stack ending at `stack_top`, with
+/// copies of up to two capabilities. The entry point receives `arg` and
+/// the handles of those copies.
+pub fn process_start(
+    process: CapId,
+    entry: u64,
+    stack_top: u64,
+    arg: u64,
+    caps: [Option<(CapId, Rights)>; 2],
+) -> Result<(), SysError> {
+    let [first, second] = caps.map(transfer);
+    call(
+        syscall::PROCESS_START,
+        [process.to_raw(), entry, stack_top, arg, first, second],
+    )
+    .map(drop)
 }
 
 /// Waits for a process to end.

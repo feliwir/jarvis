@@ -1,12 +1,16 @@
-//! Creating processes from program images.
+//! Creating processes, and loading init.
+//!
+//! Only init is loaded by the kernel: there is nobody else to do it. Every
+//! other process is put together by the one that starts it, with the
+//! `PROCESS_*` calls (`calls.rs`).
 
 use alloc::vec::Vec;
 
 use jarvis_abi::boot::{self, BootEntry, BootTable};
+use jarvis_abi::elf::{Elf, Segment};
 use jarvis_abi::info;
 use jarvis_abi::syscall::{NO_CAP, SysError};
 use jarvis_abi::{AuditKind, Capability, ObjectId};
-use jarvis_kcore::elf::{Elf, Segment};
 
 use super::{Exit, Name, Object, Pid, Process, System, Tid, cap_error};
 use crate::arch::paging::AddressSpace;
@@ -127,6 +131,8 @@ impl System {
             small: 0,
             mappings: Vec::new(),
             threads: 0,
+            started: false,
+            ending: false,
             exit: None,
             waiters: Vec::new(),
         };
@@ -141,7 +147,9 @@ impl System {
         entry: u64,
         args: [u64; 5],
     ) -> Result<Tid, SysError> {
-        self.add_thread(pid, Context::user(entry, arch::USER_STACK_TOP, args))
+        let tid = self.add_thread(pid, Context::user(entry, arch::USER_STACK_TOP, args))?;
+        self.processes.get_mut(&pid).expect("live process").started = true;
+        Ok(tid)
     }
 
     /// Completes a spawn: on success the process is announced, on failure

@@ -93,7 +93,10 @@ impl System {
                 }
             }
             sc::FUTEX_WAKE => self.futex_wake_call(pid, args[0], args[1]),
-            sc::SPAWN => self.spawn_call(pid, args),
+            sc::PROCESS_CREATE => self.process_create(pid, args[0]),
+            sc::PROCESS_MEMORY => self.process_memory(pid, args[0], args[1]),
+            sc::PROCESS_MAP => self.process_map(pid, args[0], args[1], args[2], args[3]),
+            sc::PROCESS_START => self.process_start(pid, args),
             sc::WAIT => self.wait(tid, pid, args[0], args[1] != 0),
             sc::SET_NAME => self.set_name(pid, args[0], args[1]),
             sc::AUDIT_READ => self.audit_read(tid, pid, args[0], args[1] != 0),
@@ -505,13 +508,14 @@ impl System {
         done(self.memory(cap.object).frames.len() as u64)
     }
 
-    fn map_call(
+    /// What a mapping call asks for, checked: the memory capability of
+    /// `pid` with the rights the flags need, and the flags.
+    fn mappable(
         &mut self,
         pid: Pid,
         handle: u64,
-        address: u64,
         flags: u64,
-    ) -> Result<Flow, SysError> {
+    ) -> Result<(jarvis_abi::Capability, MapFlags), SysError> {
         let writable = flags & sc::MAP_WRITE != 0;
         let executable = flags & sc::MAP_EXECUTE != 0;
         if flags & !(sc::MAP_WRITE | sc::MAP_EXECUTE) != 0 || (writable && executable) {
@@ -529,6 +533,17 @@ impl System {
             user: true,
             device: false,
         };
+        Ok((cap, flags))
+    }
+
+    fn map_call(
+        &mut self,
+        pid: Pid,
+        handle: u64,
+        address: u64,
+        flags: u64,
+    ) -> Result<Flow, SysError> {
+        let (cap, flags) = self.mappable(pid, handle, flags)?;
         self.map(pid, cap.object, address, flags, CapId::from_raw(handle))?;
         DONE
     }
@@ -621,19 +636,25 @@ impl System {
 
     // ---- processes ----
 
-    fn spawn_call(&mut self, pid: Pid, args: [u64; 6]) -> Result<Flow, SysError> {
-        let [image, length, budget, arg, first, second] = args;
-        let image = self.lookup(pid, image, ObjectKind::Memory, Rights::READ)?;
-        if self.memory(image.object).device {
+    /// The process `handle` names for `pid`, if it runs and has not been
+    /// started: the state in which its holder may still shape it.
+    fn unstarted(&mut self, pid: Pid, handle: u64) -> Result<Pid, SysError> {
+        let cap = self.lookup(pid, handle, ObjectKind::Task, Rights::WRITE)?;
+        let Some(&Object::Process(target)) = self.objects.get(&cap.object.0) else {
+            unreachable!("capability kind was checked against the object");
+        };
+        let process = &self.processes[&target];
+        if process.exit.is_some() {
+            return Err(SysError::PeerGone);
+        }
+        if process.started {
             return Err(SysError::InvalidArgument);
         }
-        let mut transfers = [None; 2];
-        for (slot, raw) in transfers.iter_mut().zip([first, second]) {
-            if raw != NO_CAP {
-                *slot = Some(self.check_transfer(pid, raw)?);
-            }
-        }
-        // Room for the handle the parent gets back.
+        Ok(target)
+    }
+
+    fn process_create(&mut self, pid: Pid, budget: u64) -> Result<Flow, SysError> {
+        // Room for the handle the caller gets back.
         if self.caps.count(pid) >= CAPS_PER_PROCESS {
             return Err(SysError::CapSpaceFull);
         }
@@ -649,31 +670,80 @@ impl System {
                 return Err(error);
             }
         };
-
-        let frames = match self.all_frames(image.object) {
-            Ok(frames) => frames,
-            Err(error) => {
-                self.finish_spawn(child, Err(error))?;
-                return Err(error);
-            }
-        };
-        let result = (|| {
-            let loaded = mm::with_window(&frames, length as usize, |bytes| self.load(child, bytes));
-            let entry = loaded.ok_or(SysError::InvalidArgument)??;
-            let mut handles = [NO_CAP; 2];
-            for (handle, transfer) in handles.iter_mut().zip(transfers) {
-                if let Some(transfer) = transfer {
-                    *handle = self.grant(pid, transfer, child)?.to_raw();
-                }
-            }
-            self.start_thread(child, entry, [arg, handles[0], handles[1], NO_CAP, NO_CAP])
-        })();
-        // On failure the child's budget and anything charged to it return
-        // to the parent.
-        let child = self.finish_spawn(child, result)?;
+        // If the handle cannot be made, the process is collected, which
+        // ends it and returns its budget.
         let object = self.processes[&child].object;
         let handle = self.insert_root(pid, object, Rights::READ | Rights::WRITE | Rights::GRANT)?;
         done(handle.to_raw())
+    }
+
+    fn process_memory(&mut self, pid: Pid, process: u64, pages: u64) -> Result<Flow, SysError> {
+        let target = self.unstarted(pid, process)?;
+        if self.caps.count(pid) >= CAPS_PER_PROCESS {
+            return Err(SysError::CapSpaceFull);
+        }
+        let object = self.create_memory(target, pages)?;
+        let handle = self.insert_root(pid, object, Rights::READ | Rights::WRITE | Rights::GRANT)?;
+        done(handle.to_raw())
+    }
+
+    fn process_map(
+        &mut self,
+        pid: Pid,
+        process: u64,
+        memory: u64,
+        address: u64,
+        flags: u64,
+    ) -> Result<Flow, SysError> {
+        let target = self.unstarted(pid, process)?;
+        let (cap, flags) = self.mappable(pid, memory, flags)?;
+        // Not tied to the caller's capability: the memory is the new
+        // process's own from here on.
+        self.map(target, cap.object, address, flags, None)?;
+        DONE
+    }
+
+    fn process_start(&mut self, pid: Pid, args: [u64; 6]) -> Result<Flow, SysError> {
+        let [process, entry, stack_top, arg, first, second] = args;
+        let target = self.unstarted(pid, process)?;
+        // As for any thread: see `thread_create`.
+        if entry >= arch::USER_END || !(16..=arch::USER_END).contains(&stack_top) {
+            return Err(SysError::BadAddress);
+        }
+        let mut transfers = [None; 2];
+        for (slot, raw) in transfers.iter_mut().zip([first, second]) {
+            if raw != NO_CAP {
+                *slot = Some(self.check_transfer(pid, raw)?);
+            }
+        }
+        // The process gets its capabilities and its thread, or nothing:
+        // one left holding capabilities without ever running could keep
+        // objects alive for good, itself among them.
+        let mut handles = [NO_CAP; 2];
+        let started = (|| {
+            for (handle, transfer) in handles.iter_mut().zip(transfers) {
+                if let Some(transfer) = transfer {
+                    *handle = self.grant(pid, transfer, target)?.to_raw();
+                }
+            }
+            let args = [arg, handles[0], handles[1], NO_CAP, NO_CAP];
+            self.add_thread(target, Context::user(entry, stack_top, args))
+        })();
+        if let Err(error) = started {
+            let removed: Vec<_> = handles
+                .into_iter()
+                .filter_map(CapId::from_raw)
+                .filter_map(|id| self.caps.delete(target, id).ok())
+                .collect();
+            self.after_removal(removed);
+            return Err(error);
+        }
+        self.processes
+            .get_mut(&target)
+            .expect("checked above")
+            .started = true;
+        self.audit(target, AuditKind::TaskSpawn, ObjectId::NONE, 0);
+        DONE
     }
 
     fn wait(&mut self, tid: Tid, pid: Pid, handle: u64, poll: bool) -> Result<Flow, SysError> {

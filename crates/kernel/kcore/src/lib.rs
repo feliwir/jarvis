@@ -8,7 +8,6 @@ extern crate alloc;
 
 pub mod audit;
 pub mod cspace;
-pub mod elf;
 pub mod frame;
 pub mod heap;
 pub mod sync;

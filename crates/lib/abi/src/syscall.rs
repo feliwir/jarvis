@@ -114,12 +114,29 @@ pub const FUTEX_WAKE: u64 = 19;
 
 // ---- processes ----
 
-/// Start a process from an ELF image in a memory object. Arguments: image
-/// ([`Rights::READ`]), image length in bytes, frame budget to hand over,
-/// argument for the entry point, two transfers. The new process's entry
-/// point receives the argument and the handles of the transferred
-/// capabilities. Value: process handle with read and grant rights.
-pub const SPAWN: u64 = 20;
+// A process is made in steps, by whoever starts it: created empty, given
+// memory with its program in it, and started. The kernel does not know
+// what a program looks like; the runtime library's loader does. (Number 20
+// was a single call that did all of it in the kernel.)
+
+/// Create a process with an empty address space and no thread. Argument:
+/// frame budget to hand over. Value: process handle with read, write and
+/// grant rights. Until started, the process ends when the last capability
+/// to it goes.
+pub const PROCESS_CREATE: u64 = 43;
+/// Create a zero-filled memory object charged to a process not yet
+/// started. Arguments: process ([`Rights::WRITE`]), pages. Value: memory
+/// handle, in the caller, with read, write and grant rights.
+pub const PROCESS_MEMORY: u64 = 44;
+/// Map a memory object into a process not yet started. Arguments: process
+/// ([`Rights::WRITE`]), memory (rights as for [`MAP`]), address, flags as
+/// for [`MAP`]. The mapping stays when the caller's capability goes.
+pub const PROCESS_MAP: u64 = 45;
+/// Start a process: its first thread. Arguments: process
+/// ([`Rights::WRITE`]), entry point, top of the stack, argument for the
+/// entry point, two transfers. The entry point receives the argument and
+/// the handles of the transferred capabilities.
+pub const PROCESS_START: u64 = 46;
 /// Wait for a process to end. Arguments: process ([`Rights::READ`]), and
 /// 1 to fail with [`SysError::TryAgain`] instead of waiting (else 0).
 /// Values: [`EXITED`] and the exit code, [`FAULTED`] and the fault

@@ -144,6 +144,23 @@ impl System {
                 process.space.is_some(),
                 "running process {pid} has no address space"
             );
+            // A process not yet started has no thread, and is somebody's
+            // to start; one that was started has a thread as long as it
+            // runs.
+            rule!(
+                process.started == (process.threads > 0),
+                "process {pid}: started is {}, with {} threads",
+                process.started,
+                process.threads
+            );
+            rule!(
+                process.started || self.caps.refers_to(process.object),
+                "nobody can start process {pid} any more, yet it is kept"
+            );
+            rule!(
+                process.started || self.caps.count(pid) == 0,
+                "process {pid} holds capabilities without having been started"
+            );
             // What it leaves behind goes to its parent, which must be
             // there to take it. Only init has none.
             rule!(

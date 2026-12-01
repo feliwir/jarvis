@@ -45,11 +45,9 @@ pub fn init_address_space() {
 pub const NAME: &str = "host";
 pub const MAX_CPUS: usize = 16;
 pub const KERNEL_HEAP_BASE: u64 = 0xffff_c000_0000_0000;
-pub const KERNEL_WINDOW: u64 = 0xffff_d000_0000_0000;
-pub const KERNEL_WINDOW_SIZE: u64 = 64 * 1024 * 1024;
 pub const USER_END: u64 = 0x0000_8000_0000_0000;
 pub const USER_STACK_TOP: u64 = 0x0000_7fff_ffff_f000;
-pub const ELF_MACHINE: u16 = jarvis_kcore::elf::MACHINE_X86_64;
+pub const ELF_MACHINE: u16 = jarvis_abi::elf::MACHINE_X86_64;
 pub const CONSOLE_IRQ_LINE: u8 = 4;
 pub const PORT_COUNT: u32 = 0x1_0000;
 

@@ -1,4 +1,7 @@
-//! ELF64 executable parsing.
+//! ELF64 executable parsing: the format of a program.
+//!
+//! Shared by the two loaders: the kernel's, which only loads init, and
+//! the one in the runtime library, which loads everything else.
 //!
 //! The image is untrusted input: every offset and size is checked, and
 //! nothing here panics on malformed data.

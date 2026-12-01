@@ -15,7 +15,10 @@ shell prompt. There is no AI code yet.
 
 - **Microkernel.** The kernel handles address spaces, threads, IPC,
   capabilities and the audit stream. Everything else, drivers and servers
-  included, runs in userspace.
+  included, runs in userspace. So does loading programs: the kernel makes
+  an empty process, hands out memory for it and starts it, and the
+  runtime library decides what goes where from the program's image. Only
+  init is loaded by the kernel.
 - **Capabilities.** A process can only reach a kernel object through a
   capability it holds. Capabilities are copied with equal or fewer rights,
   and revoking one removes every copy made from it, in every process, along
@@ -121,11 +124,11 @@ programs on top.
 |------|----------|
 | **`crates/kernel/`** | **The microkernel** |
 | `crates/kernel/kernel` | The kernel binary; `src/arch/<name>` holds per-architecture code |
-| `crates/kernel/kcore` | Hardware-independent kernel logic: capability store, allocators, ELF parsing |
+| `crates/kernel/kcore` | Hardware-independent kernel logic: capability store, allocators, audit ring |
 | **`crates/lib/`** | **Libraries shared by kernel, servers and programs** |
-| `crates/lib/abi` | Types shared by kernel and userspace: system calls, boot table, information page |
+| `crates/lib/abi` | What kernel and userspace share: system calls, boot table, information page, the ELF parser |
 | `crates/lib/proto` | Protocols of the system servers |
-| `crates/lib/user` | Runtime for userspace programs: system calls, heap, server clients |
+| `crates/lib/user` | Runtime for userspace programs: system calls, the program loader, heap, server clients |
 | `crates/lib/ipc` | Queues and pipes in shared memory |
 | `crates/lib/tmpfs` | The in-memory file system tree |
 | `crates/lib/tty` | The terminal line discipline |
@@ -150,7 +153,7 @@ programs on top.
 | `apps/ai` | The assistant: `jarvisd`, the AI daemon; `jarvis`, its frontend; `skills`, the skill services; `llm`, the model library with conversations; `infer`, one-off inference |
 | `apps/system` | `jsh`, the shell; `accounts` (`login`, `passwd`, `useradd`, `userdel`, `su`, `id`); `fetch`, HTTP and HTTPS (rustls); `native`, native calls for `std` programs |
 | `apps/tests` | `hello`, a test of `std`; `bench`, benchmarks |
-| `fuzz` | Fuzz targets for `kcore`: the capability store and the ELF parser |
+| `fuzz` | Fuzz targets: the capability store (`kcore`) and the ELF parser (`abi`) |
 | `tools/run-x86.sh` | Builds everything and boots it in QEMU via Limine and UEFI |
 | `tools/build-relibc.sh` | Fetches relibc at a pinned commit and builds it for Jarvis |
 | `tools/build-coreutils.sh` | Builds the uutils programs listed in `tools/coreutils.txt` |

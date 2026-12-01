@@ -27,7 +27,7 @@ use crate::mm;
 
 /// Simulated memory: 128 MiB.
 const FRAMES: usize = 32768;
-const LAST_SYSCALL: u64 = sc::BUDGET_GIVE;
+const LAST_SYSCALL: u64 = sc::PROCESS_START;
 
 struct Random(u64);
 
@@ -108,13 +108,9 @@ struct Harness {
     random: Random,
     init: Pid,
     init_main: Tid,
-    image_len: u64,
     /// Values each process got back from the kernel or was started with:
     /// most of its handles are among them.
     seen: HashMap<Pid, Vec<u64>>,
-    /// Each process's handle for the program image, if it has one: what
-    /// it needs to start a process itself.
-    images: HashMap<Pid, u64>,
     /// Calls made and calls that succeeded, by number.
     made: [u64; LAST_SYSCALL as usize + 2],
     succeeded: [u64; LAST_SYSCALL as usize + 2],
@@ -289,8 +285,13 @@ impl Harness {
         let kind = match number {
             sc::SEND | sc::RECV | sc::CALL | sc::REPLY_RECV => Some(ObjectKind::Endpoint),
             sc::REPLY_TO => Some(ObjectKind::Reply),
-            sc::KILL | sc::WAIT | sc::BUDGET_GIVE => Some(ObjectKind::Task),
-            sc::MAP | sc::MEMORY_SIZE | sc::SPAWN => Some(ObjectKind::Memory),
+            sc::KILL
+            | sc::WAIT
+            | sc::BUDGET_GIVE
+            | sc::PROCESS_MEMORY
+            | sc::PROCESS_MAP
+            | sc::PROCESS_START => Some(ObjectKind::Task),
+            sc::MAP | sc::MEMORY_SIZE => Some(ObjectKind::Memory),
             sc::SIGNAL | sc::NOTIFICATION_WAIT => Some(ObjectKind::Notification),
             sc::IRQ_WAIT => Some(ObjectKind::Irq),
             sc::IRQ_CREATE => Some(ObjectKind::IrqControl),
@@ -306,42 +307,21 @@ impl Harness {
         };
         let ticks = crate::time::ticks();
         match number {
-            sc::SPAWN => {
-                let budget = self
+            sc::PROCESS_CREATE => {
+                args[0] = self
                     .random
                     .pick(&[0, 4, 48, 64, 64, 200, 200, 2000, u64::MAX]);
-                let length = if self.random.one_in(8) {
-                    self.small()
-                } else {
-                    self.image_len
-                };
-                let image = match self.images.get(&pid) {
-                    Some(&image) if !self.random.one_in(8) => image,
-                    _ => h,
-                };
-                // The child usually gets the image too, to start its own.
-                let first = match CapId::from_raw(image) {
-                    Some(cap) if !self.random.one_in(4) => {
-                        sc::pack_transfer(cap, Rights::READ.union(Rights::GRANT))
-                    }
-                    _ => sc::NO_CAP,
-                };
-                // And often an endpoint, to talk to its parent and
-                // siblings on.
-                let endpoint = CapId::from_raw(self.handle_for(system, pid, ObjectKind::Endpoint));
-                let second = match (endpoint, self.transfer(pid)) {
-                    (Some(cap), _) if !self.random.one_in(3) => {
-                        let rights = self.random.pick(&[
-                            Rights::SEND,
-                            Rights::RECV,
-                            Rights::SEND.union(Rights::RECV).union(Rights::GRANT),
-                        ]);
-                        sc::pack_transfer(cap, rights)
-                    }
-                    (_, Some((cap, rights))) => sc::pack_transfer(cap, rights),
-                    _ => sc::NO_CAP,
-                };
-                args = [image, length, budget, 0, first, second];
+            }
+            sc::PROCESS_MEMORY => {
+                args = [h, self.random.pick(&[0, 1, 2, 8, 40, 1 << 40]), 0, 0, 0, 0];
+            }
+            sc::PROCESS_MAP => {
+                let memory = self.handle_for(system, pid, ObjectKind::Memory);
+                args = [h, memory, self.address(), self.random.below(4), 0, 0];
+            }
+            sc::PROCESS_START => {
+                let passed = self.passed(system, pid);
+                args = [h, self.address(), self.address(), 0, passed, sc::NO_CAP];
             }
             sc::MAP => args = [h, self.address(), self.random.below(4), 0, 0, 0],
             sc::UNMAP | sc::SET_IPC_BUFFER | sc::SET_TLS => args[0] = self.address(),
@@ -389,12 +369,94 @@ impl Harness {
             sc::WAIT | sc::AUDIT_READ => args = [h, self.random.below(2), 0, 0, 0, 0],
             _ => args[0] = h,
         }
-        // Init keeps the program image: without it nothing more could be
-        // started, and the rest of the run would test little.
-        if pid == self.init && number == sc::CAP_DELETE && Some(&args[0]) == self.images.get(&pid) {
-            args[0] = sc::NO_CAP;
-        }
         args
+    }
+
+    /// A capability to start a process with: often an endpoint, to talk
+    /// to its parent and siblings on.
+    fn passed(&mut self, system: &System, pid: Pid) -> u64 {
+        let endpoint = CapId::from_raw(self.handle_for(system, pid, ObjectKind::Endpoint));
+        match (endpoint, self.transfer(pid)) {
+            (Some(cap), _) if !self.random.one_in(3) => {
+                let rights = self.random.pick(&[
+                    Rights::SEND,
+                    Rights::RECV,
+                    Rights::SEND.union(Rights::RECV).union(Rights::GRANT),
+                ]);
+                sc::pack_transfer(cap, rights)
+            }
+            (_, Some((cap, rights))) => sc::pack_transfer(cap, rights),
+            _ => sc::NO_CAP,
+        }
+    }
+
+    /// Makes one call and returns its first value if it succeeded at once.
+    fn call(&mut self, system: &mut System, tid: Tid, number: u64, args: [u64; 6]) -> Option<u64> {
+        if self.trace {
+            println!("thread {tid}: call {number} {args:x?}");
+        }
+        system.syscall(tid, number, args);
+        system.check_invariants();
+        let context = SCHEDULER.context(tid)?;
+        if self.trace {
+            println!("  -> {:?}", (context.status, context.values[0]));
+        }
+        self.made[number as usize] += 1;
+        (context.status == sc::OK).then(|| {
+            self.succeeded[number as usize] += 1;
+            context.values[0]
+        })
+    }
+
+    /// Starts a process the way the loader does: created, given memory
+    /// for a program and a stack, started. Random calls alone would
+    /// hardly ever get that far. Steps are left out now and then, so
+    /// that processes are also left half made.
+    fn start_process(&mut self, system: &mut System, tid: Tid, pid: Pid) {
+        let budget = self.random.pick(&[48, 64, 64, 200, 200, 2000]);
+        let Some(process) = self.call(system, tid, sc::PROCESS_CREATE, [budget, 0, 0, 0, 0, 0])
+        else {
+            return;
+        };
+        self.remember(pid, process);
+        let stack_top = arch::USER_STACK_TOP;
+        for (address, pages, flags) in [
+            (0x40_0000, 1 + self.random.below(3), sc::MAP_EXECUTE),
+            (stack_top - 4 * PAGE_SIZE, 4, sc::MAP_WRITE),
+        ] {
+            if self.random.one_in(8) {
+                continue;
+            }
+            let memory = self.call(
+                system,
+                tid,
+                sc::PROCESS_MEMORY,
+                [process, pages, 0, 0, 0, 0],
+            );
+            let Some(memory) = memory else { return };
+            self.call(
+                system,
+                tid,
+                sc::PROCESS_MAP,
+                [process, memory, address, flags, 0, 0],
+            );
+            if self.random.one_in(6) {
+                // Kept: shared with the new process from now on.
+                self.remember(pid, memory);
+            } else {
+                self.call(system, tid, sc::CAP_DELETE, [memory, 0, 0, 0, 0, 0]);
+            }
+        }
+        if self.random.one_in(10) {
+            return;
+        }
+        let passed = self.passed(system, pid);
+        self.call(
+            system,
+            tid,
+            sc::PROCESS_START,
+            [process, 0x40_0000, stack_top, 0, passed, sc::NO_CAP],
+        );
     }
 
     /// One random event.
@@ -452,6 +514,10 @@ impl Harness {
             self.random.pick(&others)
         };
         self.harvest(pid, tid);
+        if self.random.one_in(100) {
+            self.start_process(system, tid, pid);
+            return;
+        }
         let number = if self.random.one_in(40) {
             self.random.next()
         } else {
@@ -475,7 +541,6 @@ impl Harness {
             }
         }
         let args = self.arguments(system, pid, number);
-        let before: Vec<Pid> = system.processes.keys().copied().collect();
         if self.trace {
             println!("thread {tid} of process {pid}: call {number} {args:x?}");
         }
@@ -483,23 +548,6 @@ impl Harness {
         if self.trace {
             let result = SCHEDULER.context(tid).map(|c| (c.status, c.values[0]));
             println!("  -> {result:?}");
-        }
-        // A process just started with the image as its first capability
-        // can start processes itself.
-        if number == sc::SPAWN && args[4] != sc::NO_CAP {
-            let started = system
-                .processes
-                .keys()
-                .find(|pid| !before.contains(pid))
-                .copied();
-            let first_thread = system
-                .threads
-                .iter()
-                .find(|(_, thread)| Some(thread.process) == started)
-                .and_then(|(tid, _)| SCHEDULER.context(*tid));
-            if let (Some(child), Some(context)) = (started, first_thread) {
-                self.images.insert(child, context.args[1]);
-            }
         }
         let slot = number.min(LAST_SYSCALL + 1) as usize;
         self.made[slot] += 1;
@@ -536,10 +584,7 @@ fn random_system_calls_keep_the_invariants() {
         random: Random(seed | 1),
         init,
         init_main,
-        image_len: image.len() as u64,
         seen: HashMap::from([(init, (0..6).collect())]),
-        // The last of init's capabilities, as `boot` lists them.
-        images: HashMap::from([(init, 5)]),
         made: [0; LAST_SYSCALL as usize + 2],
         succeeded: [0; LAST_SYSCALL as usize + 2],
         trace: number("JARVIS_SYSTEM_TRACE", 0) != 0,
@@ -559,8 +604,12 @@ fn random_system_calls_keep_the_invariants() {
         .map(|(pid, _)| *pid)
         .collect();
     for pid in others {
-        system.terminate(pid, Exit::Killed(0), false);
-        system.check_invariants();
+        // Ending one may have ended others: those it had made and not
+        // started.
+        if system.processes.get(&pid).is_some_and(|p| p.exit.is_none()) {
+            system.terminate(pid, Exit::Killed(0), false);
+            system.check_invariants();
+        }
     }
 
     // The test is worth something only if calls got through, not just
@@ -577,7 +626,10 @@ fn random_system_calls_keep_the_invariants() {
         return;
     }
     for call in [
-        sc::SPAWN,
+        sc::PROCESS_CREATE,
+        sc::PROCESS_MEMORY,
+        sc::PROCESS_MAP,
+        sc::PROCESS_START,
         sc::MAP,
         sc::UNMAP,
         sc::MEMORY_CREATE,

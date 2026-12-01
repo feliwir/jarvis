@@ -26,8 +26,6 @@
 //! - `USER_STACK_TOP`, `ELF_MACHINE`
 //! - `self_check()`: exercise the trap path on the running machine
 //! - `KERNEL_HEAP_BASE`: start of the virtual range reserved for the heap
-//! - `KERNEL_WINDOW`, `KERNEL_WINDOW_SIZE`: range for temporary kernel
-//!   mappings
 //! - `USER_END`: first address above the user half of an address space
 //! - `paging::AddressSpace`: create, edit, activate and destroy page tables
 //! - processors: `cpu_count()`, `cpu_index()`,

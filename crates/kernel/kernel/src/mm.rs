@@ -110,7 +110,6 @@ pub fn init(boot: &BootInfo) {
     DIRECT_MAP_OFFSET.store(boot.direct_map_offset, Ordering::Relaxed);
     init_frames(boot);
     init_heap();
-    init_window();
 }
 
 /// Takes a free frame and fills it with zeros, so no earlier contents can
@@ -121,64 +120,6 @@ pub fn alloc_zeroed_frame() -> Option<u64> {
     // and usable RAM is in the direct map.
     unsafe { phys_to_virt(frame).write_bytes(0, PAGE_SIZE as usize) };
     Some(frame)
-}
-
-#[cfg(target_os = "none")]
-/// Maps `frames` one after another at the kernel window, runs `f` on the
-/// first `len` bytes of them, and removes the mapping again. `None` if they
-/// do not fit the window or `len` exceeds them.
-pub fn with_window<R>(frames: &[u64], len: usize, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
-    let size = frames.len() as u64 * PAGE_SIZE;
-    if size > arch::KERNEL_WINDOW_SIZE || len as u64 > size {
-        return None;
-    }
-    let space = AddressSpace::active();
-    let mut mapped = 0;
-    for (index, &frame) in frames.iter().enumerate() {
-        let virt = arch::KERNEL_WINDOW + index as u64 * PAGE_SIZE;
-        let flags = MapFlags {
-            writable: false,
-            ..MapFlags::KERNEL_DATA
-        };
-        // SAFETY: the window is reserved for this function, which leaves it
-        // empty on return; the frames are only read.
-        if unsafe { space.map_page(virt, frame, flags) }.is_err() {
-            break;
-        }
-        mapped += 1;
-    }
-    let result = (mapped == frames.len()).then(|| {
-        // SAFETY: the range was just mapped and nothing writes to it while
-        // the slice lives.
-        f(unsafe { core::slice::from_raw_parts(arch::KERNEL_WINDOW as *const u8, len) })
-    });
-    for index in 0..mapped {
-        // SAFETY: the slice given to `f` is gone.
-        unsafe { space.unmap_page(arch::KERNEL_WINDOW + index as u64 * PAGE_SIZE) };
-    }
-    result
-}
-
-#[cfg(target_os = "none")]
-/// Creates all page tables for the window now. While only the kernel's
-/// address space exists, so that every address space created later shares
-/// them (they copy the kernel half's top-level entries); and once, so that
-/// using the window never allocates.
-fn init_window() {
-    const TABLE_SPAN: u64 = 512 * PAGE_SIZE;
-    let space = AddressSpace::active();
-    let frame = alloc_frame().expect("out of memory preparing the kernel window");
-    for offset in (0..arch::KERNEL_WINDOW_SIZE).step_by(TABLE_SPAN as usize) {
-        let virt = arch::KERNEL_WINDOW + offset;
-        // SAFETY: the window is unused, and the mapping is removed right away.
-        unsafe {
-            space
-                .map_page(virt, frame, MapFlags::KERNEL_DATA)
-                .expect("map kernel window");
-            space.unmap_page(virt);
-        }
-    }
-    free_frame(frame);
 }
 
 #[cfg(target_os = "none")]
@@ -291,20 +232,4 @@ pub fn init_host(frames: usize) {
     let mut bitmap = FrameBitmap::new(words, frames);
     bitmap.mark_free(1, frames - 1);
     *FRAMES.lock() = Some(bitmap);
-}
-
-/// As on a machine, by copying: the host build has no kernel mappings.
-#[cfg(not(target_os = "none"))]
-pub fn with_window<R>(frames: &[u64], len: usize, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
-    if len as u64 > frames.len() as u64 * PAGE_SIZE {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(frames.len() * PAGE_SIZE as usize);
-    for &frame in frames {
-        // SAFETY: a frame of a memory object, in the simulated memory.
-        bytes.extend_from_slice(unsafe {
-            core::slice::from_raw_parts(phys_to_virt(frame), PAGE_SIZE as usize)
-        });
-    }
-    Some(f(&bytes[..len]))
 }

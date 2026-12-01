@@ -2,9 +2,9 @@
 //! that hold for every input up to the stated size, not only for the
 //! inputs the tests and the fuzzer happen to try.
 //!
-//! Two parts are not here, because the model checker does not get through
-//! them in reasonable time: the capability store, for its maps, and the
-//! ELF parser, for its slices at offsets taken from the image. Both are
+//! The capability store is not here: the model checker does not get
+//! through its maps in reasonable time. Nor is the ELF parser (in the
+//! `abi` crate), for its slices at offsets taken from the image. Both are
 //! fuzzed instead (`fuzz/fuzz_targets`).
 
 use core::alloc::Layout;
