@@ -67,8 +67,6 @@ jobs:
     name: Boot checks in QEMU
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    env:
-      JARVIS_MEMORY: 4G
     steps:
       - uses: actions/checkout@v7
       - name: Install QEMU and the UEFI firmware
