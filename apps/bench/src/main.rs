@@ -15,8 +15,10 @@
 //! - write, read: a 1 MiB file, in /tmp and (on Jarvis) on the data disk;
 //!   read open: the same, with the file kept open (only the transfer)
 //!
-//! `bench [seconds per test]`, default 1. `bench [seconds] parts` instead
-//! times the steps of opening and reading a file.
+//! `bench [seconds per test] [test]`: seconds default to 1; a test's name
+//! (compute, memory, barrier, mutex, ping-pong, spawn, stat, files) runs
+//! only that one. `bench [seconds] parts` times the steps of opening and
+//! reading a file.
 
 use std::hint::black_box;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -211,15 +213,18 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(1.0);
     let run = Duration::from_secs_f64(seconds);
-    if std::env::args().nth(2).as_deref() == Some("parts") {
+    let only = std::env::args().nth(2);
+    if only.as_deref() == Some("parts") {
         parts(run);
         return;
     }
+    // A test's name runs that test alone.
+    let wants = |name: &str| only.as_deref().is_none_or(|only| only == name);
     let counts = thread_counts();
     println!("test   threads                    result  vs 1 thread");
 
     let mut one = 0.0;
-    for &n in &counts {
+    for &n in counts.iter().filter(|_| wants("compute")) {
         let rate = compute(n, run);
         if n == 1 {
             one = rate;
@@ -231,7 +236,7 @@ fn main() {
             Some(rate / one),
         );
     }
-    for &n in &counts {
+    for &n in counts.iter().filter(|_| wants("memory")) {
         let rate = memory(n, run);
         if n == 1 {
             one = rate;
@@ -243,11 +248,11 @@ fn main() {
             Some(rate / one),
         );
     }
-    for &n in counts.iter().filter(|&&n| n > 1) {
+    for &n in counts.iter().filter(|&&n| n > 1 && wants("barrier")) {
         let rate = barrier(n, run);
         line("barrier", n, format!("{:.2} µs each", 1e6 / rate), None);
     }
-    for &n in &counts {
+    for &n in counts.iter().filter(|_| wants("mutex")) {
         let rate = mutex(n, run);
         if n == 1 {
             one = rate;
@@ -259,22 +264,27 @@ fn main() {
             Some(rate / one),
         );
     }
-    let trips = ping_pong(run);
-    line(
-        "ping-pong",
-        2,
-        format!("{:.2} µs per round trip", 1e6 / trips),
-        None,
-    );
-    let spawns = repeat(run, || std::thread::spawn(|| {}).join().unwrap());
-    line("spawn", 1, format!("{:.1} µs each", 1e6 / spawns), None);
-
-    let stats = repeat(run, || {
-        black_box(std::fs::metadata("/").unwrap());
-    });
-    line("stat", 1, format!("{:.2} µs each", 1e6 / stats), None);
+    if wants("ping-pong") {
+        let trips = ping_pong(run);
+        line(
+            "ping-pong",
+            2,
+            format!("{:.2} µs per round trip", 1e6 / trips),
+            None,
+        );
+    }
+    if wants("spawn") {
+        let spawns = repeat(run, || std::thread::spawn(|| {}).join().unwrap());
+        line("spawn", 1, format!("{:.1} µs each", 1e6 / spawns), None);
+    }
+    if wants("stat") {
+        let stats = repeat(run, || {
+            black_box(std::fs::metadata("/").unwrap());
+        });
+        line("stat", 1, format!("{:.2} µs each", 1e6 / stats), None);
+    }
     // In memory (/tmp) and, on Jarvis, on the data disk.
-    for directory in ["/tmp", "/mnt/data"] {
+    for directory in ["/tmp", "/mnt/data"].into_iter().filter(|_| wants("files")) {
         let path = format!("{directory}/bench-file");
         let data = vec![7u8; 1 << 20];
         if std::fs::write(&path, &data).is_err() {
