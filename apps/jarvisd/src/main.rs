@@ -93,16 +93,42 @@ struct Daemon {
     /// Loaded in a thread of its own, so the daemon serves (registers
     /// skills, reports its status) from the start; questions wait for it.
     model: Option<Result<Model, String>>,
-    loading: Option<std::thread::JoinHandle<Result<Model, String>>>,
+    loading: Option<std::thread::JoinHandle<Loaded>>,
+    /// The instructions with the current tools, for the loading thread to
+    /// process ahead of the first question.
+    prompt: Arc<Mutex<String>>,
     sampling: Sampling,
     observations: Arc<Mutex<Observations>>,
     skills: Vec<Skill>,
     /// Tool descriptions in the format the model was trained on.
     tool_schemas: Vec<Value>,
-    /// The instructions already processed, to start conversations from;
-    /// made again when the tools change.
-    base: Option<Conversation>,
+    /// The instructions already processed, to start conversations from,
+    /// and the text they were made from; made again when the tools change.
+    base: Option<(String, Conversation)>,
     conversations: HashMap<u64, Conversation>,
+    /// Where the time of the last answer went, for `--status`.
+    last_timing: String,
+}
+
+/// What the loading thread hands over: the model, and the instructions
+/// already processed, if it knew them.
+type Loaded = Result<(Model, Option<(String, Conversation)>), String>;
+
+/// Loads the model, then processes the instructions (several seconds), so
+/// the first question does not wait for that.
+fn load(prompt: &Mutex<String>) -> Loaded {
+    let model = Model::load(llm::DEFAULT_MODEL, llm::DEFAULT_TOKENIZER).inspect_err(|message| {
+        eprintln!("jarvisd: {message}");
+    })?;
+    eprintln!(
+        "jarvisd: model loaded in {:.1} s",
+        model.load_time.as_secs_f64()
+    );
+    let prompt = prompt.lock().unwrap().clone();
+    let base = (!prompt.is_empty())
+        .then(|| model.start(&prompt).ok().map(|base| (prompt, base)))
+        .flatten();
+    Ok((model, base))
 }
 
 /// The current time, for the model, which has no clock of its own.
@@ -192,7 +218,7 @@ impl Daemon {
             tools: names,
         });
         // Conversations so far know only the old tools.
-        self.base = None;
+        *self.prompt.lock().unwrap() = self.system_prompt();
         self.conversations.clear();
         Ok(count)
     }
@@ -227,17 +253,28 @@ impl Daemon {
         {
             return Ok(conversation);
         }
-        if self.base.is_none() {
-            self.base = Some(self.loaded().start(&self.system_prompt())?);
+        let prompt = self.system_prompt();
+        if self
+            .base
+            .as_ref()
+            .is_none_or(|(made_from, _)| *made_from != prompt)
+        {
+            let base = self.loaded().start(&prompt)?;
+            self.base = Some((prompt, base));
         }
-        Ok(self.base.clone().expect("made above"))
+        Ok(self.base.as_ref().expect("made above").1.clone())
     }
 
     /// Answers a question in conversation `id`; returns the trace of tool
     /// calls and the answer.
     fn ask(&mut self, id: u64, question: &str) -> Result<(String, String), String> {
         self.model()?;
+        let started = std::time::Instant::now();
         let mut conversation = self.conversation(id)?;
+        let mut timing = format!(
+            "conversation ready in {:.2} s",
+            started.elapsed().as_secs_f64()
+        );
         let mut trace = String::new();
         self.loaded().add(
             &mut conversation,
@@ -246,15 +283,24 @@ impl Daemon {
         )?;
         let mut answer = String::new();
         for round in 0..=MAX_ROUNDS {
-            let (reply, _) = self
+            let (reply, report) = self
                 .loaded()
                 .reply(&mut conversation, &self.sampling, |_| {})?;
+            timing.push_str(&format!(
+                "; round {}: {} new tokens read in {:.2} s, {} written in {:.2} s",
+                round + 1,
+                report.prompt_tokens,
+                report.prompt_time.as_secs_f64(),
+                report.tokens,
+                (report.time - report.prompt_time).as_secs_f64()
+            ));
             let calls = tool_calls(&reply);
             if calls.is_empty() || round == MAX_ROUNDS {
                 answer = reply;
                 break;
             }
             let mut results = String::new();
+            let tools_started = std::time::Instant::now();
             for call in &calls {
                 trace.push_str(&format!(
                     "{} {}\n",
@@ -268,9 +314,18 @@ impl Daemon {
                     self.invoke(call)
                 ));
             }
+            timing.push_str(&format!(
+                "; tools in {:.2} s",
+                tools_started.elapsed().as_secs_f64()
+            ));
             self.loaded()
                 .add(&mut conversation, "user", results.trim_end())?;
         }
+        timing.push_str(&format!(
+            "; {:.2} s in all",
+            started.elapsed().as_secs_f64()
+        ));
+        self.last_timing = timing;
         self.conversations.insert(id, conversation);
         Ok((trace, answer.trim().to_string()))
     }
@@ -278,11 +333,13 @@ impl Daemon {
     /// The model, waiting for it to finish loading the first time.
     fn model(&mut self) -> Result<&Model, String> {
         if let Some(loading) = self.loading.take() {
-            self.model = Some(
-                loading
-                    .join()
-                    .unwrap_or_else(|_| Err("loading the model failed".into())),
-            );
+            let loaded = loading
+                .join()
+                .unwrap_or_else(|_| Err("loading the model failed".into()));
+            self.model = Some(loaded.map(|(model, base)| {
+                self.base = base;
+                model
+            }));
         }
         match self.model.as_ref() {
             Some(Ok(model)) => Ok(model),
@@ -323,11 +380,15 @@ impl Daemon {
                 text.push_str(&format!("- {tool} (skill {})\n", index + 1));
             }
         }
+        if !self.last_timing.is_empty() {
+            text.push_str(&format!("Last answer: {}\n", self.last_timing));
+        }
         text
     }
 }
 
 fn main() {
+    llm::configure_threads();
     let (Some(endpoint), Some(stream)) = (
         jarvis_native::slot(SLOT_SERVE),
         jarvis_native::slot(SLOT_AUDIT),
@@ -340,20 +401,13 @@ fn main() {
     std::thread::spawn(move || watch_audit(stream, watched));
 
     eprintln!("jarvisd: loading {}", llm::DEFAULT_MODEL);
-    let loading = std::thread::spawn(|| {
-        let loaded = Model::load(llm::DEFAULT_MODEL, llm::DEFAULT_TOKENIZER);
-        match &loaded {
-            Ok(model) => eprintln!(
-                "jarvisd: model loaded in {:.1} s",
-                model.load_time.as_secs_f64()
-            ),
-            Err(message) => eprintln!("jarvisd: {message}"),
-        }
-        loaded
-    });
+    let prompt = Arc::new(Mutex::new(String::new()));
+    let for_loading = prompt.clone();
+    let loading = std::thread::spawn(move || load(&for_loading));
     let mut daemon = Daemon {
         model: None,
         loading: Some(loading),
+        prompt,
         sampling: Sampling {
             max_tokens: 300,
             ..Sampling::default()
@@ -368,7 +422,9 @@ fn main() {
         }})],
         base: None,
         conversations: HashMap::new(),
+        last_timing: String::new(),
     };
+    *daemon.prompt.lock().unwrap() = daemon.system_prompt();
 
     let mut request = jarvis_native::receive(endpoint);
     loop {

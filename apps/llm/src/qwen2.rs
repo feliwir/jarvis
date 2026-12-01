@@ -1,8 +1,9 @@
 // Copied from candle-transformers 0.9.2 (src/models/quantized_qwen2.rs,
 // MIT or Apache-2.0, https://github.com/huggingface/candle) so that the
 // model, with its cache, can be cloned: one copy per conversation. The
-// only changes are the paths to candle and `#[derive(Clone)]` on
-// `ModelWeights`.
+// changes: the paths to candle, `#[derive(Clone)]` on `ModelWeights`, and
+// an attention mask that allows several new tokens after cached ones
+// (`ModelWeights::mask`).
 
 // Qwen2 model implementation with quantization support.
 //
@@ -300,17 +301,25 @@ impl ModelWeights {
         })
     }
 
-    fn mask(&mut self, t: usize, device: &Device) -> Result<Tensor> {
-        if let Some(mask) = self.masks.get(&t) {
-            Ok(mask.clone())
-        } else {
-            let mask: Vec<_> = (0..t)
-                .flat_map(|i| (0..t).map(move |j| u8::from(j > i)))
-                .collect();
-            let mask = Tensor::from_slice(&mask, (t, t), device)?;
-            self.masks.insert(t, mask.clone());
-            Ok(mask)
+    /// Jarvis: the mask for `t` new tokens after `cached` ones, so several
+    /// tokens can be processed at once also when the cache is not empty
+    /// (upstream assumes it is). New token `i` sees every cached token and
+    /// the new ones up to itself.
+    fn mask(&mut self, t: usize, cached: usize, device: &Device) -> Result<Tensor> {
+        if cached == 0
+            && let Some(mask) = self.masks.get(&t)
+        {
+            return Ok(mask.clone());
         }
+        let width = cached + t;
+        let mask: Vec<_> = (0..t)
+            .flat_map(|i| (0..width).map(move |j| u8::from(j > cached + i)))
+            .collect();
+        let mask = Tensor::from_slice(&mask, (t, width), device)?;
+        if cached == 0 {
+            self.masks.insert(t, mask.clone());
+        }
+        Ok(mask)
     }
 
     pub fn forward(&mut self, x: &Tensor, index_pos: usize) -> Result<Tensor> {
@@ -318,7 +327,7 @@ impl ModelWeights {
         let mask = if seq_len == 1 {
             None
         } else {
-            Some(self.mask(seq_len, x.device())?)
+            Some(self.mask(seq_len, index_pos, x.device())?)
         };
         let _enter = self.span.enter();
         let mut layer_in = self.tok_embeddings.forward(x)?;

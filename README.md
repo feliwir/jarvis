@@ -243,7 +243,7 @@ editing itself is tested on the host.
   (candle wakes rayon's workers hundreds of times per token) stop gaining
   from more threads sooner than on Linux: with 16 threads, Qwen2.5-1.5B
   generates 32 tokens/s against Linux's 43 on the same machine, 38 against
-  45 with 2. The assistant therefore uses 2 threads for its model.
+  45 with 2. The assistant uses 8 threads, which read prompts fastest.
 - Idle processors halt and are woken by an interrupt; there is no
   power management.
 - System calls enter through `syscall` but return through `iretq`.

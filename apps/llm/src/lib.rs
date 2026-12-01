@@ -21,6 +21,26 @@ pub const DEFAULT_MODEL: &str = "/mnt/data/models/qwen2.5-1.5b-instruct-q4_k_m.g
 pub const DEFAULT_TOKENIZER: &str = "/mnt/data/models/qwen2.5-1.5b-instruct-tokenizer.json";
 /// The end of a turn in ChatML.
 const END_OF_TURN: &str = "<|im_end|>";
+/// Threads the numeric kernels use at most, unless `RAYON_NUM_THREADS`
+/// says otherwise. Measured with Qwen2.5-1.5B on Jarvis with 16
+/// processors: reading a 313-token prompt takes 4.9 s with 2 threads,
+/// 3.4 s with 4, 2.8 s with 8 and 3.0 s with 16; writing runs at 38 tokens/s
+/// with 2 to 8 threads and 32 with 16. Writing reads every weight once per
+/// token, so memory bandwidth caps it early; more threads beyond that only
+/// add the cost of waking them hundreds of times per token.
+const DEFAULT_THREADS: usize = 8;
+
+/// Sets how many threads the numeric kernels use (see [`DEFAULT_THREADS`]).
+/// Call first thing in `main`, while the program has one thread.
+pub fn configure_threads() {
+    if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(DEFAULT_THREADS);
+        // SAFETY: called while no other thread could read the environment.
+        unsafe { std::env::set_var("RAYON_NUM_THREADS", threads.to_string()) };
+    }
+}
 
 /// The model's weights and its cache, by architecture. Cloning shares the
 /// weights and copies the cache.
@@ -44,6 +64,9 @@ pub struct Model {
     tokenizer: Tokenizer,
     device: Device,
     end: Option<u32>,
+    /// Whether new tokens go through the model at once where it can (see
+    /// `process`); off only to compare with one by one.
+    batch: bool,
     /// How long loading took.
     pub load_time: Duration,
 }
@@ -136,6 +159,7 @@ impl Model {
             tokenizer,
             device,
             end,
+            batch: true,
             load_time: started.elapsed(),
         })
     }
@@ -177,20 +201,22 @@ impl Model {
     }
 
     /// Feeds the conversation's unprocessed tokens through the model, and
-    /// returns the logits after the last one. All at once into an empty
-    /// cache; one by one after that, as candle's quantised models only
-    /// handle several new tokens when nothing came before.
+    /// returns the logits after the last one. All at once, which is many
+    /// times faster than one by one; for Llama models only into an empty
+    /// cache, as candle's handles several new tokens only when nothing
+    /// came before (our copy of the Qwen2 model does).
     fn process(&self, conversation: &mut Conversation) -> Result<Tensor, String> {
         let start = conversation.processed;
         let new = &conversation.tokens[start..];
         if new.is_empty() {
             return Err("nothing to process".into());
         }
-        let logits = if start == 0 {
+        let batch = start == 0 || (self.batch && matches!(conversation.weights, Weights::Qwen2(_)));
+        let logits = if batch {
             let input = Tensor::new(new, &self.device)
                 .and_then(|t| t.unsqueeze(0))
                 .map_err(error)?;
-            conversation.weights.forward(&input, 0).map_err(error)?
+            conversation.weights.forward(&input, start).map_err(error)?
         } else {
             let mut last = None;
             for (offset, &token) in new.iter().enumerate() {
@@ -276,5 +302,48 @@ impl Model {
         self.add(&mut conversation, "user", user)?;
         self.reply(&mut conversation, sampling, text)
             .map(|(_, report)| report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reading a follow-up all at once gives the same answer as one token
+    /// at a time. Needs the model: `cargo test -p llm -- --ignored`, with
+    /// the files from tools/fetch-model.sh in disk/models.
+    #[test]
+    #[ignore]
+    fn batched_follow_up_matches_one_by_one() {
+        let models = concat!(env!("CARGO_MANIFEST_DIR"), "/../../disk/models");
+        let mut model = Model::load(
+            &format!("{models}/qwen2.5-1.5b-instruct-q4_k_m.gguf"),
+            &format!("{models}/qwen2.5-1.5b-instruct-tokenizer.json"),
+        )
+        .expect("model");
+        let sampling = Sampling {
+            max_tokens: 40,
+            ..Sampling::default()
+        };
+        let mut answers = Vec::new();
+        for batch in [true, false] {
+            model.batch = batch;
+            let mut conversation = model.start("You are a helpful assistant.").unwrap();
+            model
+                .add(&mut conversation, "user", "My name is Ada. Hello!")
+                .unwrap();
+            model.reply(&mut conversation, &sampling, |_| {}).unwrap();
+            model
+                .add(
+                    &mut conversation,
+                    "user",
+                    "What is my name, and what is 7 times 6?",
+                )
+                .unwrap();
+            let (answer, _) = model.reply(&mut conversation, &sampling, |_| {}).unwrap();
+            answers.push(answer);
+        }
+        assert_eq!(answers[0], answers[1]);
+        assert!(answers[0].contains("Ada"), "{}", answers[0]);
     }
 }
