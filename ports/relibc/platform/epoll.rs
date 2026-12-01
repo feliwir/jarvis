@@ -57,6 +57,7 @@ impl PalEpoll for Sys {
                 cap,
                 cloexec: flags & EPOLL_CLOEXEC != 0,
                 path: None,
+                memory: None,
             },
             0,
         )

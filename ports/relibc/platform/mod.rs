@@ -48,6 +48,7 @@ mod epoll;
 mod fd;
 mod fork;
 mod ids;
+mod memfd;
 mod poll;
 mod ipc;
 mod kernel;
@@ -342,7 +343,10 @@ impl Pal for Sys {
     fn fstatat(fildes: c_int, path: Option<CStr>, buf: Out<stat>, flags: c_int) -> Result<()> {
         let path = path.map(path_bytes).unwrap_or(b"");
         let status = if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
-            fd::stat(fd::cap(fildes)?)?
+            match fd::memory(fildes) {
+                Some((_, file)) => memfd::stat(&file),
+                None => fd::stat(fd::cap(fildes)?)?,
+            }
         } else {
             fd::stat_path(fildes, path)?
         };
@@ -418,6 +422,9 @@ impl Pal for Sys {
     }
 
     fn ftruncate(fildes: c_int, length: off_t) -> Result<()> {
+        if let Some((cap, file)) = fd::memory(fildes) {
+            return memfd::truncate(cap, &file, length);
+        }
         ipc::file_call(fd::cap(fildes)?, proto::TRUNCATE, [length as u64, 0, 0], &[]).map(drop)
     }
 
@@ -653,6 +660,9 @@ impl Pal for Sys {
     }
 
     fn lseek(fildes: c_int, offset: off_t, whence: c_int) -> Result<off_t> {
+        if let Some((_, file)) = fd::memory(fildes) {
+            return memfd::seek(&file, offset, whence);
+        }
         let whence = match whence {
             SEEK_SET => proto::SEEK_SET,
             SEEK_CUR => proto::SEEK_CUR,
@@ -693,6 +703,13 @@ impl Pal for Sys {
         off: off_t,
     ) -> Result<*mut c_void> {
         use crate::header::sys_mman::{MAP_ANONYMOUS, MAP_FIXED};
+        if flags & MAP_ANONYMOUS == 0
+            && fildes >= 0
+            && let Some((cap, file)) = fd::memory(fildes)
+        {
+            // Shared: the memory object itself, from its start.
+            return memfd::map(cap, &file, len, off).map(|address| address as *mut c_void);
+        }
         let fixed = (flags & MAP_FIXED != 0).then_some(addr as u64);
         let start = vm::map_anonymous(len, fixed)?;
         if flags & MAP_ANONYMOUS == 0 && fildes >= 0 {
@@ -747,6 +764,9 @@ impl Pal for Sys {
     }
 
     unsafe fn munmap(addr: *mut c_void, len: usize) -> Result<()> {
+        if memfd::unmap(addr as u64) {
+            return Ok(());
+        }
         vm::unmap(addr as u64, len)
     }
 
@@ -767,6 +787,7 @@ impl Pal for Sys {
                 cap,
                 cloexec: oflag & O_CLOEXEC != 0,
                 path,
+                memory: None,
             },
             0,
         )
@@ -799,6 +820,7 @@ impl Pal for Sys {
                 cap: reader,
                 cloexec,
                 path: None,
+                memory: None,
             },
             0,
         )?;
@@ -807,6 +829,7 @@ impl Pal for Sys {
                 cap: writer,
                 cloexec,
                 path: None,
+                memory: None,
             },
             0,
         ) {
@@ -886,6 +909,9 @@ impl Pal for Sys {
     }
 
     fn read(fildes: c_int, buf: &mut [u8]) -> Result<usize> {
+        if let Some((cap, file)) = fd::memory(fildes) {
+            return memfd::read(cap, &file, buf);
+        }
         fd::read(fd::cap(fildes)?, buf)
     }
 
@@ -1082,6 +1108,9 @@ impl Pal for Sys {
     }
 
     fn write(fildes: c_int, buf: &[u8]) -> Result<usize> {
+        if let Some((cap, file)) = fd::memory(fildes) {
+            return memfd::write(cap, &file, buf);
+        }
         fd::write(fd::cap(fildes)?, buf)
     }
 

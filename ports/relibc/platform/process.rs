@@ -127,6 +127,7 @@ pub fn startup() -> (Vec<*mut c_char>, Vec<*mut c_char>) {
                     cap,
                     cloexec: false,
                     path: None,
+                    memory: None,
                 };
                 let _ = fd::place(entry, slot as c_int);
             }

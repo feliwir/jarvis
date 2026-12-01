@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 // The libc crate leaves it out for Redox, whose C library this is.
 unsafe extern "C" {
     fn setgroups(size: libc::size_t, list: *const libc::gid_t) -> libc::c_int;
+    // Jarvis's C library has it; the libc crate does not for Redox.
+    fn memfd_create(name: *const libc::c_char, flags: libc::c_uint) -> libc::c_int;
 }
 
 /// Only root may read it.
@@ -269,6 +271,44 @@ fn main() {
         );
         libc::close(epoll);
         libc::close(reader);
+    }
+
+    // Memory files: what Wayland passes window contents in.
+    unsafe {
+        let fd = memfd_create(c"check".as_ptr(), 0);
+        check(fd >= 0, "memfd: create");
+        let written = libc::write(fd, b"shared".as_ptr().cast(), 6) == 6;
+        libc::lseek(fd, 0, libc::SEEK_SET);
+        let mut back = [0u8; 6];
+        let read = libc::read(fd, back.as_mut_ptr().cast(), 6) == 6 && &back == b"shared";
+        check(written && read, "memfd: write and read back");
+        let mut stat: libc::stat = std::mem::zeroed();
+        let sized = libc::ftruncate(fd, 1 << 20) == 0
+            && libc::fstat(fd, &mut stat) == 0
+            && stat.st_size == 1 << 20;
+        check(sized, "memfd: ftruncate and fstat");
+        let map = |fd| {
+            libc::mmap(
+                std::ptr::null_mut(),
+                1 << 20,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        let (a, b) = (map(fd), map(fd));
+        let shared = a != libc::MAP_FAILED && b != libc::MAP_FAILED && a != b && {
+            let (a, b) = (a.cast::<u8>(), b.cast::<u8>());
+            *a.add(4096 * 100) = 42;
+            *b.add(4096 * 100) == 42 && *b == b's'
+        };
+        check(shared, "memfd: two shared mappings see the same bytes");
+        check(
+            libc::munmap(a, 1 << 20) == 0 && libc::munmap(b, 1 << 20) == 0,
+            "memfd: unmap",
+        );
+        libc::close(fd);
     }
 
     // The network: TCP to the echo service the host provides for the

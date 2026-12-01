@@ -23,6 +23,79 @@ pub struct Fd {
     /// Absolute path, if the file was opened by one: lets `..` and
     /// relative paths work from directories opened this way.
     pub path: Option<String>,
+    /// Set for a memory file (`memfd_create`): `cap` is then a memory
+    /// object, not a server's file.
+    pub memory: Option<alloc::sync::Arc<MemoryFile>>,
+}
+
+/// A memory file's size and position, shared by its duplicates in this
+/// process, and how large its memory object is. Another process given the
+/// file starts from the size it was given with it.
+///
+/// The kernel charges a memory object's whole size when it is made, so a
+/// memory file starts small and is replaced by a larger object when it
+/// grows (see `memfd`), as long as it has not been shared: mapped, or
+/// sent to another process. After that it cannot grow.
+pub struct MemoryFile {
+    pub size: core::sync::atomic::AtomicU64,
+    pub position: core::sync::atomic::AtomicU64,
+    /// Bytes in the memory object.
+    pub capacity: core::sync::atomic::AtomicU64,
+    /// Mapped by `mmap` or sent away: its object stays as it is.
+    pub shared: core::sync::atomic::AtomicBool,
+    /// Where this process has the object mapped for `read` and `write`; 0
+    /// until first needed.
+    pub address: core::sync::atomic::AtomicU64,
+}
+
+impl MemoryFile {
+    pub fn new(size: u64, capacity: u64, shared: bool) -> Self {
+        Self {
+            size: core::sync::atomic::AtomicU64::new(size),
+            position: core::sync::atomic::AtomicU64::new(0),
+            capacity: core::sync::atomic::AtomicU64::new(capacity),
+            shared: core::sync::atomic::AtomicBool::new(shared),
+            address: core::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// The object's bytes, mapped (once) in this process.
+    pub fn bytes(&self, memory: CapId) -> Result<&'static mut [u8]> {
+        use core::sync::atomic::Ordering;
+        let capacity = self.capacity.load(Ordering::Acquire) as usize;
+        let mut address = self.address.load(Ordering::Acquire);
+        if address == 0 {
+            let copy = kernel::cap_derive(memory, memory_rights(), 0)?;
+            let mapped = match super::vm::map_memory(copy, capacity) {
+                Ok(mapped) => mapped,
+                Err(error) => {
+                    kernel::cap_delete(copy);
+                    return Err(error);
+                }
+            };
+            address = match self.address.compare_exchange(0, mapped, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => mapped,
+                Err(other) => {
+                    let _ = super::vm::unmap(mapped, capacity);
+                    other
+                }
+            };
+        }
+        // SAFETY: mapped for as long as this object is the file's, writable,
+        // this large.
+        Ok(unsafe { core::slice::from_raw_parts_mut(address as *mut u8, capacity) })
+    }
+}
+
+/// Rights a memory file's capability is copied with.
+pub fn memory_rights() -> jarvis_abi::Rights {
+    jarvis_abi::Rights::READ | jarvis_abi::Rights::WRITE | jarvis_abi::Rights::GRANT
+}
+
+/// The memory file behind `fd`, if it is one.
+pub fn memory(fd: c_int) -> Option<(CapId, alloc::sync::Arc<MemoryFile>)> {
+    let entry = entry(fd).ok()?;
+    Some((entry.cap, entry.memory?))
 }
 
 pub struct State {
@@ -113,10 +186,15 @@ pub fn close(fd: c_int) -> Result<()> {
 
 /// A second entry for the same open file.
 pub fn duplicate(fd: &Fd) -> Result<Fd> {
+    let cap = match fd.memory {
+        Some(_) => kernel::cap_derive(fd.cap, memory_rights(), 0)?,
+        None => kernel::cap_copy(fd.cap)?,
+    };
     Ok(Fd {
-        cap: kernel::cap_copy(fd.cap)?,
+        cap,
         cloexec: false,
         path: fd.path.clone(),
+        memory: fd.memory.clone(),
     })
 }
 

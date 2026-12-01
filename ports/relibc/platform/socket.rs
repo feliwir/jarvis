@@ -65,6 +65,7 @@ fn new_fd(cap: CapId, cloexec: bool) -> Result<c_int> {
             cap,
             cloexec,
             path: None,
+            memory: None,
         },
         0,
     )
