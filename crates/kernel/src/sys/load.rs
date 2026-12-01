@@ -59,7 +59,7 @@ impl System {
             }
             // The table gets a page of its own, charged to init.
             let page = self.create_memory(pid, 1)?;
-            let frame = self.memory(page).frames[0];
+            let frame = self.populate(page, 0)?;
             // SAFETY: the frame belongs to the new memory object, which
             // nothing has mapped yet, and the table fits a page.
             unsafe { mm::phys_to_virt(frame).cast::<BootTable>().write(table) };
@@ -165,6 +165,12 @@ impl System {
             self.load_segment(pid, &segment)?;
         }
         let stack = self.create_memory(pid, STACK_PAGES)?;
+        // A stack this small is used whole, sooner or later: its frames
+        // now, rather than at a fault each.
+        if let Err(error) = self.all_frames(stack) {
+            self.collect(stack);
+            return Err(error);
+        }
         let flags = MapFlags {
             writable: true,
             executable: false,
@@ -191,14 +197,14 @@ impl System {
             return Ok(());
         }
         let object = self.create_memory(pid, pages)?;
-        let frames = &self.memory(object).frames;
         let offset = (segment.address - first) as usize;
         let mut copied = 0;
+        // Pages with data get frames now; the rest (zeroed data) when used.
         while copied < segment.data.len() {
             let at = offset + copied;
             let chunk =
                 (PAGE_SIZE as usize - at % PAGE_SIZE as usize).min(segment.data.len() - copied);
-            let frame = frames[at / PAGE_SIZE as usize];
+            let frame = self.populate(object, at / PAGE_SIZE as usize)?;
             // SAFETY: the frame belongs to the new memory object and is in
             // the direct map; the chunk stays within it.
             unsafe {

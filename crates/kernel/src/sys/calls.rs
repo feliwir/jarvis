@@ -640,7 +640,7 @@ impl System {
             }
         };
 
-        let frames = match self.frames_of(image.object) {
+        let frames = match self.all_frames(image.object) {
             Ok(frames) => frames,
             Err(error) => {
                 self.finish_spawn(child, Err(error))?;
@@ -897,12 +897,8 @@ impl System {
     ) -> Result<Flow, SysError> {
         self.lookup(pid, authority, ObjectKind::DeviceAuthority, Rights::READ)?;
         let cap = self.lookup(pid, memory, ObjectKind::Memory, Rights::READ)?;
-        let frame = self
-            .memory(cap.object)
-            .frames
-            .get(page as usize)
-            .copied()
-            .ok_or(SysError::InvalidArgument)?;
+        // A device reaches the page by its physical address: it needs one.
+        let frame = self.populate(cap.object, page as usize)?;
         done(frame)
     }
 

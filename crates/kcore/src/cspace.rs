@@ -732,7 +732,11 @@ mod tests {
                     let cap = Capability {
                         object: ObjectId(random(4)),
                         kind: ObjectKind::Endpoint,
-                        rights: if random(2) == 0 { Rights::ALL } else { Rights::SEND | Rights::GRANT },
+                        rights: if random(2) == 0 {
+                            Rights::ALL
+                        } else {
+                            Rights::SEND | Rights::GRANT
+                        },
                         badge: random(3),
                     };
                     if let Ok(id) = caps.insert_root(space, cap) {
@@ -741,7 +745,11 @@ mod tests {
                 }
                 2 if !live.is_empty() => {
                     let (space, id) = live[random(live.len() as u64) as usize];
-                    let rights = if random(2) == 0 { Rights::SEND | Rights::GRANT } else { Rights::ALL };
+                    let rights = if random(2) == 0 {
+                        Rights::SEND | Rights::GRANT
+                    } else {
+                        Rights::ALL
+                    };
                     let to = random(3) as SpaceId + 1;
                     let made = if random(2) == 0 {
                         caps.derive(space, id, rights, 0).map(|c| (space, c))
@@ -767,7 +775,9 @@ mod tests {
             for object in 0..4 {
                 let object = ObjectId(object);
                 let scan = |test: &dyn Fn(&Entry) -> bool| {
-                    caps.slots.iter().any(|slot| slot.entry.as_ref().is_some_and(|e| test(e)))
+                    caps.slots
+                        .iter()
+                        .any(|slot| slot.entry.as_ref().is_some_and(|e| test(e)))
                 };
                 assert_eq!(caps.refers_to(object), scan(&|e| e.cap.object == object));
                 for badge in 0..3 {
@@ -782,10 +792,17 @@ mod tests {
                 );
             }
             for space in 1..4 {
-                let held = caps.slots.iter().filter(|s| s.entry.is_some_and(|e| e.owner == space)).count();
+                let held = caps
+                    .slots
+                    .iter()
+                    .filter(|s| s.entry.is_some_and(|e| e.owner == space))
+                    .count();
                 assert_eq!(caps.count(space), held);
             }
-            assert_eq!(caps.slots.iter().filter(|s| s.entry.is_none()).count(), caps.free.len());
+            assert_eq!(
+                caps.slots.iter().filter(|s| s.entry.is_none()).count(),
+                caps.free.len()
+            );
             // Every live capability is in its parent's list of children.
             for (index, slot) in caps.slots.iter().enumerate() {
                 let Some(entry) = slot.entry else { continue };

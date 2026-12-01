@@ -114,6 +114,14 @@ fn tick_at(nanos: u64) -> u64 {
     nanos.div_ceil(NANOS / hz)
 }
 
+/// relibc is done with a thread's record, which lives in its control block
+/// (`dealloc_thread`): the block may go once the thread has.
+pub fn release_thread(tcb: *const crate::ld_so::tcb::Tcb) {
+    if let Some(tcb) = unsafe { tcb.as_ref() } {
+        stacks::release(stacks::control_block(tcb).0);
+    }
+}
+
 /// Processors the kernel runs threads on, for `sysconf`.
 pub fn cpu_count() -> usize {
     let info = kernel::info();
@@ -276,12 +284,13 @@ impl Pal for Sys {
     }
 
     unsafe fn exit_thread(stack_base: *mut (), stack_size: usize) -> ! {
-        // The stack is in use until the very end, so it is unmapped later,
-        // by another thread, once the kernel says this one is gone.
-        if stack_size == 0 {
-            kernel::thread_exit()
-        }
-        let gone = stacks::retire(stack_base as u64, stack_size);
+        // The stack and the thread control block are in use until the very
+        // end, so they are unmapped later, by another thread, once the
+        // kernel says this one is gone (see `stacks`). A stack of size 0 is
+        // the program's own.
+        let stack = (stack_size != 0).then_some((stack_base as u64, stack_size));
+        let control = unsafe { crate::ld_so::tcb::Tcb::current() }.map(|tcb| stacks::control_block(tcb));
+        let gone = stacks::retire(stack, control);
         kernel::thread_exit_clearing(gone)
     }
 

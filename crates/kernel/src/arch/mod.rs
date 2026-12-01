@@ -38,6 +38,8 @@
 //!   the first one's also [`crate::time::tick`]
 //! - `yield_pause()`: wait as long as a yield with nothing to switch to
 //!   should take
+//! - `missing_page(&Fault)`: whether a fault is a user access to an
+//!   unmapped page, which the kernel may fill in
 //!
 //! and calls [`crate::kmain`] once the machine is in a state where portable
 //! Rust can run: traps are handled, interrupts are still off.

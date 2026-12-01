@@ -254,6 +254,18 @@ pub fn self_check() {
     assert_eq!(value, sent, "registers not preserved across a trap");
 }
 
+/// If `fault` is an access to a page with no mapping at all (rather than
+/// one the mapping does not allow), the address and whether it was a write.
+pub fn missing_page(fault: &crate::arch::Fault) -> Option<(u64, bool)> {
+    const PAGE_FAULT: u64 = 14;
+    const PRESENT: u64 = 1 << 0;
+    const WRITE: u64 = 1 << 1;
+    if fault.number != PAGE_FAULT || fault.error & PRESENT != 0 {
+        return None;
+    }
+    Some((fault.address?, fault.error & WRITE != 0))
+}
+
 /// Waits as long as a yield with nothing to yield to should take (see
 /// [`jarvis_abi::info::YIELD_PAUSE`]).
 pub fn yield_pause() {

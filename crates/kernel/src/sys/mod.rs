@@ -142,6 +142,8 @@ struct Mapping {
     start: u64,
     pages: u64,
     object: ObjectId,
+    /// What the pages were mapped with; pages filled in later get the same.
+    flags: arch::MapFlags,
     /// The capability the mapping was made with. `None` for the program
     /// image and stack the kernel set up.
     cap: Option<CapId>,
@@ -291,7 +293,14 @@ struct Endpoint {
     orphaned: bool,
 }
 
+/// A page of a memory object that has no frame yet: it gets one, zeroed,
+/// when first used.
+const ABSENT: u64 = u64::MAX;
+
 struct Memory {
+    /// [`ABSENT`] where nothing has used the page yet. The whole size is
+    /// charged to the budget when the object is made, so a frame for every
+    /// page is always available.
     frames: Vec<u64>,
     charged_to: Option<Pid>,
     mappings: u32,
@@ -689,8 +698,8 @@ impl System {
                 if memory.device {
                     return;
                 }
-                for frame in &memory.frames {
-                    mm::free_frame(*frame);
+                for &frame in memory.frames.iter().filter(|&&f| f != ABSENT) {
+                    mm::free_frame(frame);
                 }
                 if let Some(process) = memory
                     .charged_to
@@ -754,7 +763,11 @@ impl System {
                 SysError::OutOfMemory
             });
         }
-        let frames = alloc_frames(pages).ok_or(SysError::OutOfMemory)?;
+        let mut frames = Vec::new();
+        frames
+            .try_reserve_exact(pages as usize)
+            .map_err(|_| SysError::OutOfMemory)?;
+        frames.resize(pages as usize, ABSENT);
         process.budget -= pages;
         Ok(self.add_object(Object::Memory(Memory {
             frames,
@@ -774,6 +787,7 @@ impl System {
     /// A copy of a memory object's frame list. Fails instead of
     /// panicking when the kernel heap cannot hold it: the list is as long
     /// as a program made the object.
+    /// The object's frames, [`ABSENT`] for pages not used yet.
     fn frames_of(&self, id: ObjectId) -> Result<Vec<u64>, SysError> {
         let frames = &self.memory(id).frames;
         let mut copy = Vec::new();
@@ -781,6 +795,83 @@ impl System {
             .map_err(|_| SysError::OutOfMemory)?;
         copy.extend_from_slice(frames);
         Ok(copy)
+    }
+
+    /// The object's frames, every page given one.
+    fn all_frames(&mut self, id: ObjectId) -> Result<Vec<u64>, SysError> {
+        for page in 0..self.memory(id).frames.len() {
+            self.populate(id, page)?;
+        }
+        self.frames_of(id)
+    }
+
+    /// The frame behind page `page` of a memory object, made (zeroed) if
+    /// it has none yet.
+    fn populate(&mut self, id: ObjectId, page: usize) -> Result<u64, SysError> {
+        let frame = *self
+            .memory(id)
+            .frames
+            .get(page)
+            .ok_or(SysError::InvalidArgument)?;
+        if frame != ABSENT {
+            return Ok(frame);
+        }
+        let frame = mm::alloc_zeroed_frame().ok_or(SysError::OutOfMemory)?;
+        self.memory_mut(id).frames[page] = frame;
+        Ok(frame)
+    }
+
+    /// Pages are filled in this many at a time, around the one used: a
+    /// program reading or writing through a large buffer then faults once
+    /// per 64 KiB rather than per page.
+    const FAULT_AROUND: u64 = 16;
+
+    /// Fills in the page at `address` of `pid` if a mapping covers it and
+    /// allows the access (`write` or not), along with its neighbours (see
+    /// [`Self::FAULT_AROUND`]). Returns whether the page is there now.
+    fn fault_in(&mut self, pid: Pid, address: u64, write: bool) -> bool {
+        let found = self.processes[&pid]
+            .mappings
+            .iter()
+            .find(|m| m.start <= address && address < m.start + m.pages * PAGE_SIZE);
+        let Some(&Mapping {
+            start,
+            pages,
+            object,
+            flags,
+            ..
+        }) = found
+        else {
+            return false;
+        };
+        if write && !flags.writable {
+            return false;
+        }
+        let page = (address - start) / PAGE_SIZE;
+        let first = page - page % Self::FAULT_AROUND;
+        let last = (first + Self::FAULT_AROUND).min(pages);
+        for index in first..last {
+            let Ok(frame) = self.populate(object, index as usize) else {
+                // Out of frames: the neighbours can wait.
+                if index == page {
+                    return false;
+                }
+                continue;
+            };
+            let space = self.processes[&pid]
+                .space
+                .as_ref()
+                .expect("a process with mappings has an address space");
+            // SAFETY: the frame belongs to the object the mapping maps, at
+            // this offset. A page mapped already (by another thread's
+            // fault) is left as it is.
+            match unsafe { space.map_page(start + index * PAGE_SIZE, frame, flags) } {
+                Ok(()) | Err(arch::MapError::AlreadyMapped) => {}
+                Err(_) if index == page => return false,
+                Err(_) => {}
+            }
+        }
+        true
     }
 
     fn memory_mut(&mut self, id: ObjectId) -> &mut Memory {
@@ -830,7 +921,8 @@ impl System {
             .space
             .as_ref()
             .expect("live process has an address space");
-        for (index, frame) in frames.iter().enumerate() {
+        // Pages not used yet are filled in when the process touches them.
+        for (index, frame) in frames.iter().enumerate().filter(|(_, f)| **f != ABSENT) {
             let virt = start + index as u64 * PAGE_SIZE;
             // SAFETY: user mappings cannot alias kernel memory, and the
             // range was checked to be free.
@@ -849,6 +941,7 @@ impl System {
             start,
             pages,
             object,
+            flags,
             cap,
         });
         self.memory_mut(object).mappings += 1;
@@ -874,20 +967,27 @@ impl System {
 
     /// The physical address behind a user address of `pid`, if the process
     /// could access it.
-    fn user_phys(&self, pid: Pid, address: u64, writable: bool) -> Result<u64, SysError> {
-        let space = self.processes[&pid]
-            .space
-            .as_ref()
-            .ok_or(SysError::BadAddress)?;
-        space
-            .translate_user(address, writable)
-            .ok_or(SysError::BadAddress)
+    fn user_phys(&mut self, pid: Pid, address: u64, writable: bool) -> Result<u64, SysError> {
+        let translate = |system: &Self| {
+            system.processes[&pid]
+                .space
+                .as_ref()
+                .and_then(|space| space.translate_user(address, writable))
+        };
+        if let Some(phys) = translate(self) {
+            return Ok(phys);
+        }
+        // A page the process has not used yet.
+        if self.fault_in(pid, address, writable) {
+            return translate(self).ok_or(SysError::BadAddress);
+        }
+        Err(SysError::BadAddress)
     }
 
     /// Copies from `pid`'s memory. The address is checked against the
     /// process's own page tables, so it can only name memory the process
     /// itself could read, and the copy goes through the kernel's mapping.
-    fn read_user(&self, pid: Pid, address: u64, buffer: &mut [u8]) -> Result<(), SysError> {
+    fn read_user(&mut self, pid: Pid, address: u64, buffer: &mut [u8]) -> Result<(), SysError> {
         let mut copied = 0;
         while copied < buffer.len() {
             let virt = address
@@ -908,7 +1008,7 @@ impl System {
 
     /// Copies `bytes` into `pid`'s memory, which must be writable by the
     /// process itself.
-    fn write_user(&self, pid: Pid, address: u64, bytes: &[u8]) -> Result<(), SysError> {
+    fn write_user(&mut self, pid: Pid, address: u64, bytes: &[u8]) -> Result<(), SysError> {
         let mut copied = 0;
         while copied < bytes.len() {
             let virt = address
@@ -947,7 +1047,12 @@ impl System {
 
     /// Reads or writes the 4-aligned `u32` at a user address. Returns the
     /// value before the write and the futex key (physical address).
-    fn user_u32(&self, pid: Pid, address: u64, write: Option<u32>) -> Result<(u32, u64), SysError> {
+    fn user_u32(
+        &mut self,
+        pid: Pid,
+        address: u64,
+        write: Option<u32>,
+    ) -> Result<(u32, u64), SysError> {
         if !address.is_multiple_of(4) {
             return Err(SysError::BadAddress);
         }
@@ -1575,6 +1680,14 @@ pub fn on_fault(context: &mut Context, fault: Fault) {
             return;
         };
         let pid = system.threads[&tid].process;
+        // A page of a mapping not used before: fill it in and carry on.
+        if let Some((address, write)) = arch::missing_page(&fault)
+            && system.fault_in(pid, address, write)
+        {
+            system.save(context);
+            system.resume(context, false);
+            return;
+        }
         kprintln!(
             "[{}:{pid}] stopped by the kernel: fault {} (error {:#x}) at instruction {:#x}, address {:x?}",
             system.processes[&pid].name.as_str(),

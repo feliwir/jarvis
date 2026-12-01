@@ -735,7 +735,7 @@ index 386b971a..203402fc 100644
  
  #[cfg(target_os = "redox")]
 diff --git a/src/pthread/mod.rs b/src/pthread/mod.rs
-index 1a5ee232..d550f7e7 100644
+index 1a5ee232..2e101526 100644
 --- a/src/pthread/mod.rs
 +++ b/src/pthread/mod.rs
 @@ -30,7 +30,7 @@ pub unsafe fn init() {
@@ -776,7 +776,27 @@ index 1a5ee232..d550f7e7 100644
      let current_tcb = unsafe { Tcb::current() }.expect("no TCB!");
      let new_tcb = unsafe { Tcb::new(current_tcb.tls_len) }.map_err(|_| Errno(ENOMEM))?;
      new_tcb.pthread.flags = flags.bits().into();
-@@ -311,6 +317,13 @@ pub unsafe fn exit_current_thread(retval: Retval) -> ! {
+@@ -203,6 +209,7 @@ pub(crate) unsafe fn create(
+         push(new_thread_shim as *const () as usize);
+     }
+ 
++    #[cfg_attr(target_os = "jarvis", allow(unused_variables))]
+     let Ok(os_tid) = (unsafe { Sys::rlct_clone(stack, &mut new_tcb.os_specific) }) else {
+         return Err(Errno(EAGAIN));
+     };
+@@ -210,6 +217,11 @@ pub(crate) unsafe fn create(
+ 
+     let _ = synchronization_mutex.lock();
+ 
++    // Jarvis: the thread's id is what it found for itself (it wrote it
++    // before releasing the lock taken above), which is what `dealloc_thread`
++    // removes; the kernel's id differs.
++    #[cfg(target_os = "jarvis")]
++    let os_tid = unsafe { new_tcb.pthread.os_tid.get().read() };
+     OS_TID_TO_PTHREAD
+         .lock()
+         .insert(os_tid, ForceSendSync(new_tcb));
+@@ -311,6 +323,13 @@ pub unsafe fn exit_current_thread(retval: Retval) -> ! {
      let this = current_thread().expect("failed to obtain current thread when exiting");
      let stack_base = this.stack_base;
      let stack_size = this.stack_size;
@@ -790,6 +810,17 @@ index 1a5ee232..d550f7e7 100644
  
      // dealloc_thread() or waitval.post() might unmaps the tcb so extract the thread_fd now
      #[cfg(target_os = "redox")]
+@@ -341,6 +360,10 @@ unsafe fn dealloc_thread(thread: &Pthread) {
+     unsafe {
+         OS_TID_TO_PTHREAD.lock().remove(&thread.os_tid.get().read());
+     }
++    // Jarvis: the thread's control block (where `thread` lives) is freed
++    // once the thread is gone too.
++    #[cfg(target_os = "jarvis")]
++    crate::platform::sys::release_thread(unsafe { thread.tcb_selfref.get().read() });
+     #[cfg(target_os = "redox")]
+     unsafe {
+         let tcb = thread.tcb_selfref.get().read();
 diff --git a/src/start.rs b/src/start.rs
 index 4cdfdcb1..d6a59573 100644
 --- a/src/start.rs
