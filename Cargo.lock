@@ -132,6 +132,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "jarvis-input"
+version = "0.0.1"
+dependencies = [
+ "jarvis-proto",
+ "jarvis-user",
+ "jarvis-virtio",
+]
+
+[[package]]
 name = "jarvis-ipc"
 version = "0.0.1"
 

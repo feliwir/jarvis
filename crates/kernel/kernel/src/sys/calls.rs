@@ -856,13 +856,9 @@ impl System {
             .ok()
             .filter(|&line| arch::irq_line_assignable(line))
             .ok_or(SysError::InvalidArgument)?;
-        let taken = self
-            .objects
-            .values()
-            .any(|object| matches!(object, Object::Irq(irq) if irq.line == line));
-        if taken {
-            return Err(SysError::InvalidArgument);
-        }
+        // A line may be shared (PCI devices often are): each of its
+        // interrupt objects sees every interrupt on it, and each driver
+        // checks whether it was its device's.
         let object = self.add_object(Object::Irq(Irq {
             line,
             pending: false,

@@ -354,7 +354,7 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
     if checking() {
         check_messages(&mut buffer, image, image_size, checks);
     }
-    let (block_layout, network_device) = check_devices(table, checks);
+    let (block_layout, network_device, input_devices) = check_devices(table, checks);
     if checking() {
         check_framebuffer(table, checks);
     }
@@ -376,6 +376,7 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
         None => checks.check(false, "find the network device's registers"),
     }
     start_local(table);
+    start_input(table, &mut buffer, &input_devices, checks);
     let terminal = check_terminal(table, &mut buffer, checks);
     let pipes = check_pipes(table, &mut buffer, image, image_size, checks);
     let manager = check_processes(table, &mut buffer, root, pipes, terminal, checks);
@@ -579,10 +580,10 @@ fn check_framebuffer(table: &BootTable, checks: &mut Checks) {
 /// Register layouts of the virtio block devices found, in bus order.
 type Disks = [Option<(u64, u64, u64)>; 4];
 
-/// The virtio network device: its register layout, the offset of its
-/// interrupt status, and its legacy interrupt line.
+/// A virtio device (network, input): its register layout, the offset of
+/// its interrupt status, and its legacy interrupt line.
 #[derive(Clone, Copy)]
-struct NetworkDevice {
+struct VirtioDevice {
     layout: (u64, u64, u64),
     isr: u16,
     line: u8,
@@ -601,7 +602,13 @@ fn virtio_isr(config: &mut PortConfig, address: jarvis_pci::Address) -> Option<u
     isr
 }
 
-fn check_devices(table: &BootTable, checks: &mut Checks) -> (Disks, Option<NetworkDevice>) {
+/// Input devices found on the bus.
+type InputDevices = [Option<VirtioDevice>; 4];
+
+fn check_devices(
+    table: &BootTable,
+    checks: &mut Checks,
+) -> (Disks, Option<VirtioDevice>, InputDevices) {
     use jarvis_pci::ConfigSpace as _;
     let (devices, _) = initial(table, boot::DEVICES);
     let (io_ports, _) = initial(table, boot::IO_PORTS);
@@ -705,15 +712,181 @@ fn check_devices(table: &BootTable, checks: &mut Checks) -> (Disks, Option<Netwo
         *slot = virtio_layout(&mut config, function.address);
     }
     let network = network.and_then(|function| {
-        Some(NetworkDevice {
+        Some(VirtioDevice {
             layout: virtio_layout(&mut config, function.address)?,
             isr: virtio_isr(&mut config, function.address)?,
             // The interrupt line register; 0xff or 0 when unassigned.
             line: config.read8(function.address, 0x3c),
         })
     });
+    let mut inputs: InputDevices = [None; 4];
+    for (slot, function) in inputs
+        .iter_mut()
+        .zip(virtio.iter().flatten().filter(|f| f.device == 0x1052))
+    {
+        *slot = (|| {
+            Some(VirtioDevice {
+                layout: virtio_layout(&mut config, function.address)?,
+                isr: virtio_isr(&mut config, function.address)?,
+                line: config.read8(function.address, 0x3c),
+            })
+        })();
+    }
     let _ = cap_delete(ports);
-    (disks, network)
+    (disks, network, inputs)
+}
+
+/// The input device files, once their drivers run, for the display server:
+/// capability handles, `u64::MAX` for none.
+static INPUTS: [core::sync::atomic::AtomicU64; 4] =
+    [const { core::sync::atomic::AtomicU64::new(u64::MAX) }; 4];
+const INPUT_DRIVER: &str = "jarvis-input";
+
+/// Starts a virtio driver (`image`) on a device and configures it: the
+/// register layout in the words, the interrupt status offset as data, the
+/// interrupt (if the device has a line) as a capability. Returns the
+/// device's file (badge 1) and the driver's answer.
+fn start_virtio_driver(
+    table: &BootTable,
+    buffer: &mut MessageBuffer,
+    image: &str,
+    budget: u64,
+    device: VirtioDevice,
+) -> Option<(File, [u64; 4])> {
+    let (devices, _) = initial(table, boot::DEVICES);
+    let (irq_control, _) = initial(table, boot::IRQ_CONTROL);
+    let (image, size) = initial(table, image);
+    let endpoint = jarvis_user::endpoint_create_watching().ok()?;
+    let file = File::from_cap(cap_derive(endpoint, Rights::SEND | Rights::GRANT, 1).ok()?);
+    let caps = [
+        Some((endpoint, Rights::SEND | Rights::RECV | Rights::GRANT)),
+        Some((devices, Rights::READ | Rights::WRITE)),
+    ];
+    let started = spawn(image, size, budget, 0, caps);
+    let _ = cap_delete(endpoint);
+    started.ok()?;
+    let irq = (device.line != 0 && device.line != 0xff)
+        .then(|| irq_create(irq_control, device.line).ok())
+        .flatten();
+    let (bar, bar_size, layout) = device.layout;
+    let length = buffer.put(&device.isr.to_le_bytes()).unwrap_or(0);
+    let reply = buffer.call(
+        file.cap(),
+        [100, bar, bar_size, layout],
+        irq.map(|irq| (irq, Rights::READ)),
+        length,
+    );
+    if let Some(irq) = irq {
+        let _ = cap_delete(irq);
+    }
+    match reply {
+        Ok(reply) if reply.words[0] == 0 => Some((file, reply.words)),
+        _ => {
+            file.close();
+            None
+        }
+    }
+}
+
+/// For trying input by hand (kernel command line `input-test`): prints
+/// every event the input devices send for ten seconds.
+fn show_input(buffer: &mut MessageBuffer, checks: &mut Checks) {
+    use jarvis_proto::file as proto;
+    use jarvis_proto::input::Event;
+    let files: [Option<CapId>; 4] = core::array::from_fn(|index| {
+        CapId::from_raw(INPUTS[index].load(core::sync::atomic::Ordering::Relaxed))
+    });
+    for file in files.iter().flatten() {
+        let _ = buffer.call(*file, [proto::SET_FLAGS, proto::NONBLOCK, 0, 0], None, 0);
+    }
+    let _ = println!(checks.console, "input-test: showing input for ten seconds");
+    let hz = system_info().tick_hz as u64;
+    let end = system_info().ticks + 10 * hz;
+    while system_info().ticks < end {
+        for (index, file) in files.iter().enumerate() {
+            let Some(file) = *file else { continue };
+            let Ok(reply) = buffer.call(file, [proto::READ, 512, 0, 0], None, 0) else {
+                continue;
+            };
+            if reply.words[0] != proto::OK {
+                continue;
+            }
+            for record in buffer.data()[..reply.length]
+                .as_chunks::<{ Event::SIZE }>()
+                .0
+            {
+                if let Some(event) = Event::from_bytes(record)
+                    && event.kind != jarvis_proto::input::EV_SYN
+                {
+                    let _ = println!(
+                        checks.console,
+                        "input-test: device {index}: type {} code {} value {}",
+                        event.kind,
+                        event.code,
+                        event.value
+                    );
+                }
+            }
+        }
+        jarvis_user::sleep_until(system_info().ticks + 1);
+    }
+    for file in files.iter().flatten() {
+        let _ = buffer.call(*file, [proto::SET_FLAGS, 0, 0, 0], None, 0);
+    }
+}
+
+/// Starts a driver for each input device and keeps their files (for the
+/// display server). Checks what they say they are.
+fn start_input(
+    table: &BootTable,
+    buffer: &mut MessageBuffer,
+    devices: &InputDevices,
+    checks: &mut Checks,
+) {
+    let mut kinds = [0u8; 4];
+    for (index, device) in devices.iter().enumerate() {
+        let Some(device) = *device else { continue };
+        let Some((file, _)) = start_virtio_driver(table, buffer, INPUT_DRIVER, 512, device) else {
+            checks.check(false, "start an input driver");
+            continue;
+        };
+        let info = buffer
+            .call(file.cap(), [jarvis_proto::input::INFO, 0, 0, 0], None, 0)
+            .ok()
+            .filter(|reply| reply.words[0] == 0)
+            .and_then(|_| jarvis_proto::input::Info::from_bytes(buffer.data()));
+        if let Some(info) = info {
+            kinds[index] = info.kind;
+            let kind = match info.kind {
+                jarvis_proto::input::KEYBOARD => "keyboard",
+                jarvis_proto::input::MOUSE => "mouse",
+                _ => "tablet",
+            };
+            let name = core::str::from_utf8(info.name()).unwrap_or("?");
+            let _ = println!(
+                checks.console,
+                "input: {name}, a {kind} (line {}), positions up to {}x{}",
+                device.line,
+                info.max_x,
+                info.max_y
+            );
+        }
+        INPUTS[index].store(file.cap().to_raw(), core::sync::atomic::Ordering::Relaxed);
+    }
+    if table
+        .command_line()
+        .split(' ')
+        .any(|word| word == "input-test")
+    {
+        show_input(buffer, checks);
+    }
+    if checking() {
+        checks.check(
+            kinds.contains(&jarvis_proto::input::KEYBOARD)
+                && kinds.contains(&jarvis_proto::input::TABLET),
+            "find a keyboard and a tablet, and start their drivers",
+        );
+    }
 }
 
 /// Starts the network server on the network device and waits a little
@@ -721,7 +894,7 @@ fn check_devices(table: &BootTable, checks: &mut Checks) -> (Disks, Option<Netwo
 fn start_network(
     table: &BootTable,
     buffer: &mut MessageBuffer,
-    device: NetworkDevice,
+    device: VirtioDevice,
     checks: &mut Checks,
 ) -> Option<File> {
     let (devices, _) = initial(table, boot::DEVICES);

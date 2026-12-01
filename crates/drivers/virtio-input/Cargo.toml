@@ -1,0 +1,16 @@
+[package]
+name = "jarvis-input"
+description = "The virtio input driver: keyboards and pointers as files of events"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "jarvis-input"
+test = false
+bench = false
+
+[dependencies]
+jarvis-user = { path = "../../lib/user", features = ["heap"] }
+jarvis-proto = { path = "../../lib/proto" }
+jarvis-virtio = { path = "../virtio" }

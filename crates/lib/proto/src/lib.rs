@@ -17,3 +17,5 @@ pub mod skill;
 pub mod net;
 
 pub mod local;
+
+pub mod input;

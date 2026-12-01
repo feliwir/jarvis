@@ -180,6 +180,12 @@ impl Transport {
         unsafe { read::<T>(self.device + offset) }
     }
 
+    /// Writes the device configuration at `offset`.
+    pub fn set_config<T: Copy>(&self, offset: u64, value: T) {
+        // SAFETY: as in `config`.
+        unsafe { write::<T>(self.device + offset, value) }
+    }
+
     /// Where the interrupt status register is mapped.
     pub fn interrupt_status_address(&self) -> u64 {
         self.isr

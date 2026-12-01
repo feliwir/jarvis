@@ -177,8 +177,9 @@ pub const PORT_IN: u64 = 24;
 pub const PORT_OUT: u64 = 25;
 /// Create the interrupt capability for one line. Arguments: interrupt
 /// control ([`Rights::READ`] and [`Rights::GRANT`]), line. Value: handle with read and grant
-/// rights. A line has at most one interrupt object at a time; it is
-/// revoked with the control capability.
+/// rights. A line may have several interrupt objects (shared PCI lines):
+/// each sees every interrupt on it, and each driver checks whether its
+/// device raised it. They are revoked with the control capability.
 pub const IRQ_CREATE: u64 = 27;
 /// Create a capability for part of a port range. Arguments: port range
 /// ([`Rights::GRANT`]), first port, number of ports. Value: handle with the

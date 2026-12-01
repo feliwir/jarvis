@@ -824,8 +824,14 @@ impl System {
                 let Some(Object::Irq(irq)) = self.objects.remove(&id.0) else {
                     unreachable!()
                 };
-                // The line is free for a new interrupt object.
-                arch::irq_mask(irq.line);
+                // Masked while nobody else listens on the line.
+                let shared = self
+                    .objects
+                    .values()
+                    .any(|object| matches!(object, Object::Irq(other) if other.line == irq.line));
+                if !shared {
+                    arch::irq_mask(irq.line);
+                }
                 if let Some(tid) = irq.waiter {
                     self.wake(tid, SysError::PeerGone as u64, [0; 6]);
                 }
@@ -1710,15 +1716,20 @@ pub fn on_irq(context: &mut Context, line: u8) {
     arch::irq_mask(line);
     with_system(|system| {
         system.sched().save(context);
-        let irq = system.objects.values_mut().find_map(|object| match object {
-            Object::Irq(irq) if irq.line == line => Some(irq),
-            _ => None,
-        });
-        if let Some(irq) = irq {
-            match irq.waiter.take() {
-                Some(tid) => system.wake(tid, OK, [0; 6]),
-                None => irq.pending = true,
+        // Everyone listening on the line hears it (lines may be shared).
+        let mut woken = alloc::vec::Vec::new();
+        for object in system.objects.values_mut() {
+            if let Object::Irq(irq) = object
+                && irq.line == line
+            {
+                match irq.waiter.take() {
+                    Some(tid) => woken.push(tid),
+                    None => irq.pending = true,
+                }
             }
+        }
+        for tid in woken {
+            system.wake(tid, OK, [0; 6]);
         }
         system.sched().resume(context, false);
     });
