@@ -4,10 +4,11 @@ use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::{apic, gdt, pic, smp};
-use crate::arch::Fault;
+use crate::arch::{Fault, USER_END};
 
 const BREAKPOINT: u64 = 3;
 const DOUBLE_FAULT: usize = 8;
+const GENERAL_PROTECTION: u64 = 13;
 const PAGE_FAULT: u64 = 14;
 /// Software interrupt user code raises to make a system call.
 /// Vector number the `syscall` entry puts in the frame. No interrupt uses
@@ -289,6 +290,19 @@ pub fn breakpoints() -> u64 {
 extern "C" fn trap_handler(frame: &mut TrapFrame) {
     let irq_base = IRQ_BASE as u64;
     match frame.vector {
+        // A `syscall` in the last bytes of user memory leaves a return
+        // address just past it. Returning there would fault in the kernel,
+        // on `iretq`; the thread gets the fault it would have got by
+        // running off the end instead.
+        SYSCALL_VECTOR if frame.is_from_user() && frame.rip >= USER_END => {
+            let fault = Fault {
+                number: GENERAL_PROTECTION,
+                error: 0,
+                address: None,
+                ip: frame.rip,
+            };
+            crate::sys::on_fault(frame, fault);
+        }
         SYSCALL_VECTOR if frame.is_from_user() => crate::sys::on_syscall(frame),
         vector if vector < irq_base && frame.is_from_user() => {
             let address = (vector == PAGE_FAULT).then(fault_address);

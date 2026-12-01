@@ -15,7 +15,7 @@ use jarvis_user::{
     CapId, Exit, Rights, SysError, call_endpoint, cap_delete, cap_derive, cap_revoke, debug_write,
     exit, futex_wait, futex_wake, irq_wait, map, memory_create, port_in, port_out, println,
     raw_syscall, recv, reply_recv, send, set_name, set_thread_pointer, spawn, syscall,
-    thread_create, thread_exit, wait, yield_now,
+    thread_create, thread_exit, unmap, wait, yield_now,
 };
 
 mod role {
@@ -34,6 +34,7 @@ mod role {
     pub const MESSENGER: u64 = 12;
     pub const BLOCKER: u64 = 13;
     pub const PIPE_CLIENT: u64 = 14;
+    pub const EDGE: u64 = 15;
 }
 
 const PAGE: u64 = 4096;
@@ -76,6 +77,7 @@ extern "C" fn _start(arg: u64, first: u64, second: u64) -> ! {
         role::MESSENGER => "messenger",
         role::BLOCKER => "blocker",
         role::PIPE_CLIENT => "pipe-client",
+        role::EDGE => "edge",
         _ => "intruder",
     };
     check(set_name(name).is_ok(), 99);
@@ -103,6 +105,7 @@ extern "C" fn _start(arg: u64, first: u64, second: u64) -> ! {
             unsafe { asm!("int 0x80") };
             exit(2)
         }
+        role::EDGE => edge(),
         _ => intruder(),
     }
     exit(0)
@@ -342,6 +345,30 @@ fn intruder() {
     exit(2)
 }
 
+/// Makes a system call from the last two bytes of user memory, so that
+/// the address to return to is the first one past it, which no processor
+/// accepts. The kernel should stop the process, not trip over the return.
+fn edge() {
+    const TOP_PAGE: u64 = 0x0000_7fff_ffff_f000;
+    const SYSCALL: [u8; 2] = [0x0f, 0x05];
+    let page = expect(memory_create(1), 1);
+    check(map(page, TOP_PAGE, MAP_WRITE).is_ok(), 2);
+    let call = TOP_PAGE + PAGE - SYSCALL.len() as u64;
+    // SAFETY: the page was just mapped writable, and the bytes fit it.
+    unsafe { (call as *mut [u8; 2]).write_volatile(SYSCALL) };
+    check(unmap(TOP_PAGE).is_ok(), 3);
+    check(map(page, TOP_PAGE, MAP_EXECUTE).is_ok(), 4);
+    // SAFETY: deliberately not; nothing may come back from this call.
+    unsafe {
+        asm!(
+            "jmp {call}",
+            call = in(reg) call,
+            in("rax") jarvis_user::syscall::YIELD,
+            options(noreturn)
+        )
+    }
+}
+
 // ---- launcher: starting and waiting for processes ----
 
 /// Holds the program image and a console. Starts copies of this program
@@ -374,6 +401,9 @@ fn launcher(image: Option<CapId>, console: Option<CapId>, image_pages: u64) {
         20,
     );
     check(wait(old_entry) == Ok(Exit::Fault(13)), 21);
+
+    let edge = expect(spawn(image, length, budget, role::EDGE, [None, None]), 22);
+    check(wait(edge) == Ok(Exit::Fault(13)), 23);
 
     // These only fit in the launcher's budget if the budgets of the
     // finished children came back.
