@@ -725,7 +725,7 @@ mod tests {
             seed % below
         };
         let mut live: std::vec::Vec<(SpaceId, CapId)> = std::vec::Vec::new();
-        for _ in 0..20_000 {
+        for _ in 0..if cfg!(miri) { 300 } else { 20_000 } {
             match random(6) {
                 0 | 1 if live.len() < 60 => {
                     let space = random(3) as SpaceId + 1;

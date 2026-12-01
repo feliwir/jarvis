@@ -159,12 +159,15 @@ mod tests {
     const ARENA: usize = 64 * 1024;
 
     #[repr(align(4096))]
-    struct Arena([u8; ARENA]);
+    struct Arena(#[allow(dead_code)] [u8; ARENA]);
 
-    fn heap() -> (Heap, Box<Arena>) {
-        let mut arena = Box::new(Arena([0; ARENA]));
+    /// A heap over memory of its own, with that memory's address. The
+    /// memory is leaked: the heap keeps pointers into it, and handing its
+    /// owner around (as a `Box`, say) would claim it back from them.
+    fn heap() -> (Heap, *mut u8) {
+        let arena = Box::into_raw(Box::new(Arena([0; ARENA]))).cast::<u8>();
         let mut heap = Heap::empty();
-        unsafe { heap.add_region(arena.0.as_mut_ptr(), ARENA) };
+        unsafe { heap.add_region(arena, ARENA) };
         (heap, arena)
     }
 
@@ -235,13 +238,13 @@ mod tests {
 
     #[test]
     fn unaligned_region_is_trimmed() {
-        let mut arena = Box::new(Arena([0; ARENA]));
+        let arena = Box::into_raw(Box::new(Arena([0; ARENA]))).cast::<u8>();
         let mut heap = Heap::empty();
-        unsafe { heap.add_region(arena.0.as_mut_ptr().add(3), 100) };
+        unsafe { heap.add_region(arena.add(3), 100) };
         // 13 bytes of padding to the grain, then 87 rounded down to 80.
         assert_eq!(heap.free_bytes(), 80);
         let p = heap.alloc(layout(80, 16));
-        assert_eq!(p as usize, arena.0.as_ptr() as usize + 16);
+        assert_eq!(p as usize, arena as usize + 16);
     }
 
     /// Random allocations and frees. Each live block is filled with its own
@@ -257,7 +260,7 @@ mod tests {
             (state % n as u64) as usize
         };
         let mut live: Vec<(*mut u8, Layout, u8)> = Vec::new();
-        for round in 0..20_000 {
+        for round in 0..if cfg!(miri) { 300 } else { 20_000 } {
             if live.is_empty() || rand(3) > 0 {
                 let l = layout(1 + rand(600), 1 << rand(8));
                 let p = heap.alloc(l);

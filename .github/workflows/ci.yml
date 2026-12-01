@@ -6,6 +6,8 @@
 #   boot  builds the whole system and boots it in QEMU, where init runs
 #         the boot checks (the same as `cargo run-x86 -- checks`)
 #   fuzz  a short run of each fuzz target
+#   miri  the tests of the kernel's portable logic under Miri, which
+#         checks the unsafe code in them against Rust's aliasing rules
 #   prove the Kani proofs of the packing of system-call arguments and of
 #         the kernel's portable logic
 name: CI
@@ -135,6 +137,22 @@ jobs:
         run: cd fuzz && cargo +nightly fuzz run cspace -- -max_total_time=120 -max_len=8192
       - name: ELF parser
         run: cd fuzz && cargo +nightly fuzz run elf -- -max_total_time=120 -max_len=4096
+
+  miri:
+    name: Unsafe code under Miri
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install a nightly toolchain with Miri
+        run: rustup toolchain install nightly --profile minimal --component miri
+      - name: The tests of the kernel's portable logic
+        # The heap's tests leave their memory behind on purpose (the heap
+        # under test holds pointers into it), which is not what this is
+        # looking for.
+        run: cargo +nightly miri test -p jarvis-kcore --lib
+        env:
+          MIRIFLAGS: -Zmiri-ignore-leaks
 
   prove:
     name: Proofs with Kani

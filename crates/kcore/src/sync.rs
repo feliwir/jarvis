@@ -91,6 +91,9 @@ mod tests {
         assert_eq!(*lock.try_lock().expect("free again"), 1);
     }
 
+    /// Fewer under Miri, which interprets every step.
+    const ROUNDS: u64 = if cfg!(miri) { 200 } else { 10_000 };
+
     #[test]
     fn excludes_concurrent_holders() {
         let counter = Arc::new(SpinLock::new(0u64));
@@ -98,7 +101,7 @@ mod tests {
             .map(|_| {
                 let counter = counter.clone();
                 thread::spawn(move || {
-                    for _ in 0..10_000 {
+                    for _ in 0..ROUNDS {
                         *counter.lock() += 1;
                     }
                 })
@@ -107,6 +110,6 @@ mod tests {
         for t in threads {
             t.join().unwrap();
         }
-        assert_eq!(*counter.lock(), 40_000);
+        assert_eq!(*counter.lock(), 4 * ROUNDS);
     }
 }
