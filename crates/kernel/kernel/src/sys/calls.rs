@@ -103,7 +103,7 @@ impl System {
             sc::IRQ_CREATE => self.irq_create(pid, args[0], args[1]),
             sc::NOTIFICATION_CREATE => self.notification_create(pid),
             sc::SIGNAL => self.signal(pid, args[0]),
-            sc::NOTIFICATION_WAIT => self.notification_wait(tid, pid, args[0]),
+            sc::NOTIFICATION_WAIT => self.notification_wait(tid, pid, args[0], args[1]),
             sc::CONSOLE_READ => self.console_read(tid, pid, args[0], args[1], args[2]),
             sc::CONSOLE_WRITE => self.console_write(pid, args[0], args[1], args[2]),
             sc::PORTS_CREATE => self.ports_create(pid, args[0], args[1], args[2]),
@@ -792,6 +792,9 @@ impl System {
         match notification.waiter.take() {
             Some(waiter) => {
                 let bits = core::mem::take(&mut notification.bits) | bits;
+                if let Some(deadline) = notification.deadline.take() {
+                    self.timed_waits.remove(&(deadline, cap.object.0));
+                }
                 self.wake(waiter, OK, [bits, 0, 0, 0, 0, 0]);
             }
             None => notification.bits |= bits,
@@ -799,7 +802,13 @@ impl System {
         DONE
     }
 
-    fn notification_wait(&mut self, tid: Tid, pid: Pid, handle: u64) -> Result<Flow, SysError> {
+    fn notification_wait(
+        &mut self,
+        tid: Tid,
+        pid: Pid,
+        handle: u64,
+        deadline: u64,
+    ) -> Result<Flow, SysError> {
         let cap = self.lookup(pid, handle, ObjectKind::Notification, Rights::RECV)?;
         let notification = self.notification(cap.object);
         if notification.bits != 0 {
@@ -808,6 +817,14 @@ impl System {
         if notification.waiter.is_some() {
             return Err(SysError::InvalidArgument);
         }
+        if deadline != 0 {
+            if deadline <= crate::time::ticks() {
+                return Err(SysError::TimedOut);
+            }
+            notification.deadline = Some(deadline);
+            self.timed_waits.insert((deadline, cap.object.0));
+        }
+        let notification = self.notification(cap.object);
         notification.waiter = Some(tid);
         self.block_on(tid, State::WaitNotification);
         Ok(Flow::Handled)

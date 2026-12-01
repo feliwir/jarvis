@@ -187,8 +187,9 @@ pub const NOTIFICATION_CREATE: u64 = 29;
 /// for an unbadged one, so a waiter can tell signallers apart.
 pub const SIGNAL: u64 = 30;
 /// Wait until any bit in a notification is set, then take all of them.
-/// Argument: notification ([`Rights::RECV`]). Value: the bits. One thread
-/// at a time may wait.
+/// Arguments: notification ([`Rights::RECV`]), and a deadline in ticks (0
+/// for none), at which the wait fails with [`SysError::TimedOut`] and the
+/// bits stay. Value: the bits. One thread at a time may wait.
 pub const NOTIFICATION_WAIT: u64 = 31;
 
 // ---- console input ----

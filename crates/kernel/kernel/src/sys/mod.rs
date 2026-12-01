@@ -334,6 +334,9 @@ struct Memory {
 struct Notification {
     bits: u64,
     waiter: Option<Tid>,
+    /// When the waiter gives up, in ticks, if it set a time. Listed in
+    /// `System::timed_waits` too.
+    deadline: Option<u64>,
     /// Who pays for its record.
     charged_to: Option<Pid>,
 }
@@ -372,6 +375,9 @@ pub struct System {
     init: Option<Pid>,
     /// Unix time at tick 0, or 0 if unknown.
     boot_time: u64,
+    /// Waits for a notification that end at a set time: the tick, and the
+    /// notification.
+    timed_waits: alloc::collections::BTreeSet<(u64, u64)>,
     /// Frames of budget in circulation: what init was given. Budgets and
     /// what is charged to them always add up to this (plus `unpaid`).
     issued: u64,
@@ -417,6 +423,7 @@ impl System {
             boot_time: arch::wall_clock().map_or(0, |now| {
                 now.saturating_sub(crate::time::ticks() / crate::time::TICK_HZ as u64)
             }),
+            timed_waits: alloc::collections::BTreeSet::new(),
             issued: 0,
             unpaid: 0,
             #[cfg(debug_assertions)]
@@ -849,6 +856,9 @@ impl System {
                     unreachable!()
                 };
                 self.refund_small(notification.charged_to);
+                if let Some(deadline) = notification.deadline {
+                    self.timed_waits.remove(&(deadline, id.0));
+                }
                 if let Some(tid) = notification.waiter {
                     self.wake(tid, SysError::PeerGone as u64, [0; 6]);
                 }
@@ -1337,11 +1347,14 @@ impl System {
             State::WaitAudit => self.audit_reader = None,
             State::WaitConsole => self.console_reader = None,
             State::WaitNotification => {
-                for object in self.objects.values_mut() {
+                for (&id, object) in self.objects.iter_mut() {
                     if let Object::Notification(notification) = object
                         && notification.waiter == Some(tid)
                     {
                         notification.waiter = None;
+                        if let Some(deadline) = notification.deadline.take() {
+                            self.timed_waits.remove(&(deadline, id));
+                        }
                     }
                 }
             }
@@ -1723,6 +1736,7 @@ pub fn on_timer(context: &mut Context) {
     }
     with_system(|system| {
         SCHEDULER.expire(crate::time::ticks());
+        system.expire_waits(crate::time::ticks());
         system.wake_audit_reader();
         system.update_info();
         system.check_progress();
@@ -1801,6 +1815,23 @@ pub fn on_fault(context: &mut Context, fault: Fault) {
 }
 
 impl System {
+    /// Ends the waits for a notification whose time has come: the waiter
+    /// learns that it timed out, and the notification keeps its bits.
+    fn expire_waits(&mut self, now: u64) {
+        while let Some(&(deadline, id)) = self.timed_waits.first()
+            && deadline <= now
+        {
+            self.timed_waits.remove(&(deadline, id));
+            let Some(Object::Notification(notification)) = self.objects.get_mut(&id) else {
+                continue;
+            };
+            notification.deadline = None;
+            if let Some(waiter) = notification.waiter.take() {
+                self.wake(waiter, SysError::TimedOut as u64, [0; 6]);
+            }
+        }
+    }
+
     /// Powers off when no thread can run and nothing but a thread could
     /// change that: every processor idles, nothing is ready, no wait has a
     /// deadline, and no thread waits for an interrupt or input. The
@@ -1811,8 +1842,9 @@ impl System {
             .threads
             .values()
             .any(|t| matches!(t.state, State::WaitIrq | State::WaitConsole));
+        let timed = !self.timed_waits.is_empty();
         let sched = self.sched();
-        if sched.all_idle() && !sched.any_deadline() && !interrupt_may_help {
+        if sched.all_idle() && !sched.any_deadline() && !timed && !interrupt_may_help {
             kprintln!("no thread can continue; shutting down");
             arch::shutdown(false)
         }

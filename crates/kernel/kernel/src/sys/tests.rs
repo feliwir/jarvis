@@ -339,6 +339,16 @@ impl Harness {
             }
             sc::FUTEX_WAKE => args = [self.address(), self.small(), 0, 0, 0, 0],
             sc::SLEEP => args[0] = ticks + self.random.below(5),
+            sc::NOTIFICATION_WAIT => {
+                args = [
+                    h,
+                    self.random.pick(&[0, 1, ticks + 1, ticks + 3]),
+                    0,
+                    0,
+                    0,
+                    0,
+                ];
+            }
             sc::DEBUG_WRITE | sc::CONSOLE_WRITE | sc::CONSOLE_READ => {
                 args = [h, self.address(), self.small(), 0, 0, 0];
             }
@@ -465,6 +475,7 @@ impl Harness {
         if self.random.one_in(60) {
             crate::time::tick();
             SCHEDULER.expire(crate::time::ticks());
+            system.expire_waits(crate::time::ticks());
             return;
         }
         // A process other than init touches memory it should not, or

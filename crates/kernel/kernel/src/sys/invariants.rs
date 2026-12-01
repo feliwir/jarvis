@@ -51,6 +51,7 @@ impl System {
         self.check_memory();
         self.check_objects();
         self.check_waits();
+        self.check_timed_waits();
     }
 
     /// Budgets are conserved: what processes may still spend and what is
@@ -265,6 +266,28 @@ impl System {
                 | Object::DeviceAuthority => {}
             }
         }
+    }
+
+    /// The waits that end at a set time are exactly those listed to be
+    /// ended then.
+    fn check_timed_waits(&self) {
+        let mut timed = alloc::collections::BTreeSet::new();
+        for (&id, object) in &self.objects {
+            if let Object::Notification(notification) = object
+                && let Some(deadline) = notification.deadline
+            {
+                rule!(
+                    notification.waiter.is_some(),
+                    "notification {id} has a deadline but nobody waiting"
+                );
+                timed.insert((deadline, id));
+            }
+        }
+        rule!(
+            timed == self.timed_waits,
+            "the list of timed waits is {:?}, but the notifications say {timed:?}",
+            self.timed_waits
+        );
     }
 
     /// Every waiting thread is where what it waits for will find it,

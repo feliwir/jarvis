@@ -571,9 +571,16 @@ pub fn signal(notification: CapId) -> Result<(), SysError> {
 
 /// Waits for any bit and takes them all.
 pub fn notification_wait(notification: CapId) -> Result<u64, SysError> {
+    notification_wait_until(notification, 0)
+}
+
+/// As [`notification_wait`], until the tick count reaches `deadline` at
+/// most (0: for good): then it fails with [`SysError::TimedOut`], and
+/// bits set later are there for the next wait.
+pub fn notification_wait_until(notification: CapId, deadline: u64) -> Result<u64, SysError> {
     call(
         syscall::NOTIFICATION_WAIT,
-        [notification.to_raw(), 0, 0, 0, 0, 0],
+        [notification.to_raw(), deadline, 0, 0, 0, 0],
     )
     .map(|v| v[0])
 }

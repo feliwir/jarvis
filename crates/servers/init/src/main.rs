@@ -1260,6 +1260,23 @@ fn check_notifications(image: CapId, image_size: u64, checks: &mut Checks) {
         "a wait wakes when another process signals",
     );
     checks.check(wait(signaller) == Ok(Exit::Code(0)), "the signaller exited");
+
+    // A wait with a deadline gives up when nobody signals, and what is
+    // signalled afterwards is there for the next wait.
+    let before = system_info().ticks;
+    checks.check(
+        jarvis_user::notification_wait_until(notification, before + 3) == Err(SysError::TimedOut),
+        "a wait with a deadline times out",
+    );
+    checks.check(
+        system_info().ticks >= before + 3,
+        "and not before its deadline",
+    );
+    checks.check(
+        signal(second).is_ok()
+            && jarvis_user::notification_wait_until(notification, before + 1000) == Ok(1 << 5),
+        "a signal after a timed-out wait is not lost",
+    );
 }
 
 /// Where init maps the pipe's memory.

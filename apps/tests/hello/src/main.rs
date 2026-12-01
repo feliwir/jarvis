@@ -235,6 +235,13 @@ fn main() {
             revents: 0,
         };
         check(libc::poll(&mut entry, 1, 0) == 0, "poll: an empty pipe is not ready");
+        let started = Instant::now();
+        let timed_out = libc::poll(&mut entry, 1, 100) == 0;
+        let waited = started.elapsed();
+        check(
+            timed_out && waited >= Duration::from_millis(90) && waited < Duration::from_millis(500),
+            "poll: a timeout ends the wait",
+        );
         let late = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
             libc::write(writer, b"x".as_ptr().cast(), 1);
