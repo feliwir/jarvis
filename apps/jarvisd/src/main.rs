@@ -180,6 +180,71 @@ fn tool_calls(reply: &str) -> Vec<Value> {
     calls
 }
 
+/// Passes on a reply's text while the model writes it, without its tool
+/// calls: text from a `<tool_call>` on is held back, and so is a `<` that
+/// may start one, until it is clear that it does not.
+struct Stream<'a> {
+    out: &'a mut dyn FnMut(&[u8]),
+    /// The reply so far, and how much of it was passed on.
+    round: String,
+    sent: usize,
+    /// A tool call began: nothing more of this reply is passed on.
+    stopped: bool,
+}
+
+const TOOL_CALL: &str = "<tool_call>";
+
+impl Stream<'_> {
+    fn text(&mut self, piece: &str) {
+        self.round.push_str(piece);
+        if self.stopped {
+            return;
+        }
+        let end = match self.round.find(TOOL_CALL) {
+            Some(start) => {
+                self.stopped = true;
+                start
+            }
+            None => match self.round.rfind('<') {
+                Some(start) if TOOL_CALL.starts_with(&self.round[start..]) => start,
+                _ => self.round.len(),
+            },
+        };
+        self.send_to(end);
+    }
+
+    /// Passes on the reply up to `end`, leaving out leading white space.
+    fn send_to(&mut self, end: usize) {
+        let leading = self.round.len() - self.round.trim_start().len();
+        let start = self.sent.max(leading);
+        if start < end {
+            (self.out)(&self.round.as_bytes()[start..end]);
+            self.sent = end;
+        }
+    }
+
+    /// The reply is complete. Without tool calls it is the answer, and
+    /// whatever was held back goes out; with them, a line ends what was
+    /// passed on.
+    fn end_round(&mut self, calls: bool) {
+        if !calls {
+            let end = self.round.trim_end().len();
+            self.send_to(end);
+        } else if self.sent > 0 {
+            (self.out)(b"\n");
+        }
+        self.round.clear();
+        self.sent = 0;
+        self.stopped = false;
+    }
+
+    fn trace(&mut self, line: &str) {
+        let mut bytes = vec![assistant::TRACE_MARK];
+        bytes.extend_from_slice(line.as_bytes());
+        (self.out)(&bytes);
+    }
+}
+
 impl Daemon {
     fn instructions() -> String {
         std::fs::read_to_string(INSTRUCTIONS_FILE).unwrap_or_else(|_| INSTRUCTIONS.to_string())
@@ -268,8 +333,20 @@ impl Daemon {
     }
 
     /// Answers a question in conversation `id`; returns the trace of tool
-    /// calls and the answer.
-    fn ask(&mut self, id: u64, question: &str) -> Result<(String, String), String> {
+    /// calls and the answer. Both also go to `out` as they are made, in
+    /// the form of a streamed answer (see `assistant::ASK`).
+    fn ask(
+        &mut self,
+        id: u64,
+        question: &str,
+        out: &mut dyn FnMut(&[u8]),
+    ) -> Result<(String, String), String> {
+        let mut stream = Stream {
+            out,
+            round: String::new(),
+            sent: 0,
+            stopped: false,
+        };
         self.model()?;
         let started = std::time::Instant::now();
         let mut conversation = self.conversation(id)?;
@@ -285,9 +362,11 @@ impl Daemon {
         )?;
         let mut answer = String::new();
         for round in 0..=MAX_ROUNDS {
-            let (reply, report) = self
-                .loaded()
-                .reply(&mut conversation, &self.sampling, |_| {})?;
+            let (reply, report) =
+                self.loaded()
+                    .reply(&mut conversation, &self.sampling, |piece| {
+                        stream.text(piece)
+                    })?;
             timing.push_str(&format!(
                 "; round {}: {} new tokens read in {:.2} s, {} written in {:.2} s",
                 round + 1,
@@ -297,6 +376,7 @@ impl Daemon {
                 (report.time - report.prompt_time).as_secs_f64()
             ));
             let calls = tool_calls(&reply);
+            stream.end_round(!calls.is_empty() && round < MAX_ROUNDS);
             if calls.is_empty() || round == MAX_ROUNDS {
                 answer = reply;
                 break;
@@ -304,13 +384,15 @@ impl Daemon {
             let mut results = String::new();
             let tools_started = std::time::Instant::now();
             for call in &calls {
-                trace.push_str(&format!(
+                let line = format!(
                     "{} {}\n",
                     call["name"].as_str().unwrap_or("?"),
                     call.get("arguments")
                         .map(Value::to_string)
                         .unwrap_or_default()
-                ));
+                );
+                stream.trace(&line);
+                trace.push_str(&line);
                 results.push_str(&format!(
                     "<tool_response>\n{}\n</tool_response>\n",
                     self.invoke(call)
@@ -458,7 +540,19 @@ fn main() {
             assistant::REGISTER => (assistant::DENIED, String::new()),
             assistant::ASK => match String::from_utf8(message.data) {
                 Ok(question) if !question.trim().is_empty() => {
-                    match daemon.ask(conversation, question.trim()) {
+                    // With a file to stream to, the answer also goes there
+                    // as it is made; once the asker stops reading, no more.
+                    let mut open = message.cap.is_some();
+                    let mut out = |bytes: &[u8]| {
+                        if let Some(file) = message.cap.filter(|_| open) {
+                            open = jarvis_native::write_file(file, bytes).is_ok();
+                        }
+                    };
+                    let answered = daemon.ask(conversation, question.trim(), &mut out);
+                    if let Some(file) = message.cap {
+                        jarvis_native::cap_delete(file);
+                    }
+                    match answered {
                         Ok((trace, answer)) => {
                             trace_length = trace.len();
                             (assistant::OK, trace + &answer)
@@ -466,7 +560,12 @@ fn main() {
                         Err(error) => (assistant::FAILED, error),
                     }
                 }
-                _ => (assistant::BAD_REQUEST, String::new()),
+                _ => {
+                    if let Some(file) = message.cap {
+                        jarvis_native::cap_delete(file);
+                    }
+                    (assistant::BAD_REQUEST, String::new())
+                }
             },
             _ => (assistant::BAD_REQUEST, String::new()),
         };

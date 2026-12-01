@@ -7,7 +7,8 @@
 //!
 //! A conversation belongs to the shell `jarvis` runs in (its parent
 //! process), so follow-up questions from the same shell continue it. The
-//! tools the assistant used are listed before its answer. It reaches the
+//! tools the assistant used are listed, dimmed, as it calls them, and the
+//! answer is printed as the model writes it. It reaches the
 //! daemon through the capability it inherited (slot `SLOT_ASSISTANT`);
 //! programs started without one cannot ask.
 
@@ -51,6 +52,109 @@ fn show(trace: &str, answer: &str) {
     println!("{}", answer.trim_end());
 }
 
+/// Asks `question` and prints the answer while the daemon makes it: the
+/// daemon writes it into a pipe while this thread's call waits in
+/// another thread (see `assistant::ASK`).
+fn ask_streaming(daemon: jarvis_native::CapId, question: &str) -> Result<(), String> {
+    let mut ends = [0; 2];
+    // SAFETY: `ends` has room for both descriptors.
+    if unsafe { libc::pipe(ends.as_mut_ptr()) } != 0 {
+        return call(daemon, assistant::ASK, question).map(|(trace, answer)| show(&trace, &answer));
+    }
+    let [reader, writer] = ends;
+    let Some(file) = jarvis_native::fd_cap(writer) else {
+        // SAFETY: both are ours.
+        unsafe { libc::close(reader) };
+        unsafe { libc::close(writer) };
+        return call(daemon, assistant::ASK, question).map(|(trace, answer)| show(&trace, &answer));
+    };
+    let conversation = std::os::unix::process::parent_id() as u64;
+    let question = question.to_owned();
+    let asking = std::thread::spawn(move || {
+        let reply = jarvis_native::call_endpoint_passing(
+            daemon,
+            [assistant::ASK, conversation, 0, 0],
+            question.as_bytes(),
+            file,
+        );
+        // The daemon let go of its copy; with this one gone too, the
+        // reader sees the end.
+        // SAFETY: the descriptor is this thread's to close now.
+        unsafe { libc::close(writer) };
+        reply
+    });
+    let mut printed = Printer::default();
+    let mut chunk = [0u8; 512];
+    loop {
+        // SAFETY: reads into `chunk`.
+        let n = unsafe { libc::read(reader, chunk.as_mut_ptr().cast(), chunk.len()) };
+        if n <= 0 {
+            break;
+        }
+        printed.take(&chunk[..n as usize]);
+    }
+    // SAFETY: ours.
+    unsafe { libc::close(reader) };
+    printed.finish();
+    let reply = asking
+        .join()
+        .map_err(|_| "the question was lost".to_string())?
+        .map_err(|error| format!("the assistant is not answering ({error:?})"))?;
+    match reply.words[0] {
+        assistant::OK => Ok(()),
+        assistant::BAD_REQUEST => Err("the assistant did not understand the request".into()),
+        _ => Err(format!(
+            "the assistant failed: {}",
+            String::from_utf8_lossy(&reply.data)
+        )),
+    }
+}
+
+/// Prints a streamed answer: tool lines dimmed on standard error, the
+/// answer's text on standard output as it comes.
+#[derive(Default)]
+struct Printer {
+    /// In a tool line, collected until its end.
+    tool: Option<Vec<u8>>,
+    /// Text of the answer printed, and whether it ended a line.
+    text: bool,
+    at_line_start: bool,
+}
+
+impl Printer {
+    fn take(&mut self, bytes: &[u8]) {
+        let mut out = std::io::stdout().lock();
+        let mut text = Vec::new();
+        for &byte in bytes {
+            match &mut self.tool {
+                Some(line) if byte == b'\n' => {
+                    let _ = out.write_all(&text);
+                    let _ = out.flush();
+                    text.clear();
+                    eprintln!("\x1b[2m· {}\x1b[0m", String::from_utf8_lossy(line));
+                    self.tool = None;
+                }
+                Some(line) => line.push(byte),
+                None if byte == assistant::TRACE_MARK => self.tool = Some(Vec::new()),
+                None => {
+                    text.push(byte);
+                    self.text = true;
+                    self.at_line_start = byte == b'\n';
+                }
+            }
+        }
+        let _ = out.write_all(&text);
+        let _ = out.flush();
+    }
+
+    /// Ends the answer's last line.
+    fn finish(&mut self) {
+        if self.text && !self.at_line_start {
+            println!();
+        }
+    }
+}
+
 fn main() {
     let Some(daemon) = jarvis_native::slot(SLOT_ASSISTANT) else {
         eprintln!(
@@ -67,7 +171,11 @@ fn main() {
             .map(|_| (String::new(), "Starting a new conversation.".into())),
         Some(_) => {
             note_loading(daemon);
-            call(daemon, assistant::ASK, &args.join(" "))
+            if let Err(message) = ask_streaming(daemon, &args.join(" ")) {
+                eprintln!("jarvis: {message}");
+                std::process::exit(1);
+            }
+            std::process::exit(0)
         }
         None => {
             let interactive = std::io::stdin().is_terminal();
@@ -83,9 +191,8 @@ fn main() {
                     Ok(_) if line.trim().is_empty() => continue,
                     Ok(_) => {
                         note_loading(daemon);
-                        match call(daemon, assistant::ASK, line.trim()) {
-                            Ok((trace, answer)) => show(&trace, &answer),
-                            Err(message) => eprintln!("jarvis: {message}"),
+                        if let Err(message) = ask_streaming(daemon, line.trim()) {
+                            eprintln!("jarvis: {message}");
                         }
                     }
                 }

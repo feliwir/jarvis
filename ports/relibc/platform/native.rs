@@ -25,6 +25,14 @@ pub extern "C" fn jarvis_slot(slot: u64) -> u64 {
     .unwrap_or(NO_CAP)
 }
 
+/// The handle of the capability behind file descriptor `fd`, or
+/// `u64::MAX`. It stays the descriptor's: closing the descriptor deletes
+/// it.
+#[unsafe(no_mangle)]
+pub extern "C" fn jarvis_fd_cap(fd: core::ffi::c_int) -> u64 {
+    super::fd::cap(fd).map_or(NO_CAP, |cap| cap.to_raw())
+}
+
 /// The process's capability to the process manager, or `u64::MAX`.
 #[unsafe(no_mangle)]
 pub extern "C" fn jarvis_manager() -> u64 {

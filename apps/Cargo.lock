@@ -643,6 +643,7 @@ version = "0.0.1"
 dependencies = [
  "jarvis-native",
  "jarvis-proto",
+ "libc",
 ]
 
 [[package]]

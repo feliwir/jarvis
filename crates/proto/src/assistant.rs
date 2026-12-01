@@ -11,7 +11,14 @@
 /// `[conversation]`, data: a question → `[OK, trace length]`, data: the
 /// tools the assistant used, one per line (trace length bytes), then the
 /// answer.
+///
+/// With a capability, a file to write to (the write end of a pipe), the
+/// daemon also writes the answer there while it is made: each tool it
+/// calls as a line starting with [`TRACE_MARK`], and the answer's text as
+/// it comes. It lets go of the file before it replies.
 pub const ASK: u64 = 1;
+/// Starts a line of a tool call in a streamed answer (see [`ASK`]).
+pub const TRACE_MARK: u8 = 0x1e;
 /// → data: what the daemon knows about itself and its skills.
 pub const STATUS: u64 = 2;
 /// `[conversation]`: forget the conversation.

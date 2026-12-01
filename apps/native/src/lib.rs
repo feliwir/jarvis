@@ -13,6 +13,7 @@ pub use jarvis_proto::process::{SLOT_ASSISTANT, SLOT_AUDIT, SLOT_SERVE};
 unsafe extern "C" {
     fn jarvis_slot(slot: u64) -> u64;
     fn jarvis_manager() -> u64;
+    fn jarvis_fd_cap(fd: i32) -> u64;
     fn jarvis_message_buffer() -> *mut u8;
     fn jarvis_syscall(number: u64, args: *const u64, values: *mut u64) -> u64;
 }
@@ -21,6 +22,12 @@ unsafe extern "C" {
 pub fn slot(slot: u64) -> Option<CapId> {
     // SAFETY: a plain lookup in the C library.
     CapId::from_raw(unsafe { jarvis_slot(slot) })
+}
+
+/// The capability behind file descriptor `fd`; it stays the descriptor's.
+pub fn fd_cap(fd: i32) -> Option<CapId> {
+    // SAFETY: a plain lookup in the C library.
+    CapId::from_raw(unsafe { jarvis_fd_cap(fd) })
 }
 
 /// The program's capability to the process manager.
@@ -84,6 +91,39 @@ pub fn call_endpoint(endpoint: CapId, words: [u64; 4], data: &[u8]) -> Result<Me
     let info = describe(data)?;
     let [a, b, c, d] = words;
     call(syscall::CALL, [endpoint.to_raw(), a, b, c, d, info]).and_then(received)
+}
+
+/// Calls `endpoint` with `words` and `data`, passing `cap` along (with
+/// send and grant rights; the caller keeps its own).
+pub fn call_endpoint_passing(
+    endpoint: CapId,
+    words: [u64; 4],
+    data: &[u8],
+    cap: CapId,
+) -> Result<Message, SysError> {
+    let length = data.len().min(MESSAGE_DATA_MAX);
+    buffer()?[..length].copy_from_slice(&data[..length]);
+    let transfer = Some((cap, Rights::SEND | Rights::GRANT));
+    let info = syscall::pack_message(transfer, length).ok_or(SysError::InvalidArgument)?;
+    let [a, b, c, d] = words;
+    call(syscall::CALL, [endpoint.to_raw(), a, b, c, d, info]).and_then(received)
+}
+
+/// Writes all of `data` to the file `cap` (a pipe, say) through the file
+/// protocol. Fails if the file does.
+pub fn write_file(cap: CapId, data: &[u8]) -> Result<(), SysError> {
+    for chunk in data.chunks(jarvis_proto::file::IO_MAX) {
+        let reply = call_endpoint(cap, [jarvis_proto::file::WRITE, 0, 0, 0], chunk)?;
+        if reply.words[0] != jarvis_proto::file::OK {
+            return Err(SysError::InvalidArgument);
+        }
+    }
+    Ok(())
+}
+
+/// Deletes the program's capability `cap`.
+pub fn cap_delete(cap: CapId) {
+    let _ = call(syscall::CAP_DELETE, [cap.to_raw(), 0, 0, 0, 0, 0]);
 }
 
 /// Waits for a message on `endpoint`.
