@@ -267,6 +267,7 @@ extern "C" fn _start() -> ! {
     smp::init_boot_cpu();
     trap::init();
     syscall::init();
+    mmu::set_memory_types();
     pic::init();
     let vectors = fpu::init();
     let protections = harden();
@@ -295,6 +296,7 @@ extern "C" fn _start() -> ! {
         modules: [("", &[]); BootInfo::MAX_MODULES],
         module_count: 0,
         command_line: limine::command_line(),
+        framebuffer: limine::framebuffer(direct_map_offset).unwrap_or_default(),
     };
     for module in limine::modules() {
         let Some(slot) = boot.modules.get_mut(boot.module_count) else {

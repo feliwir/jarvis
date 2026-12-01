@@ -356,6 +356,9 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
     }
     let (block_layout, network_device) = check_devices(table, checks);
     if checking() {
+        check_framebuffer(table, checks);
+    }
+    if checking() {
         check_notifications(image, image_size, checks);
         check_pipe(image, image_size, checks);
     }
@@ -494,6 +497,85 @@ fn virtio_layout(config: &mut PortConfig, address: jarvis_pci::Address) -> Optio
     Some((base, size, layout))
 }
 
+/// Where init maps the framebuffer for its check.
+const FRAMEBUFFER_WINDOW: u64 = 0x0000_0050_0000_0000;
+
+/// The screen the firmware set up: init maps it (write-combining), fills
+/// it, reads a pixel back, and times a full-screen fill uncached against
+/// write-combining.
+fn check_framebuffer(table: &BootTable, checks: &mut Checks) {
+    use jarvis_user::syscall::{MAP_WRITE, MAP_WRITE_COMBINE};
+    let Some(screen) = table.framebuffer() else {
+        checks.check(false, "the firmware set up a framebuffer");
+        return;
+    };
+    let _ = println!(
+        checks.console,
+        "framebuffer: {}x{}, {} bits per pixel, pitch {}, at {:#x}",
+        screen.width,
+        screen.height,
+        screen.bits_per_pixel,
+        screen.pitch,
+        screen.address
+    );
+    checks.check(
+        screen.bits_per_pixel == 32,
+        "the framebuffer has 32-bit pixels",
+    );
+    let (devices, _) = initial(table, boot::DEVICES);
+    let offset = screen.address % PAGE;
+    let pages = (offset + screen.size()).div_ceil(PAGE);
+    let Ok(memory) = jarvis_user::device_memory(devices, screen.address - offset, pages) else {
+        checks.check(false, "map the framebuffer as device memory");
+        return;
+    };
+    let pixels = (screen.pitch / 4) as usize * screen.height as usize;
+    let colour = |r: u32, g: u32, b: u32| {
+        (r << screen.red_shift) | (g << screen.green_shift) | (b << screen.blue_shift)
+    };
+    // A full screen of one colour; ticks it took.
+    let fill = |value: u32| {
+        let start = system_info().ticks;
+        // SAFETY: mapped just before, writable, `pixels` pixels long.
+        let screen = unsafe {
+            core::slice::from_raw_parts_mut((FRAMEBUFFER_WINDOW + offset) as *mut u32, pixels)
+        };
+        for _ in 0..4 {
+            for pixel in screen.iter_mut() {
+                // SAFETY: a pixel of the mapped framebuffer.
+                unsafe { (pixel as *mut u32).write_volatile(value) };
+            }
+        }
+        system_info().ticks - start
+    };
+    let mut timings = [0u64; 2];
+    let mut ok = true;
+    for (index, flags) in [MAP_WRITE, MAP_WRITE | MAP_WRITE_COMBINE]
+        .into_iter()
+        .enumerate()
+    {
+        if map(memory, FRAMEBUFFER_WINDOW, flags).is_err() {
+            ok = false;
+            break;
+        }
+        // Zinc 950, the desktop's background, then read back.
+        timings[index] = fill(colour(0x09, 0x09, 0x0b));
+        // SAFETY: as in `fill`.
+        let back = unsafe { ((FRAMEBUFFER_WINDOW + offset) as *const u32).read_volatile() };
+        ok &= back == colour(0x09, 0x09, 0x0b);
+        let _ = unmap(FRAMEBUFFER_WINDOW);
+    }
+    let _ = cap_delete(memory);
+    checks.check(ok, "draw on the framebuffer, uncached and write-combining");
+    let hz = system_info().tick_hz.max(1) as u64;
+    let _ = println!(
+        checks.console,
+        "framebuffer: 4 full-screen fills take {} ms uncached, {} ms write-combining",
+        timings[0] * 1000 / hz,
+        timings[1] * 1000 / hz
+    );
+}
+
 /// Register layouts of the virtio block devices found, in bus order.
 type Disks = [Option<(u64, u64, u64)>; 4];
 
@@ -525,7 +607,7 @@ fn check_devices(table: &BootTable, checks: &mut Checks) -> (Disks, Option<Netwo
     let (io_ports, _) = initial(table, boot::IO_PORTS);
     let ports = require(ports_create(io_ports, 0xcf8, 8), 190);
     let mut config = PortConfig { ports };
-    let mut virtio = [None; 4];
+    let mut virtio = [None; 8];
     let mut count = 0;
     jarvis_pci::enumerate(&mut config, |_, function| {
         count += 1;

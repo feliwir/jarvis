@@ -6,6 +6,8 @@
 #                              without the checks
 #   cargo run-x86 -- checks    only run the checks
 #   cargo run-x86 -- checks shell   the checks, then the shell
+#   cargo run-x86 -- desktop   like shell, in a QEMU window with the
+#                              graphical desktop
 # Arguments after the kernel become the kernel command line, which init
 # reads.
 #
@@ -210,6 +212,14 @@ cpus=${JARVIS_CPUS:-$cpus}
 # certificate (tools/test-tls). No network beyond the machine is needed.
 CHECK_HOST=10.0.2.100
 
+# The screen: virtio-vga, which the firmware sets up as a plain
+# framebuffer (a virtio-gpu-pci device would give it none). Shown in a
+# window only for the desktop; otherwise it is there, unseen.
+display=(-display none)
+case " $command_line " in
+    *" desktop "*) display=(-display gtk,zoom-to-fit=off) ;;
+esac
+
 echo "run-x86: booting; the checks take a little while before the shell appears" >&2
 "$qemu" \
     -machine q35 "${accel[@]}" -smp "$cpus" -m "${JARVIS_MEMORY:-8G}" \
@@ -222,7 +232,9 @@ echo "run-x86: booting; the checks take a little while before the shell appears"
     -device virtio-blk-pci,drive=scratch,disable-legacy=on \
     -netdev "user,id=net,guestfwd=tcp:$CHECK_HOST:7-cmd:cat,guestfwd=tcp:$CHECK_HOST:443-cmd:python3 $root/tools/test-tls/server.py" \
     -device virtio-net-pci,netdev=net,disable-legacy=on \
-    -display none -serial stdio -no-reboot \
+    -vga none -device virtio-vga \
+    -device virtio-keyboard-pci -device virtio-tablet-pci \
+    "${display[@]}" -serial stdio -no-reboot \
     ${QEMU_ARGS:-} || status=$?
 
 # The kernel reports through isa-debug-exit: 33 means success.

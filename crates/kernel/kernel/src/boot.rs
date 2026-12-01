@@ -87,7 +87,7 @@ pub fn run(boot: &BootInfo) -> ! {
     let free = mm::free_frames() as u64;
     let budget = free.saturating_sub(KERNEL_RESERVE + free / KERNEL_RESERVE_SHARE);
     let started = crate::sys::boot(&mut system, |system| {
-        system.start_init(image, &caps, budget, boot.command_line)
+        system.start_init(image, &caps, budget, boot.command_line, boot.framebuffer)
     });
     if let Err(error) = started {
         panic!("starting {INIT}: {error:?}");

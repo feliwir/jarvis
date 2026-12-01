@@ -65,6 +65,40 @@ impl BootEntry {
     }
 }
 
+/// The screen the firmware set up, as the bootloader reports it: a linear
+/// framebuffer in device memory. Init maps it with the device authority
+/// (`device_memory`, the range is accepted as a device's) and hands it to
+/// the display server. All zero when there is none.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Framebuffer {
+    /// Physical address of the first pixel; 0 for no framebuffer.
+    pub address: u64,
+    pub width: u32,
+    pub height: u32,
+    /// Bytes from one line to the next.
+    pub pitch: u32,
+    pub bits_per_pixel: u16,
+    /// Size and position, in bits, of each colour's field in a pixel.
+    pub red_size: u8,
+    pub red_shift: u8,
+    pub green_size: u8,
+    pub green_shift: u8,
+    pub blue_size: u8,
+    pub blue_shift: u8,
+}
+
+impl Framebuffer {
+    pub fn is_present(&self) -> bool {
+        self.address != 0 && self.width != 0 && self.height != 0
+    }
+
+    /// Bytes it spans: whole lines.
+    pub fn size(&self) -> u64 {
+        self.pitch as u64 * self.height as u64
+    }
+}
+
 /// Longest kernel command line passed on to init.
 pub const COMMAND_LINE_MAX: usize = 256;
 
@@ -76,6 +110,8 @@ pub struct BootTable {
     /// [`COMMAND_LINE_MAX`] bytes.
     pub command_line: [u8; COMMAND_LINE_MAX],
     pub command_line_len: u64,
+    /// The screen, if the firmware set one up.
+    pub framebuffer: Framebuffer,
 }
 
 impl BootTable {
@@ -83,6 +119,11 @@ impl BootTable {
     pub fn command_line(&self) -> &str {
         let len = (self.command_line_len as usize).min(COMMAND_LINE_MAX);
         core::str::from_utf8(&self.command_line[..len]).unwrap_or("")
+    }
+
+    /// The framebuffer, if there is one.
+    pub fn framebuffer(&self) -> Option<Framebuffer> {
+        self.framebuffer.is_present().then_some(self.framebuffer)
     }
 
     pub fn entries(&self) -> &[BootEntry] {

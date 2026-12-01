@@ -75,6 +75,8 @@ pub struct BootInfo {
     pub module_count: usize,
     /// The kernel command line from the boot configuration.
     pub command_line: &'static str,
+    /// The screen the firmware set up, if any.
+    pub framebuffer: jarvis_abi::boot::Framebuffer,
 }
 
 impl BootInfo {
@@ -101,6 +103,8 @@ pub struct MapFlags {
     pub user: bool,
     /// Device registers: uncached, and never used as a system-call buffer.
     pub device: bool,
+    /// With `device`: write-combining rather than uncached (framebuffers).
+    pub write_combining: bool,
 }
 
 impl MapFlags {
@@ -109,6 +113,7 @@ impl MapFlags {
         executable: false,
         user: false,
         device: false,
+        write_combining: false,
     };
 }
 

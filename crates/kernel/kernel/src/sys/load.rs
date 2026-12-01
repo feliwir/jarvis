@@ -39,6 +39,7 @@ impl System {
         caps: &[InitialCap],
         budget: u64,
         command_line: &str,
+        framebuffer: boot::Framebuffer,
     ) -> Result<Pid, SysError> {
         let pid = self.create_process(Name::new("init"), None, budget)?;
         let result = (|| {
@@ -48,6 +49,7 @@ impl System {
                 entries: [BootEntry::EMPTY; boot::MAX_ENTRIES],
                 command_line: [0; boot::COMMAND_LINE_MAX],
                 command_line_len: 0,
+                framebuffer,
             };
             let mut len = command_line.len().min(boot::COMMAND_LINE_MAX);
             while !command_line.is_char_boundary(len) {
@@ -72,6 +74,7 @@ impl System {
                 executable: false,
                 user: true,
                 device: false,
+                write_combining: false,
             };
             self.map(pid, page, boot::TABLE_ADDRESS, flags, None)
                 .inspect_err(|_| self.collect(page))?;
@@ -101,6 +104,7 @@ impl System {
             executable: false,
             user: true,
             device: false,
+            write_combining: false,
         };
         // The process pays for its page tables, the first of them here:
         // the root, and those for the information page.
@@ -196,6 +200,7 @@ impl System {
             executable: false,
             user: true,
             device: false,
+            write_combining: false,
         };
         self.map(pid, stack, STACK_BOTTOM, flags, None)
             .inspect_err(|_| self.collect(stack))?;
@@ -239,6 +244,7 @@ impl System {
             executable: segment.executable,
             user: true,
             device: false,
+            write_combining: false,
         };
         self.map(pid, object, first, flags, None)
             .inspect_err(|_| self.collect(object))

@@ -113,6 +113,34 @@ pub struct Multiprocessor {
     pub cpus: &'static [&'static MpInfo],
 }
 
+/// One screen, as the bootloader describes it.
+#[repr(C)]
+struct LimineFramebuffer {
+    /// In the direct map.
+    address: u64,
+    width: u64,
+    height: u64,
+    pitch: u64,
+    bpp: u16,
+    memory_model: u8,
+    red_mask_size: u8,
+    red_mask_shift: u8,
+    green_mask_size: u8,
+    green_mask_shift: u8,
+    blue_mask_size: u8,
+    blue_mask_shift: u8,
+}
+
+#[repr(C)]
+struct FramebufferResponse {
+    revision: u64,
+    count: u64,
+    framebuffers: *const *const LimineFramebuffer,
+}
+
+/// The only memory model the protocol defines: RGB pixels.
+const MEMORY_MODEL_RGB: u8 = 1;
+
 /// Layout shared by every request; only the response type differs.
 #[repr(C)]
 struct Request<Response> {
@@ -158,6 +186,7 @@ struct Requests {
     stack_size: StackSizeRequest,
     executable_file: Request<ExecutableFileResponse>,
     multiprocessor: MpRequest,
+    framebuffer: Request<FramebufferResponse>,
     end_marker: [u64; 2],
 }
 
@@ -205,6 +234,7 @@ static REQUESTS: BootloaderWritten = BootloaderWritten(UnsafeCell::new(Requests 
         response: null_mut(),
         flags: MP_X2APIC,
     },
+    framebuffer: Request::new([0x9d5827dcd881dd75, 0xa3148604f6fab11b]),
     end_marker: [0xadc0e0531bb10d03, 0x9572709f31764c62],
 }));
 
@@ -268,6 +298,39 @@ pub fn command_line() -> &'static str {
                 .unwrap_or(""),
             _ => "",
         }
+    }
+}
+
+/// The first screen the firmware set up, with its physical address (the
+/// bootloader gives it in the direct map, at `direct_map_offset` + the
+/// physical address).
+pub fn framebuffer(direct_map_offset: u64) -> Option<jarvis_abi::boot::Framebuffer> {
+    // SAFETY: as in `memory_map`; the response lives in bootloader memory
+    // the kernel does not reuse.
+    unsafe {
+        let response = (&raw const (*REQUESTS.0.get()).framebuffer.response)
+            .read_volatile()
+            .as_ref()?;
+        if response.count == 0 || response.framebuffers.is_null() {
+            return None;
+        }
+        let screen = (*response.framebuffers).as_ref()?;
+        if screen.memory_model != MEMORY_MODEL_RGB {
+            return None;
+        }
+        Some(jarvis_abi::boot::Framebuffer {
+            address: screen.address.checked_sub(direct_map_offset)?,
+            width: screen.width as u32,
+            height: screen.height as u32,
+            pitch: screen.pitch as u32,
+            bits_per_pixel: screen.bpp,
+            red_size: screen.red_mask_size,
+            red_shift: screen.red_mask_shift,
+            green_size: screen.green_mask_size,
+            green_shift: screen.green_mask_shift,
+            blue_size: screen.blue_mask_size,
+            blue_shift: screen.blue_mask_shift,
+        })
     }
 }
 

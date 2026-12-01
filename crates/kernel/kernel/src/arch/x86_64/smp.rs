@@ -158,6 +158,7 @@ extern "C" fn secondary_entry(info: *const limine::MpInfo) -> ! {
     trap::load();
     init_cpu(cpu);
     syscall::init();
+    super::mmu::set_memory_types();
     fpu::init();
     super::harden();
     apic::enable();

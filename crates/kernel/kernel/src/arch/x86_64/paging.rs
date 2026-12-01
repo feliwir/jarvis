@@ -21,6 +21,10 @@ const USER: u64 = 1 << 2;
 const WRITE_THROUGH: u64 = 1 << 3;
 const NO_CACHE: u64 = 1 << 4;
 const LARGE: u64 = 1 << 7;
+/// In a lowest-level entry, bit 7 is the PAT bit: with write-through and
+/// no-cache clear it selects PAT entry 4, which `mmu::set_memory_types`
+/// makes write-combining.
+const PAT_4: u64 = 1 << 7;
 /// Ignored by the CPU; marks device registers, which the kernel must not
 /// touch on behalf of a process.
 const DEVICE: u64 = 1 << 9;
@@ -273,7 +277,9 @@ impl AddressSpace {
             if flags.user {
                 bits |= USER;
             }
-            if flags.device {
+            if flags.device && flags.write_combining {
+                bits |= DEVICE | PAT_4;
+            } else if flags.device {
                 bits |= DEVICE | NO_CACHE | WRITE_THROUGH;
             }
             *entry = bits;

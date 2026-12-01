@@ -100,7 +100,7 @@ fn boot(image: &[u8]) -> (System, Pid) {
     add("program", cap, image.len() as u64);
     let budget = mm::free_frames() as u64 - 2048;
     let init = system
-        .start_init(image, &caps, budget, "")
+        .start_init(image, &caps, budget, "", Default::default())
         .expect("init starts");
     (system, init)
 }

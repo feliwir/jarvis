@@ -1006,8 +1006,10 @@ impl System {
         cap: Option<CapId>,
     ) -> Result<(), SysError> {
         let frames = self.frames_of(object)?;
+        let device = self.memory(object).device;
         let flags = arch::MapFlags {
-            device: self.memory(object).device,
+            device,
+            write_combining: flags.write_combining && device,
             ..flags
         };
         let pages = frames.len() as u64;

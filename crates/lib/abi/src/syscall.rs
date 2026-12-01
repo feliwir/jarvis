@@ -272,6 +272,10 @@ pub const TRUNCATED: u16 = 2;
 pub const NO_CAP: u64 = u64::MAX;
 pub const MAP_WRITE: u64 = 1;
 pub const MAP_EXECUTE: u64 = 2;
+/// For device memory only: write-combining instead of uncached, so that
+/// writes are gathered into bursts. For framebuffers; not for registers,
+/// whose writes must arrive one by one and in order.
+pub const MAP_WRITE_COMBINE: u64 = 4;
 /// [`WAIT`] result: the process exited by itself.
 pub const EXITED: u64 = 0;
 /// [`WAIT`] result: the kernel stopped the process.
