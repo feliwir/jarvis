@@ -10,8 +10,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-jarvis-abi = { path = "../crates/abi" }
-jarvis-kcore = { path = "../crates/kcore" }
+jarvis-abi = { path = "../crates/lib/abi" }
+jarvis-kcore = { path = "../crates/kernel/kcore" }
 
 # Not part of the main workspace: it needs a nightly toolchain.
 [workspace]

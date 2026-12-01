@@ -24,7 +24,7 @@ spec="$port/x86_64-unknown-jarvis.json"
 
 # Nothing to do if the installed library is newer than everything it is
 # built from: the port, and the Jarvis crates it uses.
-if [ -f "$lib/libc.a" ] && [ -z "$(find "$port" "$root/crates/abi" "$root/crates/proto" \
+if [ -f "$lib/libc.a" ] && [ -z "$(find "$port" "$root/crates/lib/abi" "$root/crates/lib/proto" \
         "$0" -newer "$lib/libc.a" -type f -print -quit)" ]; then
     exit 0
 fi

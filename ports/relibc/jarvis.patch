@@ -36,8 +36,8 @@ index 2131b667..e7129ea6 100644
  
 +[target.'cfg(target_os = "jarvis")'.dependencies]
 +redox_syscall.workspace = true
-+jarvis-abi = { path = "../../../crates/abi" }
-+jarvis-proto = { path = "../../../crates/proto" }
++jarvis-abi = { path = "../../../crates/lib/abi" }
++jarvis-proto = { path = "../../../crates/lib/proto" }
 +
  [features]
  # to enable trace level, take out this `no_trace`

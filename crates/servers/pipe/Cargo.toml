@@ -1,0 +1,15 @@
+[package]
+name = "jarvis-pipe"
+description = "The pipe server: Unix pipes as file capabilities"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "jarvis-pipe"
+test = false
+bench = false
+
+[dependencies]
+jarvis-user = { path = "../../lib/user", features = ["heap"] }
+jarvis-proto = { path = "../../lib/proto" }

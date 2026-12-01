@@ -10,5 +10,5 @@ test = false
 bench = false
 
 [dependencies]
-jarvis-user = { path = "../../user" }
+jarvis-user = { path = "../../lib/user" }
 jarvis-virtio = { path = "../virtio" }

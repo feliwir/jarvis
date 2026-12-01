@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/abi", "crates/kcore", "crates/ipc", "crates/tmpfs", "crates/tty", "crates/proto", "crates/drivers/pci", "crates/ext2", "crates/kernel", "crates/user", "crates/init", "crates/fs", "crates/console", "crates/pipe", "crates/procmgr", "crates/drivers/virtio", "crates/drivers/virtio-blk", "crates/drivers/virtio-net", "crates/net", "crates/ext2fs", "crates/demo"]
+members = ["crates/lib/abi", "crates/kernel/kcore", "crates/lib/ipc", "crates/lib/tmpfs", "crates/lib/tty", "crates/lib/proto", "crates/drivers/pci", "crates/lib/ext2", "crates/kernel/kernel", "crates/lib/user", "crates/servers/init", "crates/servers/fs", "crates/servers/console", "crates/servers/pipe", "crates/servers/procmgr", "crates/drivers/virtio", "crates/drivers/virtio-blk", "crates/drivers/virtio-net", "crates/servers/net", "crates/servers/ext2fs", "crates/tests/demo"]
 # The kernel and userspace programs only build for bare-metal targets; plain `cargo test` covers the
 # portable crates on the host.
-default-members = ["crates/abi", "crates/kcore", "crates/ipc", "crates/tmpfs", "crates/tty", "crates/proto", "crates/drivers/pci", "crates/ext2"]
+default-members = ["crates/lib/abi", "crates/kernel/kcore", "crates/lib/ipc", "crates/lib/tmpfs", "crates/lib/tty", "crates/lib/proto", "crates/drivers/pci", "crates/lib/ext2"]
 
 exclude = ["apps", "ports", "target"]
 
@@ -13,9 +13,9 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-jarvis-abi = { path = "crates/abi" }
-jarvis-kcore = { path = "crates/kcore" }
-jarvis-ipc = { path = "crates/ipc" }
+jarvis-abi = { path = "crates/lib/abi" }
+jarvis-kcore = { path = "crates/kernel/kcore" }
+jarvis-ipc = { path = "crates/lib/ipc" }
 
 [profile.dev]
 panic = "abort"

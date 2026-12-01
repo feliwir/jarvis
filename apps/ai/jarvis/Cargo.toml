@@ -1,0 +1,11 @@
+[package]
+name = "jarvis"
+description = "Talk to the AI daemon from the shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc = "0.2"
+jarvis-native = { path = "../../system/native" }
+jarvis-proto = { path = "../../../crates/lib/proto" }

@@ -113,31 +113,43 @@ shell prompt. There is no AI code yet.
 
 ## Layout
 
+The folders follow the architecture: the kernel, the libraries everything
+builds on, the system servers that run in userspace, the drivers, and the
+programs on top.
+
 | Path | Contents |
 |------|----------|
-| `crates/abi` | Types shared by kernel and userspace: system calls, boot table, information page |
-| `crates/kcore` | Hardware-independent kernel logic: capability store, allocators, ELF parsing |
-| `crates/kernel` | The kernel binary; `src/arch/<name>` holds per-architecture code |
-| `crates/ipc` | Queues and pipes in shared memory |
-| `crates/tmpfs` | The in-memory file system tree |
-| `crates/tty` | The terminal line discipline |
-| `crates/proto` | Protocols of the system servers |
-| `crates/user` | Runtime for userspace programs: system calls, heap, server clients |
-| `crates/init` | The first process: starts the servers and runs the boot checks |
-| `crates/fs` | The file system server |
-| `crates/console` | The terminal server |
-| `crates/pipe` | Pipes, the null device and random bytes |
-| `crates/procmgr` | The process manager: Unix processes, exits and signals |
+| **`crates/kernel/`** | **The microkernel** |
+| `crates/kernel/kernel` | The kernel binary; `src/arch/<name>` holds per-architecture code |
+| `crates/kernel/kcore` | Hardware-independent kernel logic: capability store, allocators, ELF parsing |
+| **`crates/lib/`** | **Libraries shared by kernel, servers and programs** |
+| `crates/lib/abi` | Types shared by kernel and userspace: system calls, boot table, information page |
+| `crates/lib/proto` | Protocols of the system servers |
+| `crates/lib/user` | Runtime for userspace programs: system calls, heap, server clients |
+| `crates/lib/ipc` | Queues and pipes in shared memory |
+| `crates/lib/tmpfs` | The in-memory file system tree |
+| `crates/lib/tty` | The terminal line discipline |
+| `crates/lib/ext2` | The ext2 file system, over any byte-addressed device |
+| **`crates/servers/`** | **System servers, each a userspace process** |
+| `crates/servers/init` | The first process: starts the servers and runs the boot checks |
+| `crates/servers/procmgr` | The process manager: Unix processes, users, exits and signals |
+| `crates/servers/fs` | The file system server: the root tree, mount points |
+| `crates/servers/ext2fs` | The ext2 file system server |
+| `crates/servers/console` | The terminal server |
+| `crates/servers/pipe` | Pipes, the null device and random bytes |
+| `crates/servers/net` | The network server: TCP/IP (smoltcp) with DHCP, TCP and UDP sockets as files |
+| **`crates/drivers/`** | **Device drivers, in userspace** |
 | `crates/drivers/pci` | PCI configuration space: devices, BARs, capabilities |
 | `crates/drivers/virtio` | Modern virtio over PCI: device setup and virtqueues, shared by the virtio drivers |
 | `crates/drivers/virtio-blk` | The virtio block driver: a disk as a file |
 | `crates/drivers/virtio-net` | The virtio network driver: Ethernet frames in and out (a library of the network server) |
-| `crates/net` | The network server: TCP/IP (smoltcp) with DHCP, TCP and UDP sockets as files |
-| `crates/ext2` | The ext2 file system, over any byte-addressed device |
-| `crates/ext2fs` | The ext2 file system server |
-| `crates/demo` | Test program init starts in many roles |
+| **`crates/tests/`** | |
+| `crates/tests/demo` | Test program init starts in many roles |
 | `ports/relibc` | The Jarvis port of relibc: a patch and the platform layer |
-| `apps` | Unix programs in Rust: `jsh`, the shell; `jarvisd`, the AI daemon, and `jarvis`, its frontend; `skills`, the skill services; `infer`, one-off inference; `llm`, the model library with conversations; `native`, native calls for `std` programs; `accounts`, `login`, `passwd`, `useradd`, `userdel`, `su` and `id`; `fetch`, HTTP and HTTPS (rustls); `hello`, a test of `std` |
+| **`apps/`** | **Unix programs in Rust, built with `std` against relibc (a workspace of their own)** |
+| `apps/ai` | The assistant: `jarvisd`, the AI daemon; `jarvis`, its frontend; `skills`, the skill services; `llm`, the model library with conversations; `infer`, one-off inference |
+| `apps/system` | `jsh`, the shell; `accounts` (`login`, `passwd`, `useradd`, `userdel`, `su`, `id`); `fetch`, HTTP and HTTPS (rustls); `native`, native calls for `std` programs |
+| `apps/tests` | `hello`, a test of `std`; `bench`, benchmarks |
 | `fuzz` | Fuzz targets for `kcore`: the capability store and the ELF parser |
 | `tools/run-x86.sh` | Builds everything and boots it in QEMU via Limine and UEFI |
 | `tools/build-relibc.sh` | Fetches relibc at a pinned commit and builds it for Jarvis |

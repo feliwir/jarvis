@@ -1,0 +1,11 @@
+[package]
+name = "skills"
+description = "Skill services for the assistant: tools it can call"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+jarvis-native = { path = "../../system/native" }
+jarvis-proto = { path = "../../../crates/lib/proto" }
+serde_json = "1"

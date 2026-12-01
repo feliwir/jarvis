@@ -1,0 +1,15 @@
+[package]
+name = "jarvis-demo"
+description = "Test program the kernel runs at boot to exercise tasks, scheduling and IPC"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "jarvis-demo"
+test = false
+bench = false
+
+[dependencies]
+jarvis-user = { path = "../../lib/user" }
+jarvis-proto = { path = "../../lib/proto" }
