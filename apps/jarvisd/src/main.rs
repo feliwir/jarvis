@@ -90,7 +90,10 @@ struct Skill {
 }
 
 struct Daemon {
-    model: Model,
+    /// Loaded in a thread of its own, so the daemon serves (registers
+    /// skills, reports its status) from the start; questions wait for it.
+    model: Option<Result<Model, String>>,
+    loading: Option<std::thread::JoinHandle<Result<Model, String>>>,
     sampling: Sampling,
     observations: Arc<Mutex<Observations>>,
     skills: Vec<Skill>,
@@ -225,7 +228,7 @@ impl Daemon {
             return Ok(conversation);
         }
         if self.base.is_none() {
-            self.base = Some(self.model.start(&self.system_prompt())?);
+            self.base = Some(self.loaded().start(&self.system_prompt())?);
         }
         Ok(self.base.clone().expect("made above"))
     }
@@ -233,9 +236,10 @@ impl Daemon {
     /// Answers a question in conversation `id`; returns the trace of tool
     /// calls and the answer.
     fn ask(&mut self, id: u64, question: &str) -> Result<(String, String), String> {
+        self.model()?;
         let mut conversation = self.conversation(id)?;
         let mut trace = String::new();
-        self.model.add(
+        self.loaded().add(
             &mut conversation,
             "user",
             &format!("{question}\n\n(It is now {}.)", now()),
@@ -243,7 +247,7 @@ impl Daemon {
         let mut answer = String::new();
         for round in 0..=MAX_ROUNDS {
             let (reply, _) = self
-                .model
+                .loaded()
                 .reply(&mut conversation, &self.sampling, |_| {})?;
             let calls = tool_calls(&reply);
             if calls.is_empty() || round == MAX_ROUNDS {
@@ -264,16 +268,52 @@ impl Daemon {
                     self.invoke(call)
                 ));
             }
-            self.model
+            self.loaded()
                 .add(&mut conversation, "user", results.trim_end())?;
         }
         self.conversations.insert(id, conversation);
         Ok((trace, answer.trim().to_string()))
     }
 
-    fn status(&self) -> String {
+    /// The model, waiting for it to finish loading the first time.
+    fn model(&mut self) -> Result<&Model, String> {
+        if let Some(loading) = self.loading.take() {
+            self.model = Some(
+                loading
+                    .join()
+                    .unwrap_or_else(|_| Err("loading the model failed".into())),
+            );
+        }
+        match self.model.as_ref() {
+            Some(Ok(model)) => Ok(model),
+            Some(Err(error)) => Err(error.clone()),
+            None => Err("no model".into()),
+        }
+    }
+
+    /// The model, once [`Self::model`] has found it loaded.
+    fn loaded(&self) -> &Model {
+        match &self.model {
+            Some(Ok(model)) => model,
+            _ => unreachable!("used only after the model loaded"),
+        }
+    }
+
+    fn status(&mut self) -> String {
+        if self
+            .loading
+            .as_ref()
+            .is_some_and(|loading| loading.is_finished())
+        {
+            let _ = self.model();
+        }
+        let state = match &self.model {
+            Some(Ok(_)) => "",
+            Some(Err(_)) => " (failed to load)",
+            None => " (loading)",
+        };
         let mut text = format!(
-            "Model: {}\nConversations remembered: {}\n{}\nTools:\n- kernel_audit_summary (built in)\n",
+            "Model: {}{state}\nConversations remembered: {}\n{}\nTools:\n- kernel_audit_summary (built in)\n",
             llm::DEFAULT_MODEL,
             self.conversations.len(),
             audit_summary(&self.observations)
@@ -300,21 +340,20 @@ fn main() {
     std::thread::spawn(move || watch_audit(stream, watched));
 
     eprintln!("jarvisd: loading {}", llm::DEFAULT_MODEL);
-    let model = match Model::load(llm::DEFAULT_MODEL, llm::DEFAULT_TOKENIZER) {
-        Ok(model) => {
-            eprintln!(
+    let loading = std::thread::spawn(|| {
+        let loaded = Model::load(llm::DEFAULT_MODEL, llm::DEFAULT_TOKENIZER);
+        match &loaded {
+            Ok(model) => eprintln!(
                 "jarvisd: model loaded in {:.1} s",
                 model.load_time.as_secs_f64()
-            );
-            model
+            ),
+            Err(message) => eprintln!("jarvisd: {message}"),
         }
-        Err(message) => {
-            eprintln!("jarvisd: {message}");
-            std::process::exit(1);
-        }
-    };
+        loaded
+    });
     let mut daemon = Daemon {
-        model,
+        model: None,
+        loading: Some(loading),
         sampling: Sampling {
             max_tokens: 300,
             ..Sampling::default()

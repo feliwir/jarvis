@@ -1400,7 +1400,11 @@ fn check_processes(
     }
 
     check_shell(buffer, manager, root, pipes, terminal, checks);
-    check_inference(buffer, manager, root, pipes, terminal, checks);
+    // The model checks take many seconds; before a shell they are left
+    // out (`cargo run-x86 -- checks` runs them).
+    if !INTERACTIVE.load(core::sync::atomic::Ordering::Relaxed) {
+        check_inference(buffer, manager, root, pipes, terminal, checks);
+    }
     manager
 }
 
@@ -1578,6 +1582,10 @@ fn start_assistant(
         status.0 && status.1.contains("list_programs") && status.1.contains("read_file"),
         "the assistant offers the skills' tools",
     );
+    // A question waits for the model to load and takes a while to answer.
+    if INTERACTIVE.load(core::sync::atomic::Ordering::Relaxed) {
+        return Some(ask);
+    }
     let answer = run_jarvis(
         buffer,
         manager,

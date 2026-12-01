@@ -30,6 +30,19 @@ fn call(daemon: jarvis_native::CapId, op: u64, text: &str) -> Result<(String, St
     }
 }
 
+/// Says so if the daemon is still loading its model, as the first
+/// question then waits for it.
+fn note_loading(daemon: jarvis_native::CapId) {
+    if let Ok((_, status)) = call(daemon, assistant::STATUS, "")
+        && status
+            .lines()
+            .next()
+            .is_some_and(|line| line.ends_with("(loading)"))
+    {
+        eprintln!("\x1b[2mjarvis: the model is still loading, one moment\x1b[0m");
+    }
+}
+
 /// Prints the tools used, dimmed, then the answer.
 fn show(trace: &str, answer: &str) {
     for line in trace.lines() {
@@ -52,7 +65,10 @@ fn main() {
         Some("--status") => call(daemon, assistant::STATUS, ""),
         Some("--new") => call(daemon, assistant::RESET, "")
             .map(|_| (String::new(), "Starting a new conversation.".into())),
-        Some(_) => call(daemon, assistant::ASK, &args.join(" ")),
+        Some(_) => {
+            note_loading(daemon);
+            call(daemon, assistant::ASK, &args.join(" "))
+        }
         None => {
             let interactive = std::io::stdin().is_terminal();
             let mut line = String::new();
@@ -65,10 +81,13 @@ fn main() {
                 match std::io::stdin().lock().read_line(&mut line) {
                     Ok(0) | Err(_) => break,
                     Ok(_) if line.trim().is_empty() => continue,
-                    Ok(_) => match call(daemon, assistant::ASK, line.trim()) {
-                        Ok((trace, answer)) => show(&trace, &answer),
-                        Err(message) => eprintln!("jarvis: {message}"),
-                    },
+                    Ok(_) => {
+                        note_loading(daemon);
+                        match call(daemon, assistant::ASK, line.trim()) {
+                            Ok((trace, answer)) => show(&trace, &answer),
+                            Err(message) => eprintln!("jarvis: {message}"),
+                        }
+                    }
                 }
             }
             std::process::exit(0)
