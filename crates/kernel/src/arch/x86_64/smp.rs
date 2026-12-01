@@ -162,12 +162,26 @@ extern "C" fn secondary_entry(info: *const limine::MpInfo) -> ! {
     crate::sys::enter_secondary()
 }
 
-/// Wakes processor `cpu` so it looks for a thread to run.
-pub fn wake(cpu: usize) {
-    apic::send(
-        PER_CPU[cpu].apic_id.load(Ordering::Relaxed),
-        apic::WAKE_VECTOR,
-    );
+/// Wakes the processors in `cpus` (a bit mask) so they look for a thread
+/// to run, with one interrupt
+/// command per x2APIC cluster rather than one per processor: in a virtual
+/// machine each command costs an exit to the hypervisor.
+pub fn wake_many(cpus: u64) {
+    let mut left = cpus;
+    while left != 0 {
+        let first = left.trailing_zeros() as usize;
+        let cluster = PER_CPU[first].apic_id.load(Ordering::Relaxed) >> 4;
+        let mut members = 0u16;
+        let pending = left;
+        for cpu in (0..count()).filter(|&cpu| pending & 1 << cpu != 0) {
+            let id = PER_CPU[cpu].apic_id.load(Ordering::Relaxed);
+            if id >> 4 == cluster {
+                members |= 1 << (id & 0xf);
+                left &= !(1 << cpu);
+            }
+        }
+        apic::send_cluster(cluster, members, apic::WAKE_VECTOR);
+    }
 }
 
 /// Has every processor in `cpus` (a bit mask; never this one) drop its

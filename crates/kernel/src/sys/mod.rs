@@ -35,10 +35,12 @@
 
 mod calls;
 mod load;
+mod sched;
+
+use sched::{SCHEDULER, Scheduler};
 
 pub use load::InitialCap;
 
-use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
@@ -50,7 +52,7 @@ use jarvis_kcore::cspace::{CapError, CapStore, Removed};
 use jarvis_kcore::sync::SpinLock;
 
 use crate::arch::paging::AddressSpace;
-use crate::arch::{self, Context, Fault, FpuState, PAGE_SIZE};
+use crate::arch::{self, Context, Fault, PAGE_SIZE};
 use crate::{kprintln, mm};
 
 pub type Pid = u32;
@@ -70,12 +72,6 @@ const MAPPINGS_PER_PROCESS: usize = 8192;
 // Locked for the duration of each trap, by whichever processor took it.
 // Taken only through `lock_system`.
 static SYSTEM: SpinLock<Option<System>> = SpinLock::new(None);
-
-/// Threads ready to run that neither run nor have an idle processor coming
-/// for them, as of the end of the last trap on any processor. Lets a yield
-/// return without the lock when it would hand the processor to nobody;
-/// idle threads of a parallel program yield a lot.
-static UNSERVED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 #[derive(Clone, Copy, Debug)]
 pub enum Exit {
@@ -151,54 +147,19 @@ struct Mapping {
 
 struct Thread {
     process: Pid,
-    context: Context,
-    fpu: Box<FpuState>,
-    thread_pointer: u64,
+    /// What it waits for, as far as the system is concerned; how it runs
+    /// (registers, whether it may run, futexes, sleeping) is the
+    /// scheduler's (`sched::Run`).
     state: State,
     /// A caller waiting for this thread's reply.
     reply_to: Option<Tid>,
     /// Page-aligned address of the thread's message buffer, or 0.
     ipc_buffer: u64,
-    /// When a timed wait ends, in ticks.
-    deadline: Option<u64>,
-    /// The processor running the thread right now.
-    cpu: Option<usize>,
-    /// The processor that ran it last, whose registers may still hold its
-    /// vector state.
-    last_cpu: Option<usize>,
-    /// In the run queue.
-    queued: bool,
 }
-
-/// What the kernel keeps for each processor.
-#[derive(Default)]
-struct Cpu {
-    /// The thread it runs; `None` while idle or before the first runs.
-    current: Option<Tid>,
-    /// The thread whose vector state is in its registers.
-    fpu_owner: Option<Tid>,
-    /// The process whose address space it has loaded.
-    space: Option<Pid>,
-    /// Its translations of that space may be out of date: set instead of
-    /// interrupting it while it idles (see `System::flush_process`).
-    stale: bool,
-    /// Vector state to load once the lock is released: the thread it is
-    /// about to run, whose state no other processor touches meanwhile.
-    restore: Option<PendingRestore>,
-    /// Woken to look for work, and not yet looked.
-    woken: bool,
-}
-
-/// A thread's saved vector state, to load outside the lock.
-#[derive(Clone, Copy)]
-struct PendingRestore(*const FpuState);
-
-// SAFETY: only the processor about to run the thread uses it (see
-// `with_system`).
-unsafe impl Send for PendingRestore {}
 
 enum State {
-    /// Running or waiting for the CPU.
+    /// Waiting for nothing the system tracks: running, ready, or waiting
+    /// on a futex or sleeping, which the scheduler handles.
     Ready,
     /// Queued on an endpoint until a receiver arrives.
     Sending {
@@ -210,8 +171,6 @@ enum State {
     Receiving { endpoint: ObjectId },
     /// Made a call that a receiver took; waiting for its reply.
     AwaitingReply,
-    /// Waiting on a futex; the key is in `System::futexes`.
-    Futex,
     /// Waiting for a process to exit.
     WaitProcess,
     /// Waiting for an interrupt.
@@ -222,8 +181,6 @@ enum State {
     WaitNotification,
     /// Waiting for console input.
     WaitConsole,
-    /// Waiting for its deadline.
-    Sleep,
 }
 
 /// A message on its way from a sender to a receiver.
@@ -328,21 +285,11 @@ struct Irq {
     waiter: Option<Tid>,
 }
 
-#[derive(Default)]
-struct Stats {
-    /// Times the timer took the CPU from one thread to give it to another.
-    preemptions: u64,
-    /// Times the CPU had nothing to run and waited for an interrupt.
-    idle: u64,
-}
-
 pub struct System {
     processes: BTreeMap<Pid, Process>,
     threads: BTreeMap<Tid, Thread>,
     objects: BTreeMap<u64, Object>,
     caps: CapStore,
-    /// Threads waiting on futexes, oldest first.
-    futexes: Vec<(u64, Tid)>,
     audit: AuditRing,
     /// The thread waiting in `AUDIT_READ`, if any.
     audit_reader: Option<Tid>,
@@ -353,14 +300,7 @@ pub struct System {
     info_frame: u64,
     /// The address space to run in while no process's own applies.
     kernel_space: AddressSpace,
-    /// Indexed by processor.
-    cpus: Vec<Cpu>,
-    /// Threads ready to run that no processor runs, longest waiting first.
-    run_queue: VecDeque<Tid>,
-    /// Processors to wake once the lock is released, as a bit mask.
-    to_wake: u64,
     next_id: u64,
-    stats: Stats,
     /// The first process. When it ends, the system shuts down.
     init: Option<Pid>,
     /// Unix time at tick 0, or 0 if unknown.
@@ -388,19 +328,14 @@ impl System {
             threads: BTreeMap::new(),
             objects: BTreeMap::new(),
             caps: CapStore::new(CAPS_TOTAL, CAPS_PER_PROCESS),
-            futexes: Vec::new(),
             audit: AuditRing::new(AUDIT_EVENTS),
             audit_reader: None,
             console_input: VecDeque::new(),
             console_reader: None,
             info_frame,
             kernel_space: AddressSpace::active(),
-            cpus: (0..arch::cpu_count()).map(|_| Cpu::default()).collect(),
-            to_wake: 0,
-            run_queue: VecDeque::new(),
             // Id 0 is the kernel itself.
             next_id: 1,
-            stats: Stats::default(),
             init: None,
             boot_time: arch::wall_clock().map_or(0, |now| {
                 now.saturating_sub(crate::time::ticks() / crate::time::TICK_HZ as u64)
@@ -408,24 +343,42 @@ impl System {
         };
         system.add_object(Object::Console);
         system.add_object(Object::AuditStream);
-        system.update_info();
+        SCHEDULER.init(arch::cpu_count(), info_frame);
         system
+    }
+
+    /// The scheduler, which locks its parts itself.
+    fn sched(&self) -> &'static Scheduler {
+        &SCHEDULER
+    }
+
+    /// Makes `tid` wait for what `state` says.
+    fn block_on(&mut self, tid: Tid, state: State) {
+        self.thread(tid).state = state;
+        self.sched().block(tid);
     }
 
     /// Refreshes the information page. Done on every tick of the first
     /// processor, the rate at which its clock advances.
-    fn update_info(&self) {
+    fn update_info(&mut self) {
+        use core::sync::atomic::Ordering::Relaxed;
+        let sched = self.sched();
+        let (preemptions, idle_waits, cpus) = (
+            sched.preemptions.load(Relaxed),
+            sched.idle_waits.load(Relaxed),
+            sched.cpu_count(),
+        );
         let page = mm::phys_to_virt(self.info_frame).cast::<SystemInfo>();
         let info = SystemInfo {
             layout: info::LAYOUT,
             tick_hz: crate::time::TICK_HZ,
             ticks: crate::time::ticks(),
             free_frames: mm::free_frames() as u64,
-            preemptions: self.stats.preemptions,
-            idle_waits: self.stats.idle,
+            preemptions,
+            idle_waits,
             boot_time: self.boot_time,
-            cpus: self.cpus.len() as u64,
-            unserved: UNSERVED.load(core::sync::atomic::Ordering::Relaxed) as u64,
+            cpus: cpus as u64,
+            unserved: sched::anyone_waiting() as u64,
         };
         // SAFETY: the frame belongs to the kernel and is in the direct map;
         // user code can only read it.
@@ -1076,22 +1029,22 @@ impl System {
             return Err(SysError::LimitReached);
         }
         process.threads += 1;
+        let root = process
+            .space
+            .as_ref()
+            .expect("a live process has an address space")
+            .root();
         let tid = self.fresh_id() as Tid;
-        let thread = Thread {
-            process: pid,
-            context,
-            fpu: Box::new(FpuState::default()),
-            thread_pointer: 0,
-            state: State::Ready,
-            reply_to: None,
-            ipc_buffer: 0,
-            deadline: None,
-            cpu: None,
-            last_cpu: None,
-            queued: false,
-        };
-        self.threads.insert(tid, thread);
-        self.enqueue(tid);
+        self.threads.insert(
+            tid,
+            Thread {
+                process: pid,
+                state: State::Ready,
+                reply_to: None,
+                ipc_buffer: 0,
+            },
+        );
+        self.sched().add(tid, pid, root, context);
         Ok(tid)
     }
 
@@ -1102,41 +1055,8 @@ impl System {
     /// Ends a wait: `tid` sees `status` and `values` as the result of the
     /// system call it is in, and becomes runnable.
     fn wake(&mut self, tid: Tid, status: u64, values: [u64; 6]) {
-        let thread = self.thread(tid);
-        thread.context.set_result(status, values);
-        thread.state = State::Ready;
-        thread.deadline = None;
-        self.enqueue(tid);
-    }
-
-    /// Puts a ready thread in the run queue, unless a processor runs it
-    /// (and continues it) or it is queued already.
-    fn enqueue(&mut self, tid: Tid) {
-        let thread = self.thread(tid);
-        if thread.cpu.is_none() && !thread.queued {
-            thread.queued = true;
-            self.run_queue.push_back(tid);
-        }
-    }
-
-    /// Ends the timed waits whose deadline has come.
-    fn expire(&mut self, now: u64) {
-        let due: Vec<Tid> = self
-            .threads
-            .iter()
-            .filter(|(_, t)| t.deadline.is_some_and(|d| d <= now))
-            .map(|(&tid, _)| tid)
-            .collect();
-        for tid in due {
-            match self.threads[&tid].state {
-                State::Sleep => self.wake(tid, OK, [0; 6]),
-                State::Futex => {
-                    self.futexes.retain(|&(_, t)| t != tid);
-                    self.wake(tid, SysError::TimedOut as u64, [0; 6]);
-                }
-                _ => self.thread(tid).deadline = None,
-            }
-        }
+        self.thread(tid).state = State::Ready;
+        self.sched().wake(tid, status, values);
     }
 
     /// A thread is about to receive another message, so the call it has
@@ -1152,9 +1072,7 @@ impl System {
         let Some(thread) = self.threads.remove(&tid) else {
             return;
         };
-        if thread.queued {
-            self.run_queue.retain(|&t| t != tid);
-        }
+        self.sched().remove(tid);
         match thread.state {
             State::Ready => {}
             State::Sending { endpoint, .. } | State::Receiving { endpoint } => {
@@ -1177,14 +1095,12 @@ impl System {
                     }
                 }
             }
-            State::Futex => self.futexes.retain(|&(_, t)| t != tid),
             State::WaitProcess => {
                 for process in self.processes.values_mut() {
                     process.waiters.retain(|&t| t != tid);
                 }
             }
             State::WaitAudit => self.audit_reader = None,
-            State::Sleep => {}
             State::WaitConsole => self.console_reader = None,
             State::WaitNotification => {
                 for object in self.objects.values_mut() {
@@ -1208,31 +1124,9 @@ impl System {
         if let Some(caller) = thread.reply_to {
             self.wake(caller, SysError::PeerGone as u64, [0; 6]);
         }
-        for cpu in &mut self.cpus {
-            if cpu.fpu_owner == Some(tid) {
-                cpu.fpu_owner = None;
-            }
-            if cpu.current == Some(tid) {
-                cpu.current = None;
-            }
-        }
         if let Some(process) = self.processes.get_mut(&thread.process) {
             process.threads -= 1;
         }
-    }
-
-    /// Wakes up to `count` threads waiting on the futex at `key`.
-    fn futex_wake(&mut self, key: u64, count: u64) -> u64 {
-        let mut woken = 0;
-        while woken < count {
-            let Some(position) = self.futexes.iter().position(|&(k, _)| k == key) else {
-                break;
-            };
-            let (_, tid) = self.futexes.remove(position);
-            self.wake(tid, OK, [0; 6]);
-            woken += 1;
-        }
-        woken
     }
 
     // ---- processes ----
@@ -1317,187 +1211,18 @@ impl System {
     // ---- processors ----
 
     /// The thread this processor runs.
-    fn current(&self) -> Option<Tid> {
-        self.cpus[arch::cpu_index()].current
+    fn current(&mut self) -> Option<Tid> {
+        self.sched().current()
     }
 
-    /// Other processors with `pid`'s address space loaded, as a bit mask.
-    fn loaded_elsewhere(&self, pid: Pid) -> u64 {
-        let me = arch::cpu_index();
-        self.cpus
-            .iter()
-            .enumerate()
-            .filter(|&(index, cpu)| index != me && cpu.space == Some(pid))
-            .fold(0, |mask, (index, _)| mask | 1 << index)
-    }
-
-    /// Has the other processors with `pid`'s address space loaded drop
-    /// their translations of it. Needed after unmapping, before the frames
-    /// can be reused. An idle one only has to before it runs the process
-    /// again: it is marked, and `resume` reloads the space. The others are
-    /// interrupted, and waited for.
+    /// See [`Scheduler::flush`].
     fn flush_process(&mut self, pid: Pid) {
-        let loaded = self.loaded_elsewhere(pid);
-        let mut running = 0;
-        for (index, cpu) in self.cpus.iter_mut().enumerate() {
-            if loaded & 1 << index == 0 {
-                continue;
-            }
-            if cpu.current.is_none() {
-                cpu.stale = true;
-            } else {
-                running |= 1 << index;
-            }
-        }
-        if running != 0 {
-            arch::shoot_down(running, false);
-        }
+        self.sched().flush(pid);
     }
 
-    /// Has every processor with `pid`'s address space loaded leave it, and
-    /// stop running the process's thread if it ran one, so the space can be
-    /// freed. Those threads' registers are lost: only for a process that is
-    /// ending.
+    /// See [`Scheduler::evict`].
     fn evict_process(&mut self, pid: Pid) {
-        let me = arch::cpu_index();
-        if self.cpus[me].space == Some(pid) {
-            self.kernel_space.activate();
-            self.cpus[me].space = None;
-        }
-        let others = self.loaded_elsewhere(pid);
-        if others == 0 {
-            return;
-        }
-        arch::shoot_down(others, true);
-        for (index, cpu) in self.cpus.iter_mut().enumerate() {
-            if others & 1 << index != 0 {
-                if let Some(thread) = cpu.current.and_then(|tid| self.threads.get_mut(&tid)) {
-                    thread.cpu = None;
-                }
-                cpu.current = None;
-                cpu.fpu_owner = None;
-                cpu.space = None;
-            }
-        }
-    }
-
-    /// Wakes idle processors for threads that are ready but not running,
-    /// one processor per thread (once the lock is released, see
-    /// [`with_system`]).
-    fn wake_idle(&mut self) {
-        let me = arch::cpu_index();
-        let mut waiting = self.run_queue.len();
-        for (index, cpu) in self.cpus.iter_mut().enumerate() {
-            if waiting == 0 {
-                break;
-            }
-            if index != me && cpu.current.is_none() {
-                if !cpu.woken {
-                    cpu.woken = true;
-                    self.to_wake |= 1 << index;
-                }
-                waiting -= 1;
-            }
-        }
-        if UNSERVED.swap(waiting, core::sync::atomic::Ordering::Relaxed) != waiting {
-            let page = mm::phys_to_virt(self.info_frame).cast::<SystemInfo>();
-            // SAFETY: as in `update_info`; one field, written whole.
-            unsafe { (&raw mut (*page).unserved).write_volatile(waiting as u64) };
-        }
-    }
-
-    // ---- scheduling ----
-
-    fn save(&mut self, context: &Context) {
-        if let Some(thread) = self.current().and_then(|tid| self.threads.get_mut(&tid)) {
-            thread.context = *context;
-        }
-    }
-
-    /// Chooses what this processor runs next and loads its state into
-    /// `context`. The current thread continues unless it cannot, or
-    /// `rotate` asks for the next one in the run queue. Then wakes idle
-    /// processors for what is left.
-    fn resume(&mut self, context: &mut Context, rotate: bool) {
-        let me = arch::cpu_index();
-        self.cpus[me].woken = false;
-        let previous = self.cpus[me].current;
-        let ready = |thread: &Thread| matches!(thread.state, State::Ready);
-        let continuing = previous.filter(|tid| self.threads.get(tid).is_some_and(ready));
-        let next = match continuing {
-            Some(tid) if !rotate => Some(tid),
-            _ => self.run_queue.pop_front().or(continuing),
-        };
-        if let Some(tid) = next {
-            self.thread(tid).queued = false;
-        }
-
-        if previous != next
-            && let Some(left) = previous
-            && let Some(thread) = self.threads.get_mut(&left)
-        {
-            // It may continue on another processor, which needs its
-            // registers in memory.
-            if self.cpus[me].fpu_owner == Some(left) {
-                thread.fpu.save();
-            }
-            thread.cpu = None;
-            if ready(thread) {
-                self.enqueue(left);
-            }
-        }
-
-        let Some(tid) = next else {
-            let others_run = self
-                .cpus
-                .iter()
-                .enumerate()
-                .any(|(index, cpu)| index != me && cpu.current.is_some());
-            let interrupt_may_help = || {
-                self.threads.values().any(|t| {
-                    matches!(t.state, State::WaitIrq | State::WaitConsole) || t.deadline.is_some()
-                })
-            };
-            if !others_run && !interrupt_may_help() {
-                // Nothing can run, and nothing but a thread could change
-                // that: the remaining threads wait on each other.
-                kprintln!("no thread can continue; shutting down");
-                arch::shutdown(false)
-            }
-            // The address space stays loaded (see the module notes).
-            self.cpus[me].current = None;
-            self.stats.idle += 1;
-            *context = Context::idle();
-            return;
-        };
-
-        let thread = self.threads.get_mut(&tid).expect("chosen above");
-        // The registers still hold its state if it was the last to use
-        // them here and has not run anywhere else since.
-        if self.cpus[me].fpu_owner != Some(tid) || thread.last_cpu != Some(me) {
-            self.cpus[me].restore = Some(PendingRestore(&*thread.fpu));
-            self.cpus[me].fpu_owner = Some(tid);
-        }
-        thread.cpu = Some(me);
-        thread.last_cpu = Some(me);
-        let thread = &self.threads[&tid];
-        let space = self.processes[&thread.process]
-            .space
-            .as_ref()
-            .expect("a live thread's process has an address space");
-        if self.cpus[me].space == Some(thread.process) && !self.cpus[me].stale {
-            space.activate();
-        } else {
-            // It may hold stale translations from when it last ran here
-            // (see `flush_process`).
-            space.activate_flushing();
-        }
-        self.cpus[me].space = Some(thread.process);
-        self.cpus[me].stale = false;
-        arch::set_thread_pointer(thread.thread_pointer);
-        *context = thread.context;
-        self.cpus[me].current = Some(tid);
-        self.wake_idle();
+        self.sched().evict(pid, &self.kernel_space);
     }
 }
 
@@ -1534,11 +1259,11 @@ fn alloc_frames(pages: u64) -> Option<Vec<u64>> {
     Some(frames)
 }
 
-/// Takes the system lock. While another processor holds it, this one
-/// answers the requests that processor may be waiting on.
-fn lock_system() -> jarvis_kcore::sync::SpinGuard<'static, Option<System>> {
+/// Takes a spin lock. While another processor holds it, this one answers
+/// the requests that processor may be waiting on (see `arch::shoot_down`).
+fn lock<T>(lock: &'static SpinLock<T>) -> jarvis_kcore::sync::SpinGuard<'static, T> {
     loop {
-        if let Some(guard) = SYSTEM.try_lock() {
+        if let Some(guard) = lock.try_lock() {
             return guard;
         }
         arch::poll_requests();
@@ -1546,29 +1271,29 @@ fn lock_system() -> jarvis_kcore::sync::SpinGuard<'static, Option<System>> {
     }
 }
 
-/// Runs `f` on the system under the lock, then wakes the processors it
-/// asked for, with the lock released. Does nothing before the system
+fn lock_system() -> jarvis_kcore::sync::SpinGuard<'static, Option<System>> {
+    lock(&SYSTEM)
+}
+
+/// Runs `f` on the system under its lock. Does nothing before the system
 /// started.
 fn with_system(f: impl FnOnce(&mut System)) {
-    let to_wake = {
-        let mut guard = lock_system();
-        let Some(system) = guard.as_mut() else { return };
+    {
+        let mut system = lock_system();
+        let Some(system) = system.as_mut() else {
+            return;
+        };
         f(system);
-        let restore = system.cpus[arch::cpu_index()].restore.take();
-        (core::mem::take(&mut system.to_wake), restore)
-    };
-    let (to_wake, restore) = to_wake;
-    if let Some(state) = restore {
-        // SAFETY: the state belongs to the thread this processor is about
-        // to run. No other processor touches it until that thread leaves
-        // this one, and the thread cannot end before this processor
-        // acknowledges an eviction, which it does only in user mode or
-        // while waiting for the lock.
-        unsafe { (*state.0).restore() };
     }
-    (0..arch::cpu_count())
-        .filter(|cpu| to_wake & 1 << cpu != 0)
-        .for_each(arch::wake_cpu);
+    SCHEDULER.leaving();
+}
+
+/// Runs `f` on the system while it is set up, before any processor runs a
+/// thread.
+pub fn boot<R>(system: &mut System, f: impl FnOnce(&mut System) -> R) -> R {
+    let result = f(system);
+    system.update_info();
+    result
 }
 
 /// Hands the first processor to the first thread, and starts the others.
@@ -1576,7 +1301,8 @@ fn with_system(f: impl FnOnce(&mut System)) {
 pub fn start(system: System) -> ! {
     let mut context = Context::default();
     *lock_system() = Some(system);
-    with_system(|system| system.resume(&mut context, false));
+    SCHEDULER.resume(&mut context, false);
+    SCHEDULER.leaving();
     arch::start_other_cpus();
     arch::resume(&context)
 }
@@ -1584,58 +1310,151 @@ pub fn start(system: System) -> ! {
 /// Where every processor but the first joins, once set up.
 pub fn enter_secondary() -> ! {
     let mut context = Context::default();
-    with_system(|system| system.resume(&mut context, false));
+    SCHEDULER.resume(&mut context, false);
+    SCHEDULER.leaving();
     arch::resume(&context)
 }
 
 /// A thread made a system call. `context` is its state at the call and, on
 /// return, the state to resume.
 pub fn on_syscall(context: &mut Context) {
-    if context.syscall().0 == sc::YIELD && UNSERVED.load(core::sync::atomic::Ordering::Relaxed) == 0
-    {
-        // Programs that read the information page do not even get here.
-        arch::yield_pause();
-        context.set_result(OK, [0; 6]);
-        return;
+    let (number, args) = context.syscall();
+    match number {
+        sc::YIELD if !sched::anyone_waiting() => {
+            // Programs that read the information page do not even get here.
+            arch::yield_pause();
+            context.set_result(OK, [0; 6]);
+            return;
+        }
+        // The calls parallel programs make most, without the system lock.
+        sc::YIELD | sc::SLEEP | sc::FUTEX_WAIT | sc::FUTEX_WAKE
+            if scheduler_call(context, number, args) =>
+        {
+            SCHEDULER.leaving();
+            return;
+        }
+        _ => {}
     }
     with_system(|system| {
         // A thread whose process ended while this processor waited for the
         // lock is gone, and so is its call.
         let Some(caller) = system.current() else {
-            system.resume(context, false);
+            system.sched().resume(context, false);
             return;
         };
-        system.save(context);
-        let (number, args) = context.syscall();
+        system.sched().save(context);
         let rotate = system.syscall(caller, number, args);
-        system.resume(context, rotate);
+        system.sched().resume(context, rotate);
     });
 }
 
-/// This processor's timer fired: time for the next thread in line. Timed
-/// waits are ended by the first processor's.
+/// A system call the scheduler handles alone. Returns false, having
+/// changed nothing, if it needs the system: a futex word on a page the
+/// process has not used yet.
+fn scheduler_call(context: &mut Context, number: u64, args: [u64; 6]) -> bool {
+    let sched = &SCHEDULER;
+    let Some(caller) = sched.current() else {
+        // Its process ended while this processor waited for a lock.
+        sched.resume(context, false);
+        return true;
+    };
+    let Some(thread) = sched.running() else {
+        return false;
+    };
+    // Before anything makes the thread visible to other processors: a
+    // futex wake there may set its result at once, which a later save
+    // would overwrite.
+    sched.save(context);
+    let result: Result<bool, SysError> = match number {
+        sc::YIELD => {
+            sched.set_result(caller, OK, [0; 6]);
+            sched.resume(context, true);
+            return true;
+        }
+        sc::SLEEP if args[0] <= crate::time::ticks() => Ok(false),
+        sc::SLEEP => {
+            sched.sleep(caller, args[0]);
+            Ok(true)
+        }
+        sc::FUTEX_WAIT => {
+            let Some((key, _)) = sched.peek_user_u32(&thread, args[0]) else {
+                return false;
+            };
+            let deadline = args[2];
+            let expected = u32::try_from(args[1]);
+            sched
+                .futex_wait(&thread, key, (deadline != 0).then_some(deadline), || {
+                    // Read again under the bucket's lock (see
+                    // `Scheduler::futex_wait`).
+                    let (_, value) = sched
+                        .peek_user_u32(&thread, args[0])
+                        .ok_or(SysError::BadAddress)?;
+                    match expected {
+                        Err(_) => Err(SysError::InvalidArgument),
+                        Ok(expected) if expected != value => Err(SysError::TryAgain),
+                        Ok(_) if deadline != 0 && deadline <= crate::time::ticks() => {
+                            Err(SysError::TimedOut)
+                        }
+                        Ok(_) => Ok(()),
+                    }
+                })
+                .map(|()| true)
+        }
+        sc::FUTEX_WAKE => {
+            let Some((key, _)) = sched.peek_user_u32(&thread, args[0]) else {
+                return false;
+            };
+            let woken = sched.futex_wake(key, args[1]);
+            sched.set_result(caller, OK, [woken, 0, 0, 0, 0, 0]);
+            sched.resume(context, false);
+            return true;
+        }
+        _ => return false,
+    };
+    match result {
+        // Waiting now.
+        Ok(true) => {}
+        Ok(false) => sched.set_result(caller, OK, [0; 6]),
+        Err(error) => sched.set_result(caller, error as u64, [0; 6]),
+    }
+    sched.resume(context, false);
+    true
+}
+
+/// This processor's timer fired: time for the next thread in line. The
+/// first processor's also keeps the system's time: it ends timed waits,
+/// refreshes the information page, and powers off a system where nothing
+/// can happen any more.
 pub fn on_timer(context: &mut Context) {
+    let switch = |context: &mut Context| {
+        let interrupted = SCHEDULER.current();
+        SCHEDULER.resume(context, true);
+        if interrupted.is_some() && SCHEDULER.current() != interrupted {
+            SCHEDULER
+                .preemptions
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    };
+    SCHEDULER.save(context);
+    if arch::cpu_index() != 0 {
+        switch(context);
+        SCHEDULER.leaving();
+        return;
+    }
     with_system(|system| {
-        let interrupted = system.current();
-        system.save(context);
-        if arch::cpu_index() == 0 {
-            system.expire(crate::time::ticks());
-            system.wake_audit_reader();
-            system.update_info();
-        }
-        system.resume(context, true);
-        if interrupted.is_some() && system.current() != interrupted {
-            system.stats.preemptions += 1;
-        }
+        SCHEDULER.expire(crate::time::ticks());
+        system.wake_audit_reader();
+        system.update_info();
+        system.check_progress();
+        switch(context);
     });
 }
 
 /// Another processor made threads ready while this one was idle.
 pub fn on_wakeup(context: &mut Context) {
-    with_system(|system| {
-        system.save(context);
-        system.resume(context, false);
-    });
+    SCHEDULER.save(context);
+    SCHEDULER.resume(context, false);
+    SCHEDULER.leaving();
 }
 
 /// A device interrupt on `line`. A driver's line stays masked until the
@@ -1643,7 +1462,7 @@ pub fn on_wakeup(context: &mut Context) {
 pub fn on_irq(context: &mut Context, line: u8) {
     arch::irq_mask(line);
     with_system(|system| {
-        system.save(context);
+        system.sched().save(context);
         if line == arch::CONSOLE_IRQ_LINE {
             // The kernel drives the console itself: take what was typed
             // and let the line interrupt again.
@@ -1666,7 +1485,7 @@ pub fn on_irq(context: &mut Context, line: u8) {
                 }
             }
         }
-        system.resume(context, false);
+        system.sched().resume(context, false);
     });
 }
 
@@ -1676,7 +1495,7 @@ pub fn on_fault(context: &mut Context, fault: Fault) {
     with_system(|system| {
         // As in `on_syscall`: the thread may be gone already.
         let Some(tid) = system.current() else {
-            system.resume(context, false);
+            system.sched().resume(context, false);
             return;
         };
         let pid = system.threads[&tid].process;
@@ -1684,8 +1503,8 @@ pub fn on_fault(context: &mut Context, fault: Fault) {
         if let Some((address, write)) = arch::missing_page(&fault)
             && system.fault_in(pid, address, write)
         {
-            system.save(context);
-            system.resume(context, false);
+            system.sched().save(context);
+            system.sched().resume(context, false);
             return;
         }
         kprintln!(
@@ -1697,6 +1516,25 @@ pub fn on_fault(context: &mut Context, fault: Fault) {
             fault.address
         );
         system.terminate(pid, Exit::Fault(fault), false);
-        system.resume(context, false);
+        system.sched().resume(context, false);
     });
+}
+
+impl System {
+    /// Powers off when no thread can run and nothing but a thread could
+    /// change that: every processor idles, nothing is ready, no wait has a
+    /// deadline, and no thread waits for an interrupt or input. The
+    /// remaining threads wait on each other. (Suits the boot checks; a
+    /// real system would rather keep going.)
+    fn check_progress(&mut self) {
+        let interrupt_may_help = self
+            .threads
+            .values()
+            .any(|t| matches!(t.state, State::WaitIrq | State::WaitConsole));
+        let sched = self.sched();
+        if sched.all_idle() && !sched.any_deadline() && !interrupt_may_help {
+            kprintln!("no thread can continue; shutting down");
+            arch::shutdown(false)
+        }
+    }
 }

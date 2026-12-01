@@ -34,14 +34,20 @@ shell prompt. There is no AI code yet.
   itself, so processes cannot opt out or forge records. The AI daemon will be
   the process holding the capability to read that stream; it observes and
   proposes, and acts only through capabilities the user granted it.
-- **Several processors, one kernel lock.** Threads run on up to 16
-  processors at once, but only one runs in the kernel at a time: each trap
-  holds a single lock from start to end, as in seL4. Kernel work is short,
-  so this costs little, and the kernel stays as simple to reason about as
-  on one processor. A shared run queue feeds the processors; an idle one
-  is woken by an interrupt when a thread becomes ready. Processors ask
-  each other to flush translations before memory is unmapped, and to leave
-  an address space before it is freed. Yielding with nothing else to run
+- **Several processors.** Threads run on up to 16 processors at once.
+  System calls that work on capabilities, memory or messages hold one
+  system lock, as in seL4: that work is short, and the code stays as simple
+  to reason about as on one processor. Scheduling has locks of its own,
+  per thread, per processor and per group of futexes, so the calls
+  parallel programs make most (waiting on and waking a futex, yielding,
+  sleeping) do not take the system lock and rarely wait for each other.
+  Each processor has a run queue. A thread woken by a message runs on the
+  processor that sent it, as the sender usually waits for the answer next;
+  one woken by a futex goes to an idle processor, which is woken by an
+  interrupt (one per cluster of processors, not per processor). An idle
+  processor takes waiting threads from the others. Processors ask each
+  other to flush translations before memory is unmapped, and to leave an
+  address space before it is freed. Yielding with nothing else to run
   never enters the kernel: the information page says when that is so.
 - **Talking to servers.** Requests are synchronous calls on an endpoint;
   a message carries four words, optionally a capability, and up to a page
@@ -248,11 +254,12 @@ editing itself is tested on the host.
   first processor only; the others take only their own timer and
   interrupts from other processors. Processors are used only where the
   bootloader can put them in x2APIC mode; otherwise the system runs on one.
-- One kernel lock. Parallel programs that wake their threads very often
-  (candle wakes rayon's workers hundreds of times per token) stop gaining
-  from more threads sooner than on Linux: with 16 threads, Qwen2.5-1.5B
-  generates 32 tokens/s against Linux's 43 on the same machine, 38 against
-  45 with 2. The assistant uses 8 threads, which read prompts fastest.
+- Threads that synchronise very often wait longer for each other than on
+  Linux on the same machine: 16 threads meet at a barrier in 26 µs, against
+  Linux's 10 µs, and 8 threads in 9 µs against 2.4 µs. In a virtual
+  machine every wake-up interrupt costs an exit to the hypervisor.
+  Inference is not held back by this: Qwen2.5-1.5B generates as fast with 2 to 8 threads (38 tokens/s)
+  as memory allows; the assistant uses 8, which read prompts fastest.
 - Idle processors halt and are woken by an interrupt; there is no
   power management.
 - System calls enter through `syscall` but return through `iretq`.

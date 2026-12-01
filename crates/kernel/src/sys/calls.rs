@@ -88,9 +88,7 @@ impl System {
                 if args[0] <= crate::time::ticks() {
                     return_done()
                 } else {
-                    let thread = self.thread(tid);
-                    thread.deadline = Some(args[0]);
-                    thread.state = State::Sleep;
+                    self.sched().sleep(tid, args[0]);
                     Ok(Flow::Handled)
                 }
             }
@@ -117,7 +115,7 @@ impl System {
             Ok(Flow::Handled) => return false,
             Err(error) => (error as u64, [0; 6], false),
         };
-        self.thread(tid).context.set_result(status, values);
+        self.sched().set_result(tid, status, values);
         rotate
     }
 
@@ -202,11 +200,14 @@ impl System {
             }
             None => {
                 self.endpoint(via.object).senders.push_back(tid);
-                self.thread(tid).state = State::Sending {
-                    endpoint: via.object,
-                    message,
-                    call,
-                };
+                self.block_on(
+                    tid,
+                    State::Sending {
+                        endpoint: via.object,
+                        message,
+                        call,
+                    },
+                );
                 Ok(Flow::Handled)
             }
         }
@@ -235,9 +236,12 @@ impl System {
             }
             None => {
                 self.endpoint(via.object).receivers.push_back(tid);
-                self.thread(tid).state = State::Receiving {
-                    endpoint: via.object,
-                };
+                self.block_on(
+                    tid,
+                    State::Receiving {
+                        endpoint: via.object,
+                    },
+                );
             }
         }
         // Either the message is already in the caller's saved state, or the
@@ -262,7 +266,7 @@ impl System {
         self.wake(receiver, OK, [message.badge, a, b, c, d, info]);
         if call {
             self.thread(receiver).reply_to = Some(sender);
-            self.thread(sender).state = State::AwaitingReply;
+            self.block_on(sender, State::AwaitingReply);
         }
         self.audit(from, AuditKind::IpcSend, message.endpoint, a);
         self.audit(to, AuditKind::IpcRecv, message.endpoint, message.badge);
@@ -564,7 +568,7 @@ impl System {
         if clear != 0
             && let Ok((_, key)) = self.user_u32(pid, clear, Some(0))
         {
-            self.futex_wake(key, u64::MAX);
+            self.sched().futex_wake(key, u64::MAX);
         }
         if self.processes[&pid].threads == 0 {
             self.terminate(pid, Exit::Code(0), false);
@@ -576,7 +580,7 @@ impl System {
         if address >= arch::USER_END {
             return Err(SysError::BadAddress);
         }
-        self.thread(tid).thread_pointer = address;
+        self.sched().set_thread_pointer(tid, address);
         arch::set_thread_pointer(address);
         DONE
     }
@@ -590,23 +594,29 @@ impl System {
         deadline: u64,
     ) -> Result<Flow, SysError> {
         let expected = u32::try_from(expected).map_err(|_| SysError::InvalidArgument)?;
-        let (value, key) = self.user_u32(pid, address, None)?;
-        if value != expected {
-            return Err(SysError::TryAgain);
-        }
-        if deadline != 0 && deadline <= crate::time::ticks() {
-            return Err(SysError::TimedOut);
-        }
-        self.futexes.push((key, tid));
-        let thread = self.thread(tid);
-        thread.state = State::Futex;
-        thread.deadline = (deadline != 0).then_some(deadline);
+        // Makes sure the page is there; the key is its physical address.
+        let (_, key) = self.user_u32(pid, address, None)?;
+        let thread = self.sched().record(tid);
+        self.sched()
+            .futex_wait(&thread, key, (deadline != 0).then_some(deadline), || {
+                // Read again under the bucket's lock. The page stays: it is
+                // only unmapped under the system lock, which this holds.
+                // SAFETY: a user page, in the direct map; 4-aligned.
+                let value = unsafe { mm::phys_to_virt(key).cast::<u32>().read_volatile() };
+                if value != expected {
+                    Err(SysError::TryAgain)
+                } else if deadline != 0 && deadline <= crate::time::ticks() {
+                    Err(SysError::TimedOut)
+                } else {
+                    Ok(())
+                }
+            })?;
         Ok(Flow::Handled)
     }
 
     fn futex_wake_call(&mut self, pid: Pid, address: u64, count: u64) -> Result<Flow, SysError> {
         let (_, key) = self.user_u32(pid, address, None)?;
-        done(self.futex_wake(key, count))
+        done(self.sched().futex_wake(key, count))
     }
 
     // ---- processes ----
@@ -680,7 +690,7 @@ impl System {
             None if poll => Err(SysError::TryAgain),
             None => {
                 process.waiters.push(tid);
-                self.thread(tid).state = State::WaitProcess;
+                self.block_on(tid, State::WaitProcess);
                 Ok(Flow::Handled)
             }
         }
@@ -725,7 +735,7 @@ impl System {
             return Err(SysError::InvalidArgument);
         }
         notification.waiter = Some(tid);
-        self.thread(tid).state = State::WaitNotification;
+        self.block_on(tid, State::WaitNotification);
         Ok(Flow::Handled)
     }
 
@@ -749,7 +759,7 @@ impl System {
             return Err(SysError::InvalidArgument);
         }
         self.console_reader = Some(ConsoleReader { tid, address, len });
-        self.thread(tid).state = State::WaitConsole;
+        self.block_on(tid, State::WaitConsole);
         self.serve_console_reader();
         Ok(Flow::Handled)
     }
@@ -774,7 +784,7 @@ impl System {
             return Err(SysError::InvalidArgument);
         }
         self.audit_reader = Some(tid);
-        self.thread(tid).state = State::WaitAudit;
+        self.block_on(tid, State::WaitAudit);
         Ok(Flow::Handled)
     }
 
@@ -917,7 +927,7 @@ impl System {
         }
         irq.waiter = Some(tid);
         arch::irq_unmask(irq.line);
-        self.thread(tid).state = State::WaitIrq;
+        self.block_on(tid, State::WaitIrq);
         Ok(Flow::Handled)
     }
 

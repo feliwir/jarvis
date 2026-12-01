@@ -66,6 +66,19 @@ pub fn end_of_interrupt() {
     unsafe { write_msr(EOI, 0) };
 }
 
+/// Destination mode: logical (x2APIC clusters) instead of physical.
+const ICR_LOGICAL: u64 = 1 << 11;
+
+/// Sends `vector` to the processors of x2APIC cluster `cluster` whose
+/// bits are set in `members`, with a single write: their logical ids are
+/// the cluster in the upper half and one bit each in the lower (Intel SDM
+/// 10.12.10.2).
+pub fn send_cluster(cluster: u32, members: u16, vector: u64) {
+    let destination = (cluster as u64) << 16 | members as u64;
+    // SAFETY: a fixed interrupt to a vector the kernel handles.
+    unsafe { write_msr(ICR, destination << 32 | ICR_LOGICAL | ICR_ASSERT | vector) };
+}
+
 /// Sends `vector` to the processor with local APIC id `apic_id`.
 pub fn send(apic_id: u32, vector: u64) {
     // SAFETY: a fixed interrupt to a vector the kernel handles.

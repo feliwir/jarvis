@@ -32,7 +32,7 @@
 //! - `paging::AddressSpace`: create, edit, activate and destroy page tables
 //! - processors: `cpu_count()`, `cpu_index()`,
 //!   `start_other_cpus()` (each then calls [`crate::sys::enter_secondary`]),
-//!   `wake_cpu(index)` (which calls [`crate::sys::on_wakeup`] there),
+//!   `wake_cpus(mask)` (which calls [`crate::sys::on_wakeup`] there),
 //!   `shoot_down(mask, evict)` and `poll_requests()` (see the x86_64
 //!   `smp` module); every processor's timer calls [`crate::sys::on_timer`],
 //!   the first one's also [`crate::time::tick`]

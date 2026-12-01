@@ -104,6 +104,20 @@ impl AddressSpace {
         Some(Self { root })
     }
 
+    /// The address space with root table `root`.
+    ///
+    /// # Safety
+    /// `root` must be the root of a live address space, which must stay
+    /// live while the handle is used.
+    pub unsafe fn from_root(root: u64) -> Self {
+        Self { root }
+    }
+
+    /// Physical address of the root table, for [`from_root`](Self::from_root).
+    pub fn root(&self) -> u64 {
+        self.root
+    }
+
     /// Makes the CPU run in this address space.
     pub fn activate(&self) {
         if active_root() != self.root {

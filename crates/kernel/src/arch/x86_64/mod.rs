@@ -16,8 +16,8 @@ use super::{BootInfo, MemRegion};
 
 pub use fpu::FpuState;
 pub use smp::{
-    count as cpu_count, index as cpu_index, poll_requests, shoot_down,
-    start_others as start_other_cpus, wake as wake_cpu,
+    MAX_CPUS, count as cpu_count, index as cpu_index, poll_requests, shoot_down,
+    start_others as start_other_cpus, wake_many as wake_cpus,
 };
 pub use trap::{TrapFrame as Context, resume};
 
