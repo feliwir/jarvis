@@ -152,6 +152,7 @@ impl App for Assistant {
                         .el(),
                         text_input(self.draft.clone(), "Ask Jarvis…", Message::Edit)
                             .on_submit(Message::Send)
+                            .autofocus()
                             .el()
                             .grow(1.0),
                         button(

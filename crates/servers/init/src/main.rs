@@ -2850,25 +2850,33 @@ fn start_desktop(
     if let Some(path) = screenshot {
         screenshot_env.push(path);
     }
-    let env = [
-        "PATH=/bin",
-        "HOME=/root",
-        "TERM=vt100",
-        "XDG_RUNTIME_DIR=/run/user/0",
-        "DESKTOP_START=/bin/assistant",
-        "JARVIS_MEMORY_MB=256",
-        &geometry,
-        &input,
-        &screenshot_env,
-        "DESKTOP_SCREENSHOT_AFTER=8",
-        "DESKTOP_DEBUG=1",
-        "UI_DEBUG=1",
+    let debug = screenshot.is_some()
+        || table
+            .command_line()
+            .split(' ')
+            .any(|word| word == "desktop-debug");
+    let mut env: [&str; 14] = [""; 14];
+    let mut env_count = 0;
+    let wanted = [
+        (true, "PATH=/bin"),
+        (true, "HOME=/root"),
+        (true, "TERM=vt100"),
+        (true, "XDG_RUNTIME_DIR=/run/user/0"),
+        (true, "DESKTOP_START=/bin/assistant"),
+        (true, "JARVIS_MEMORY_MB=256"),
+        (true, &geometry),
+        (true, &input),
+        (screenshot.is_some(), &screenshot_env),
+        (screenshot.is_some(), "DESKTOP_SCREENSHOT_AFTER=8"),
+        (debug, "DESKTOP_DEBUG=1"),
+        (debug, "UI_DEBUG=1"),
     ];
-    let env_count = if screenshot.is_some() {
-        env.len()
-    } else {
-        env.len() - 2
-    };
+    for (on, entry) in wanted {
+        if on {
+            env[env_count] = entry;
+            env_count += 1;
+        }
+    }
     let program = root
         .open(buffer, "bin/desktop", READ_ACCESS, 0)
         .map_err(|_| not_found)?;

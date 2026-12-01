@@ -83,29 +83,45 @@ struct Window<A: App> {
 
 impl<A: App + 'static> Window<A> {
     fn handle_events(&mut self, events: Vec<Event>) {
-        if events.is_empty() {
-            return;
-        }
-        let mut messages = Vec::new();
         let mut requests = Vec::new();
-        let Some(frame) = self.frame.as_mut() else {
-            return;
-        };
-        let mut cx = Context {
-            fonts: &mut self.fonts,
-            state: &mut self.state,
-            messages: &mut messages,
-            repaint: false,
-            requests: &mut requests,
-        };
         for event in &events {
+            let Some(frame) = self.frame.as_mut() else {
+                return;
+            };
+            let mut messages = Vec::new();
+            let mut cx = Context {
+                fonts: &mut self.fonts,
+                state: &mut self.state,
+                messages: &mut messages,
+                repaint: false,
+                requests: &mut requests,
+            };
             frame.event(event, &mut cx);
-        }
-        let repaint = cx.repaint;
-        self.repaint |= repaint;
-        for message in messages {
-            self.app.update(message);
-            self.dirty = true;
+            self.repaint |= cx.repaint;
+            if messages.is_empty() {
+                continue;
+            }
+            for message in messages {
+                self.app.update(message);
+            }
+            // The next event must see what this one changed (each key
+            // builds on the text the one before left), so the view is
+            // built again now, not at the next frame.
+            let (width, height) = self.size;
+            let mut no_messages = Vec::new();
+            let mut cx = Context {
+                fonts: &mut self.fonts,
+                state: &mut self.state,
+                messages: &mut no_messages,
+                repaint: false,
+                requests: &mut requests,
+            };
+            self.frame = Some(Frame::new(
+                self.app.view(),
+                Size::new(width as f64, height as f64),
+                &mut cx,
+            ));
+            self.repaint = true;
         }
         for request in requests {
             match request {

@@ -575,6 +575,12 @@ fn main() {
             }
         }
         for event in desktop.input.read() {
+            if debug && let input::Happened::Key(code, pressed) = event {
+                eprintln!(
+                    "desktop: key {code} {}",
+                    if pressed { "down" } else { "up" }
+                );
+            }
             input::apply(&mut desktop, event);
         }
         if let Err(error) = display.dispatch_clients(&mut desktop) {

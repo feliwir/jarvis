@@ -22,6 +22,7 @@
 #   JARVIS_DISK_SIZE  size of a newly made data disk (default 8G, sparse)
 #   JARVIS_DISK, JARVIS_SCRATCH  other image files for the data and scratch
 #               disks, e.g. to run a second machine next to one in use
+#   JARVIS_DISPLAY  QEMU's display (default: none, or gtk for the desktop)
 #   JARVIS_EXTRA  more programs (paths, space-separated) to put on the boot
 #               image; init installs them in /bin like the others
 set -euo pipefail
@@ -219,6 +220,9 @@ display=(-display none)
 case " $command_line " in
     *" desktop "*) display=(-display gtk,zoom-to-fit=off) ;;
 esac
+# JARVIS_DISPLAY overrides it: `none` to drive the desktop through QEMU's
+# monitor (screendump, sendkey), say.
+if [ -n "${JARVIS_DISPLAY:-}" ]; then display=(-display "$JARVIS_DISPLAY"); fi
 
 echo "run-x86: booting; the checks take a little while before the shell appears" >&2
 "$qemu" \

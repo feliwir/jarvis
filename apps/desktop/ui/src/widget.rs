@@ -890,6 +890,7 @@ pub struct TextInput<M> {
     rect: Rect,
     style: TextStyle,
     laid: Option<gfx::Text>,
+    autofocus: bool,
 }
 
 pub fn text_input<M: Clone + 'static>(
@@ -905,6 +906,7 @@ pub fn text_input<M: Clone + 'static>(
         rect: Rect::ZERO,
         style: TextStyle::sans(BODY),
         laid: None,
+        autofocus: false,
     }
 }
 
@@ -912,6 +914,13 @@ impl<M: Clone + 'static> TextInput<M> {
     /// Sent when Enter is pressed.
     pub fn on_submit(mut self, message: M) -> Self {
         self.on_submit = Some(message);
+        self
+    }
+
+    /// Takes the keyboard when nothing else has it, so typing goes here
+    /// from the start.
+    pub fn autofocus(mut self) -> Self {
+        self.autofocus = true;
         self
     }
 
@@ -938,6 +947,11 @@ impl<M: Clone + 'static> Widget<M> for TextInput<M> {
         let laid = cx.fonts.layout(shown, &self.style, None);
         let height = (self.style.size * self.style.line_height) as f64 + 2.0 * SPACE_2;
         self.laid = Some(laid);
+        if self.autofocus && cx.state.focus.is_none() {
+            cx.state.focus = Some(path.clone());
+            let len = self.value.len();
+            cx.state.get::<Editing>(path).cursor = len;
+        }
         let editing = cx.state.get::<Editing>(path);
         editing.cursor = editing.cursor.min(self.value.len());
         let width = if max.width.is_finite() {
