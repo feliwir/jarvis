@@ -5,7 +5,7 @@
 //! kernel never looks at an image (but for init's, which nobody else is
 //! there to load).
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use jarvis_abi::elf::{Elf, MACHINE_X86_64, Segment};
 
@@ -28,6 +28,10 @@ const IMAGE_WINDOW: u64 = 0x0000_0060_0000_0000;
 const SEGMENT_WINDOW: u64 = 0x0000_0068_0000_0000;
 /// One thread at a time uses the windows.
 static LOADING: AtomicBool = AtomicBool::new(false);
+/// The image left mapped at [`IMAGE_WINDOW`], as its handle: a program
+/// started many times, as servers do with theirs, is mapped once. Changed
+/// only while `LOADING` is held.
+static MAPPED_IMAGE: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Starts a program from the ELF image in `image` (`length` bytes of it),
 /// giving it `budget` frames out of this process's own and copies of up
@@ -66,17 +70,35 @@ fn load(process: CapId, image: CapId, length: u64) -> Result<u64, SysError> {
     {
         yield_now();
     }
-    let loaded = map(image, IMAGE_WINDOW, 0).and_then(|()| {
-        // SAFETY: the image was just mapped there, readable, and is at
-        // least `length` bytes; the mapping stays until this is done.
+    let loaded = map_image(image).and_then(|()| {
+        // SAFETY: the image is mapped there, readable, and is at least
+        // `length` bytes; the mapping stays while `LOADING` is held.
         let bytes =
             unsafe { core::slice::from_raw_parts(IMAGE_WINDOW as *const u8, length as usize) };
-        let loaded = load_image(process, bytes);
-        let _ = unmap(IMAGE_WINDOW);
-        loaded
+        load_image(process, bytes)
     });
     LOADING.store(false, Ordering::Release);
     loaded
+}
+
+/// Has `image` mapped at [`IMAGE_WINDOW`]. It stays mapped afterwards:
+/// mapping a whole image costs far more than loading from it, and the
+/// next program started is often the same. The mapping lives no longer
+/// than the capability, which the caller's `memory_size` call just showed
+/// to be good: if it is the one mapped, the mapping is still there.
+fn map_image(image: CapId) -> Result<(), SysError> {
+    let mapped = MAPPED_IMAGE.load(Ordering::Relaxed);
+    if mapped == image.to_raw() {
+        return Ok(());
+    }
+    if mapped != u64::MAX {
+        // Gone already if its capability is.
+        let _ = unmap(IMAGE_WINDOW);
+        MAPPED_IMAGE.store(u64::MAX, Ordering::Relaxed);
+    }
+    map(image, IMAGE_WINDOW, 0)?;
+    MAPPED_IMAGE.store(image.to_raw(), Ordering::Relaxed);
+    Ok(())
 }
 
 fn load_image(process: CapId, image: &[u8]) -> Result<u64, SysError> {

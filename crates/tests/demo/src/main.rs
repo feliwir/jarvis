@@ -248,11 +248,14 @@ fn server(endpoint: Option<CapId>) {
 /// the other's.
 fn spinner(variant: u64) {
     let value = 0x1111_1111_1111_1111_u64.wrapping_mul(variant + 1);
-    let (first, last) = hold_vector_registers(value, 60_000_000);
+    // Long enough that the spinners, started one after another, all run
+    // at once for several ticks: there are more of them than processors,
+    // so the timer has to take turns.
+    let (first, last) = hold_vector_registers(value, 200_000_000);
     check(first == value && last == value, 2);
     if avx_enabled() {
         // The upper halves of the AVX registers are saved too.
-        let (first, last) = hold_avx_registers(value, 30_000_000);
+        let (first, last) = hold_avx_registers(value, 100_000_000);
         check(first == value && last == value, 3);
     }
 }
