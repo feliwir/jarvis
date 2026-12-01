@@ -1402,7 +1402,14 @@ impl System {
 
     /// See [`Scheduler::evict`].
     fn evict_process(&mut self, pid: Pid) {
-        self.sched().evict(pid, &self.kernel_space);
+        let Some(root) = self.processes[&pid]
+            .space
+            .as_ref()
+            .map(|space| space.root())
+        else {
+            return;
+        };
+        self.sched().evict(pid, root, &self.kernel_space);
     }
 }
 

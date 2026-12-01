@@ -40,6 +40,8 @@ struct PerCpu {
     index: AtomicU64,
     apic_id: AtomicU32,
     requests: AtomicU32,
+    /// For an eviction: the root of the address space to leave.
+    evict_root: AtomicU64,
 }
 
 static PER_CPU: [PerCpu; MAX_CPUS] = [const {
@@ -49,6 +51,7 @@ static PER_CPU: [PerCpu; MAX_CPUS] = [const {
         index: AtomicU64::new(0),
         apic_id: AtomicU32::new(0),
         requests: AtomicU32::new(0),
+        evict_root: AtomicU64::new(0),
     }
 }; MAX_CPUS];
 
@@ -185,12 +188,18 @@ pub fn wake_many(cpus: u64) {
 }
 
 /// Has every processor in `cpus` (a bit mask; never this one) drop its
-/// translations of the address space it runs in, and with `evict`, leave
-/// that space and stop running the thread it had. Returns once all have.
-pub fn shoot_down(cpus: u64, evict: bool) {
-    let request = if evict { EVICT } else { FLUSH };
+/// translations of the address space it runs in, and with `evict` (the
+/// root of an address space), leave that space and stop running the thread
+/// it had, if it still runs in it: by the time the request arrives, it may
+/// have moved on to another, whose thread must not be touched. Returns
+/// once all have.
+pub fn shoot_down(cpus: u64, evict: Option<u64>) {
+    let request = if evict.is_some() { EVICT } else { FLUSH };
     let targets = || (0..count()).filter(move |cpu| cpus & 1 << cpu != 0);
     for cpu in targets() {
+        if let Some(root) = evict {
+            PER_CPU[cpu].evict_root.store(root, Ordering::Relaxed);
+        }
         PER_CPU[cpu].requests.fetch_or(request, Ordering::AcqRel);
         apic::send(
             PER_CPU[cpu].apic_id.load(Ordering::Relaxed),
@@ -221,11 +230,15 @@ pub(super) fn handle_requests(frame: Option<&mut TrapFrame>) {
         return;
     }
     if requests & EVICT != 0 {
-        paging::activate_kernel_space();
-        if let Some(frame) = frame
-            && frame.is_from_user()
-        {
-            *frame = TrapFrame::idle();
+        // Only from the space being freed: this processor may have moved on
+        // to another since the request was made.
+        if paging::is_active(block.evict_root.load(Ordering::Relaxed)) {
+            paging::activate_kernel_space();
+            if let Some(frame) = frame
+                && frame.is_from_user()
+            {
+                *frame = TrapFrame::idle();
+            }
         }
     } else {
         paging::flush_user();

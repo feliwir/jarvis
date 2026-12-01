@@ -233,15 +233,16 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
             }
         }
     }
-    // One spinner more than there are processors, so the timer has to
+    // Two spinners more than there are processors, so the timer has to
     // share one between them, and the registers are checked across real
-    // preemptions.
+    // preemptions. (With one more only, the spinner left over can take the
+    // processor init frees when it waits.)
     let cpus = system_info().cpus.max(1);
     let mut extra_spinners = [None; 16];
     for (variant, slot) in extra_spinners
         .iter_mut()
         .enumerate()
-        .take(cpus as usize - 1)
+        .take(cpus as usize)
     {
         let arg = role::SPINNER | (variant as u64 + 2) << 8;
         *slot = spawn(image, image_size, 64, arg, [None, None]).ok();

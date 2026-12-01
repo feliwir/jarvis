@@ -38,6 +38,11 @@ pub fn remember_kernel_space() {
     KERNEL_ROOT.store(active_root(), Ordering::Relaxed);
 }
 
+/// Whether this processor runs in the address space with root `root`.
+pub fn is_active(root: u64) -> bool {
+    active_root() == root
+}
+
 /// Switches this processor to the kernel's own address space.
 pub fn activate_kernel_space() {
     let root = KERNEL_ROOT.load(Ordering::Relaxed);

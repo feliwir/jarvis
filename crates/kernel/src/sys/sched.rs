@@ -513,7 +513,7 @@ impl Scheduler {
             }
         }
         if running != 0 {
-            arch::shoot_down(running, false);
+            arch::shoot_down(running, None);
         }
     }
 
@@ -521,7 +521,7 @@ impl Scheduler {
     /// and every processor that has the space loaded leaves it. A
     /// processor that ran one of the threads drops it by itself at its
     /// next switch, as it is dead.
-    pub fn evict(&self, pid: Pid, kernel_space: &AddressSpace) {
+    pub fn evict(&self, pid: Pid, root: u64, kernel_space: &AddressSpace) {
         // Dead first, so no processor takes one of them up again.
         for thread in acquire(&self.table).values() {
             let mut run = acquire(thread);
@@ -546,7 +546,7 @@ impl Scheduler {
         if others == 0 {
             return;
         }
-        arch::shoot_down(others, true);
+        arch::shoot_down(others, Some(root));
         for cpu in (0..self.cpu_count()).filter(|cpu| others & 1 << cpu != 0) {
             let mut state = acquire(&self.cpus[cpu].state);
             // It may have moved on to another process already.
@@ -679,12 +679,17 @@ impl Scheduler {
         if !address.is_multiple_of(4) {
             return None;
         }
-        let root = acquire(thread).root;
-        // SAFETY: as in `resume`. The tables cannot be freed while this
-        // processor runs one of the process's threads, nor the frame: both
-        // wait for this processor to acknowledge, which it does only in
-        // user mode or while waiting for a lock.
-        let space = unsafe { AddressSpace::from_root(root) };
+        // Held throughout: ending the process marks the thread dead under
+        // this lock before anything of its address space is freed, so the
+        // tables and the frame stay while it is held. (This processor
+        // answers requests while it waits for a lock, so being the one
+        // that runs the thread is not enough.)
+        let run = acquire(thread);
+        if run.dead {
+            return None;
+        }
+        // SAFETY: see above.
+        let space = unsafe { AddressSpace::from_root(run.root) };
         let phys = space.translate_user(address, false)?;
         // SAFETY: a user page, so allocated RAM in the direct map; aligned
         // and within one page.

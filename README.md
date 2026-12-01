@@ -193,10 +193,10 @@ capabilities it needs, and verifies the outcome:
   Both also try things they hold no right for (guessed handles, the wrong
   direction on the endpoint, adding rights or changing a badge when copying a
   capability, pointers into kernel memory) and must be refused.
-- **spinner-a**, **spinner-b**, and one more spinner for each further
-  processor, compute without calling the kernel, each with its own values
-  in vector registers, the upper halves of the AVX registers included where
-  the CPU has AVX. There is one more of them than there are processors, so
+- **spinner-a**, **spinner-b**, and one more spinner for each processor,
+  compute without calling the kernel, each with its own values in vector
+  registers, the upper halves of the AVX registers included where the CPU
+  has AVX. There are two more of them than there are processors, so
   the timer must preempt them, and they fail if the kernel mixes up their
   floating-point state, also when a thread moves between processors.
 - **intruder** reads kernel memory, and **old-entry** tries the closed
