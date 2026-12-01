@@ -144,6 +144,18 @@ impl System {
                 process.space.is_some(),
                 "running process {pid} has no address space"
             );
+            // What it leaves behind goes to its parent, which must be
+            // there to take it. Only init has none.
+            rule!(
+                match process.parent {
+                    Some(parent) => self
+                        .processes
+                        .get(&parent)
+                        .is_some_and(|p| p.exit.is_none()),
+                    None => self.init == Some(pid),
+                },
+                "the parent of running process {pid} is not running"
+            );
             // Mappings lie in user memory and do not overlap.
             let mut ranges: Vec<(u64, u64)> = process
                 .mappings

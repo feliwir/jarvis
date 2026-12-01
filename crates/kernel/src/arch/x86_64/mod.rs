@@ -2,6 +2,7 @@ mod apic;
 mod fpu;
 mod gdt;
 mod limine;
+mod mmu;
 pub mod paging;
 mod pic;
 mod port;

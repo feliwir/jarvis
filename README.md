@@ -158,6 +158,7 @@ sudo apt install qemu-system-x86 ovmf
 | Command | Does |
 |---------|------|
 | `cargo test` | Host unit tests for the libraries |
+| `cargo test -p jarvis-kernel` | Runs the kernel's own logic on the host, on simulated memory: 200000 random system calls, with the kernel's invariants checked after each |
 | `cargo build-x86` | Builds the kernel and all programs for `x86_64-unknown-none` |
 | `cargo lint-x86` | Runs clippy on them |
 | `cargo run-x86` | Boots them in QEMU and runs the boot checks; from a terminal, then a login prompt (root has no password until set with `passwd`; Ctrl-D at the prompt powers off) |

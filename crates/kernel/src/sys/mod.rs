@@ -43,6 +43,8 @@ mod calls;
 mod invariants;
 mod load;
 mod sched;
+#[cfg(all(test, not(target_os = "none")))]
+mod tests;
 
 use sched::{SCHEDULER, Scheduler};
 
@@ -1343,6 +1345,14 @@ impl System {
                 break;
             }
             heir = ancestor.parent;
+        }
+        // Its children are the heir's from here on: a process's parent is
+        // always one that runs, so that what the child leaves behind has
+        // somewhere to go even after this one's record is gone.
+        for process in self.processes.values_mut() {
+            if process.parent == Some(pid) {
+                process.parent = heir;
+            }
         }
         // What it made and others still use: the heir pays from here on.
         let mut inherited = 0;

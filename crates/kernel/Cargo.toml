@@ -7,7 +7,6 @@ license.workspace = true
 
 [[bin]]
 name = "jarvis-kernel"
-test = false
 bench = false
 
 [dependencies]

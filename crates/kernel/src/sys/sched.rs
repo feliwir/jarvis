@@ -441,6 +441,21 @@ impl Scheduler {
         woken
     }
 
+    /// Whether `tid` could make a system call: it waits for nothing the
+    /// scheduler knows of.
+    #[cfg(test)]
+    pub fn is_ready(&self, tid: Tid) -> bool {
+        self.lookup(tid)
+            .is_some_and(|thread| acquire(&thread).status == Status::Ready)
+    }
+
+    /// The registers of `tid`, as a test last left or the system last
+    /// set them.
+    #[cfg(test)]
+    pub fn context(&self, tid: Tid) -> Option<Context> {
+        self.lookup(tid).map(|thread| acquire(&thread).context)
+    }
+
     /// The thread record of `tid`, for a futex wait by the system.
     pub fn record(&self, tid: Tid) -> Thread {
         self.thread(tid)

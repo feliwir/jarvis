@@ -1,5 +1,7 @@
 //! Kernel memory management: physical frames and the kernel heap.
 
+#[cfg(not(target_os = "none"))]
+use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -22,15 +24,20 @@ const HEAP_LIMIT: u64 = 64 * 1024 * 1024 * 1024;
 // allocate frames or heap memory.
 static DIRECT_MAP_OFFSET: AtomicU64 = AtomicU64::new(0);
 static FRAMES: SpinLock<Option<FrameBitmap<'static>>> = SpinLock::new(None);
+#[cfg(target_os = "none")]
 static HEAP: SpinLock<Heap> = SpinLock::new(Heap::empty());
+#[cfg(target_os = "none")]
 /// Bytes of the heap's range that are mapped. Changed under the heap's lock.
 static HEAP_MAPPED: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(target_os = "none")]
 struct KernelAllocator;
 
+#[cfg(target_os = "none")]
 #[global_allocator]
 static ALLOCATOR: KernelAllocator = KernelAllocator;
 
+#[cfg(target_os = "none")]
 // SAFETY: `Heap` hands out non-overlapping blocks that satisfy the layout,
 // and the lock serialises access.
 unsafe impl GlobalAlloc for KernelAllocator {
@@ -91,10 +98,12 @@ pub fn free_frames() -> usize {
     FRAMES.lock().as_ref().map_or(0, FrameBitmap::free_count)
 }
 
+#[cfg(target_os = "none")]
 pub fn heap_free_bytes() -> usize {
     HEAP.lock().free_bytes()
 }
 
+#[cfg(target_os = "none")]
 /// Sets up the frame allocator and the heap. Call once, before anything
 /// allocates.
 pub fn init(boot: &BootInfo) {
@@ -114,6 +123,7 @@ pub fn alloc_zeroed_frame() -> Option<u64> {
     Some(frame)
 }
 
+#[cfg(target_os = "none")]
 /// Maps `frames` one after another at the kernel window, runs `f` on the
 /// first `len` bytes of them, and removes the mapping again. `None` if they
 /// do not fit the window or `len` exceeds them.
@@ -149,6 +159,7 @@ pub fn with_window<R>(frames: &[u64], len: usize, f: impl FnOnce(&[u8]) -> R) ->
     result
 }
 
+#[cfg(target_os = "none")]
 /// Creates all page tables for the window now. While only the kernel's
 /// address space exists, so that every address space created later shares
 /// them (they copy the kernel half's top-level entries); and once, so that
@@ -170,6 +181,7 @@ fn init_window() {
     free_frame(frame);
 }
 
+#[cfg(target_os = "none")]
 fn init_frames(boot: &BootInfo) {
     let end = boot
         .usable()
@@ -207,12 +219,14 @@ fn init_frames(boot: &BootInfo) {
     *FRAMES.lock() = Some(bitmap);
 }
 
+#[cfg(target_os = "none")]
 fn init_heap() {
     if !grow_heap(&mut HEAP.lock(), HEAP_SIZE) {
         panic!("out of memory mapping the kernel heap");
     }
 }
 
+#[cfg(target_os = "none")]
 /// Maps at least `bytes` more at the end of the heap and hands them to it.
 /// Returns false, with the heap as it was, if the frames or the room for
 /// them are not there.
@@ -256,7 +270,41 @@ fn grow_heap(heap: &mut Heap, bytes: u64) -> bool {
     true
 }
 
+#[cfg(target_os = "none")]
 /// Bytes the heap has mapped: what the kernel's own records take, at most.
 pub fn heap_mapped_bytes() -> u64 {
     HEAP_MAPPED.load(Ordering::Relaxed)
+}
+
+/// Sets up `frames` frames of simulated memory for the host build: a
+/// block of the host's memory, never given back. Frame 0 stays unused, as
+/// on a machine, so that address 0 can mean "none".
+#[cfg(not(target_os = "none"))]
+pub fn init_host(frames: usize) {
+    let layout = Layout::from_size_align(frames * PAGE_SIZE as usize, PAGE_SIZE as usize)
+        .expect("a layout for the simulated memory");
+    // SAFETY: the layout has a size.
+    let ram = unsafe { std::alloc::alloc_zeroed(layout) };
+    assert!(!ram.is_null(), "no memory for the simulated memory");
+    DIRECT_MAP_OFFSET.store(ram as u64, Ordering::Relaxed);
+    let words = Vec::leak(vec![0u64; FrameBitmap::words_for(frames)]);
+    let mut bitmap = FrameBitmap::new(words, frames);
+    bitmap.mark_free(1, frames - 1);
+    *FRAMES.lock() = Some(bitmap);
+}
+
+/// As on a machine, by copying: the host build has no kernel mappings.
+#[cfg(not(target_os = "none"))]
+pub fn with_window<R>(frames: &[u64], len: usize, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    if len as u64 > frames.len() as u64 * PAGE_SIZE {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(frames.len() * PAGE_SIZE as usize);
+    for &frame in frames {
+        // SAFETY: a frame of a memory object, in the simulated memory.
+        bytes.extend_from_slice(unsafe {
+            core::slice::from_raw_parts(phys_to_virt(frame), PAGE_SIZE as usize)
+        });
+    }
+    Some(f(&bytes[..len]))
 }

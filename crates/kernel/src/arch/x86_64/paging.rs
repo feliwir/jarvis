@@ -3,8 +3,13 @@
 //! The upper half of every address space is the kernel's and is shared: all
 //! spaces point at the same kernel page tables. The lower half belongs to
 //! the task. Page-table frames are reached through the direct map.
+//!
+//! The tables are plain memory; only loading one and dropping cached
+//! translations touch the processor, through `mmu`. The host build, which
+//! runs the kernel's logic in tests, uses this same code over its own
+//! `mmu` and simulated memory.
 
-use core::arch::asm;
+use super::mmu;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::{MapError, MapFlags, PAGE_SIZE, USER_END};
@@ -48,17 +53,16 @@ pub fn activate_kernel_space() {
     let root = KERNEL_ROOT.load(Ordering::Relaxed);
     if root != 0 && active_root() != root {
         // SAFETY: as in `AddressSpace::activate`.
-        unsafe { asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags)) };
+        unsafe { mmu::set_root(root) };
     }
 }
 
 /// Drops this processor's cached translations of the user half (and of
 /// any kernel page not marked global).
 pub fn flush_user() {
-    // SAFETY: reloading CR3 with its own value only empties the TLB.
-    unsafe {
-        asm!("mov {tmp}, cr3", "mov cr3, {tmp}", tmp = out(reg) _, options(nostack, preserves_flags))
-    };
+    // SAFETY: loading the root that is loaded already only empties the
+    // translation cache.
+    unsafe { mmu::set_root(mmu::root()) };
 }
 
 /// Index into the table at `level` (3 is the root, 0 holds the pages).
@@ -71,10 +75,7 @@ fn table(phys: u64) -> *mut Table {
 }
 
 fn active_root() -> u64 {
-    let cr3: u64;
-    // SAFETY: reading CR3 has no side effects.
-    unsafe { asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags)) };
-    cr3 & ADDRESS
+    mmu::root() & ADDRESS
 }
 
 /// A set of page tables. This is a handle: dropping it frees nothing, see
@@ -130,7 +131,7 @@ impl AddressSpace {
         if active_root() != self.root {
             // SAFETY: every address space maps the kernel identically, so
             // the code and stack in use stay valid across the switch.
-            unsafe { asm!("mov cr3, {}", in(reg) self.root, options(nostack, preserves_flags)) };
+            unsafe { mmu::set_root(self.root) };
         }
     }
 
@@ -138,7 +139,7 @@ impl AddressSpace {
     /// it holds for it, even if it is the active one.
     pub fn activate_flushing(&self) {
         // SAFETY: as in `activate`.
-        unsafe { asm!("mov cr3, {}", in(reg) self.root, options(nostack, preserves_flags)) };
+        unsafe { mmu::set_root(self.root) };
     }
 
     /// Walks to the entry for the page at `virt`. With `create`, missing
@@ -281,7 +282,7 @@ impl AddressSpace {
             // had it mapped. User mappings are covered by the flush the
             // kernel requests whenever it unmaps; kernel ones are not.
             if !flags.user {
-                asm!("invlpg [{}]", in(reg) virt, options(nostack, preserves_flags));
+                mmu::invalidate(virt);
             }
         }
         Ok(())
@@ -302,7 +303,7 @@ impl AddressSpace {
             }
             let phys = *entry & ADDRESS;
             *entry = 0;
-            asm!("invlpg [{}]", in(reg) virt, options(nostack, preserves_flags));
+            mmu::invalidate(virt);
             Some(phys)
         }
     }

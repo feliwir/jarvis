@@ -54,6 +54,8 @@ jobs:
           (cd fuzz && cargo fmt --check)
       - name: Host tests of the portable crates
         run: cargo test
+      - name: The kernel under random system calls, on the host
+        run: cargo test -p jarvis-kernel
       - name: Host tests of the apps
         run: cd apps && cargo test --target x86_64-unknown-linux-gnu
       - name: Clippy on the kernel and the system programs

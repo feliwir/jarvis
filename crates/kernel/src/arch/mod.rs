@@ -44,10 +44,17 @@
 //! and calls [`crate::kmain`] once the machine is in a state where portable
 //! Rust can run: traps are handled, interrupts are still off.
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod x86_64;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub use x86_64::*;
+
+// Not a machine: the kernel's logic as a program on the development
+// machine, for tests.
+#[cfg(not(target_os = "none"))]
+mod host;
+#[cfg(not(target_os = "none"))]
+pub use host::*;
 
 /// Size of a page and of a physical frame, on every supported architecture.
 pub const PAGE_SIZE: u64 = 4096;
