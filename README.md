@@ -128,8 +128,8 @@ shell prompt. There is no AI code yet.
 | `crates/console` | The terminal server |
 | `crates/pipe` | Pipes, the null device and random bytes |
 | `crates/procmgr` | The process manager: Unix processes, exits and signals |
-| `crates/pci` | PCI configuration space: devices, BARs, capabilities |
-| `crates/blk` | The virtio block driver: a disk as a file |
+| `crates/drivers/pci` | PCI configuration space: devices, BARs, capabilities |
+| `crates/drivers/virtio-blk` | The virtio block driver: a disk as a file |
 | `crates/ext2` | The ext2 file system, over any byte-addressed device |
 | `crates/ext2fs` | The ext2 file system server |
 | `crates/demo` | Test program init starts in many roles |

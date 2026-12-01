@@ -12,5 +12,5 @@ bench = false
 
 [dependencies]
 jarvis-user = { path = "../user" }
-jarvis-pci = { path = "../pci" }
+jarvis-pci = { path = "../drivers/pci" }
 jarvis-proto = { path = "../proto" }
