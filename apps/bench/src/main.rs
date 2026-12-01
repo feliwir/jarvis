@@ -11,9 +11,12 @@
 //!   of a parallel program do between steps
 //! - mutex: all threads increment one counter under a mutex
 //! - spawn: start and join a thread that does nothing
-//! - stat, read: file metadata and reading a 1 MiB file from /tmp
+//! - stat: file metadata
+//! - write, read: a 1 MiB file, in /tmp and (on Jarvis) on the data disk;
+//!   read open: the same, with the file kept open (only the transfer)
 //!
-//! `bench [seconds per test]`, default 1.
+//! `bench [seconds per test]`, default 1. `bench [seconds] parts` instead
+//! times the steps of opening and reading a file.
 
 use std::hint::black_box;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -208,6 +211,10 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(1.0);
     let run = Duration::from_secs_f64(seconds);
+    if std::env::args().nth(2).as_deref() == Some("parts") {
+        parts(run);
+        return;
+    }
     let counts = thread_counts();
     println!("test   threads                    result  vs 1 thread");
 
@@ -266,12 +273,63 @@ fn main() {
         black_box(std::fs::metadata("/").unwrap());
     });
     line("stat", 1, format!("{:.2} µs each", 1e6 / stats), None);
-    let path = "/tmp/bench-read";
-    if std::fs::write(path, vec![7u8; 1 << 20]).is_ok() {
+    // In memory (/tmp) and, on Jarvis, on the data disk.
+    for directory in ["/tmp", "/mnt/data"] {
+        let path = format!("{directory}/bench-file");
+        let data = vec![7u8; 1 << 20];
+        if std::fs::write(&path, &data).is_err() {
+            continue;
+        }
+        let writes = repeat(run, || std::fs::write(&path, &data).unwrap());
+        line("write", 1, format!("{writes:.0} MB/s, {directory}"), None);
         let reads = repeat(run, || {
-            black_box(std::fs::read(path).unwrap());
+            black_box(std::fs::read(&path).unwrap());
         });
-        line("read", 1, format!("{:.0} MB/s (1 MiB file)", reads), None);
-        let _ = std::fs::remove_file(path);
+        line("read", 1, format!("{reads:.0} MB/s, {directory}"), None);
+        // The same file kept open, into the same buffer: only the transfer.
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = std::fs::File::open(&path).unwrap();
+        let mut into = vec![0u8; 1 << 20];
+        let transfers = repeat(run, || {
+            file.seek(SeekFrom::Start(0)).unwrap();
+            file.read_exact(&mut into).unwrap();
+        });
+        line(
+            "read open",
+            1,
+            format!("{transfers:.0} MB/s, {directory}"),
+            None,
+        );
+        let _ = std::fs::remove_file(&path);
     }
+}
+
+/// Where the time of opening and reading a file goes.
+fn parts(run: Duration) {
+    use std::io::Read;
+    let path = "/tmp/bench-parts";
+    std::fs::write(path, vec![7u8; 1 << 20]).unwrap();
+    let us = |rate: f64| 1e6 / rate;
+    let opens = repeat(run, || drop(std::fs::File::open(path).unwrap()));
+    println!("open+close        {:8.1} µs", us(opens));
+    let allocs = repeat(run, || drop(black_box(vec![0u8; 1 << 20])));
+    println!("alloc 1 MiB       {:8.1} µs", us(allocs));
+    let mut into = vec![0u8; 1 << 20];
+    let first = repeat(run, || {
+        let mut file = std::fs::File::open(path).unwrap();
+        file.read_exact(&mut into).unwrap();
+    });
+    println!("open+read+close   {:8.1} µs", us(first));
+    let small = repeat(run, || {
+        let mut file = std::fs::File::open(path).unwrap();
+        file.read_exact(&mut into[..4096]).unwrap();
+    });
+    println!("open+4K+close     {:8.1} µs", us(small));
+    let touch = repeat(run, || {
+        let mut v = vec![0u8; 1 << 20];
+        v[0] = 1;
+        black_box(&v);
+    });
+    println!("alloc+touch 1 MiB {:8.1} µs", us(touch));
+    let _ = std::fs::remove_file(path);
 }

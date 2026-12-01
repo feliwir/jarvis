@@ -21,6 +21,7 @@ use jarvis_proto::block;
 use jarvis_proto::file::{self as proto, DirEntry, Error, Kind, Stat};
 use jarvis_user::file::File;
 use jarvis_user::server::{Answer, serve};
+use jarvis_user::shared::SharedBuffers;
 use jarvis_user::{CapId, MessageBuffer, Received, Rights, cap_derive, exit, set_name};
 
 const ROOT_BADGE: u64 = 1;
@@ -31,6 +32,10 @@ const CACHE_CHUNKS: usize = 4096;
 /// Where the memory shared with the disk driver is mapped.
 const SHARED: u64 = 0x0000_0030_0000_0000;
 const CHUNK: u64 = 4096;
+/// Where the buffers shared with clients for large reads and writes are
+/// mapped, and how many there are at most.
+const CLIENT_SHARED: u64 = 0x0000_0040_0000_0000;
+const CLIENT_BUFFERS: usize = 16;
 
 /// The disk, through the block driver, with a write-through cache of
 /// 4 KiB chunks.
@@ -201,6 +206,7 @@ struct Server {
     /// the last is closed.
     opens: BTreeMap<Inode, u32>,
     next_badge: u64,
+    shared: SharedBuffers<CLIENT_BUFFERS>,
 }
 
 type Outcome = Result<Answer, Error>;
@@ -294,6 +300,7 @@ impl Server {
         if request.closed {
             if let Some(open) = self.open.remove(&request.badge) {
                 self.close(open.inode);
+                self.shared.take_back(request.badge);
             }
             return Answer::Later;
         }
@@ -314,6 +321,25 @@ impl Server {
         let [op, a, b, _] = request.words;
         let open = self.open.get(&request.badge).ok_or(Error::BadRequest)?;
         let (inode, position, flags) = (open.inode, open.position, open.flags);
+        // A read-only directory (`proto::READ_ONLY`), and what was opened
+        // through one, changes nothing.
+        let read_only = flags & proto::READ_ONLY != 0;
+        let changes = |flags: u64| {
+            flags & (proto::WRITE_ACCESS | proto::CREATE | proto::TRUNCATE_ON_OPEN | proto::APPEND)
+                != 0
+        };
+        let changing = matches!(
+            op,
+            proto::MKDIR
+                | proto::UNLINK
+                | proto::RENAME
+                | proto::LINK
+                | proto::CHMOD
+                | proto::SET_TIME
+        ) || (op == proto::OPEN && changes(a));
+        if read_only && changing {
+            return Err(Error::NotPermitted);
+        }
         let done = |words: [u64; 3]| Answer::words([proto::OK, words[0], words[1], words[2]]);
         let with_data = |bytes: Vec<u8>, word: u64| {
             (
@@ -349,6 +375,49 @@ impl Server {
                     position
                 };
                 let n = self.fs.write(inode, at, data).map_err(fs_error)?;
+                self.open.get_mut(&request.badge).unwrap().position = at + n as u64;
+                Ok((done([n as u64, 0, 0]), none))
+            }
+            proto::SHARE => {
+                let (id, cap) = self
+                    .shared
+                    .lend(request.badge)
+                    .map_err(|_| Error::NoSpace)?;
+                let answer = Answer::ReplyWith {
+                    words: [proto::OK, id, proto::SHARE_SIZE as u64, 0],
+                    cap,
+                    rights: Rights::READ | Rights::WRITE,
+                };
+                Ok((answer, none))
+            }
+            proto::READ_SHARED => {
+                if flags & proto::READ_ACCESS == 0 {
+                    return Err(Error::NotPermitted);
+                }
+                let shared = self.shared.get(request.badge, a).ok_or(Error::BadRequest)?;
+                let want = (b as usize).min(shared.len());
+                let n = self
+                    .fs
+                    .read(inode, position, &mut shared[..want])
+                    .map_err(fs_error)?;
+                self.open.get_mut(&request.badge).unwrap().position += n as u64;
+                Ok((done([n as u64, 0, 0]), none))
+            }
+            proto::WRITE_SHARED => {
+                if flags & proto::WRITE_ACCESS == 0 {
+                    return Err(Error::NotPermitted);
+                }
+                let at = if flags & proto::APPEND != 0 {
+                    self.fs.stat(inode).map_err(fs_error)?.size
+                } else {
+                    position
+                };
+                let shared = self.shared.get(request.badge, a).ok_or(Error::BadRequest)?;
+                let length = (b as usize).min(shared.len());
+                let n = self
+                    .fs
+                    .write(inode, at, &shared[..length])
+                    .map_err(fs_error)?;
                 self.open.get_mut(&request.badge).unwrap().position = at + n as u64;
                 Ok((done([n as u64, 0, 0]), none))
             }
@@ -417,7 +486,9 @@ impl Server {
             }
             proto::OPEN => {
                 let path = text(data)?;
-                self.open_path(inode, &path, a, b as u32)
+                // Below a read-only directory, everything is.
+                let flags = if read_only { a | proto::READ_ONLY } else { a };
+                self.open_path(inode, &path, flags, b as u32)
                     .map(|answer| (answer, none))
             }
             proto::MKDIR => {
@@ -510,7 +581,11 @@ impl Server {
         let cap = cap_derive(self.endpoint, Rights::SEND | Rights::GRANT, badge)
             .map_err(|_| Error::NoSpace)?;
         self.next_badge += 1;
-        let keep = proto::READ_ACCESS | proto::WRITE_ACCESS | proto::APPEND | proto::NONBLOCK;
+        let keep = proto::READ_ACCESS
+            | proto::WRITE_ACCESS
+            | proto::APPEND
+            | proto::NONBLOCK
+            | proto::READ_ONLY;
         self.open.insert(
             badge,
             Open {
@@ -553,6 +628,7 @@ extern "C" fn _start(_arg: u64, endpoint: u64, disk: u64) -> ! {
         open: BTreeMap::new(),
         opens: BTreeMap::new(),
         next_badge: ROOT_BADGE + 1,
+        shared: SharedBuffers::new(CLIENT_SHARED, proto::SHARE_SIZE),
     };
     server.open.insert(
         ROOT_BADGE,

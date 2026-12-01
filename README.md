@@ -60,6 +60,13 @@ shell prompt. There is no AI code yet.
   a redirect to the mounted directory and the rest of the path, which the
   C library and the runtime follow. Every ext2 disk gets a driver and a
   file system server of its own and appears at `/mnt/<label>`.
+- **Read-only directories.** A directory opened read-only lets nothing in
+  or below it change, not even through what is opened from it or across a
+  mount point. The assistant and its skills get such a view of the whole
+  tree: they can read every file and change none.
+- **Large reads and writes** go through a 256 KiB buffer the file server
+  lends the open file, instead of a message per 4 KiB. The server owns the
+  buffer, so a client cannot pull it away while the server copies.
 - **Drivers in userspace.** A driver gets a device's registers as a memory
   object and the physical addresses of its own memory for DMA, both
   through a device authority that only init holds and hands on.
@@ -253,9 +260,9 @@ editing itself is tested on the host.
   device memory and DMA are not possible yet.
 - The file system server keeps serving when a request needs more memory than
   it has left, but its tree itself can still run out of memory.
-- The disk driver polls for completions instead of taking interrupts, and
-  moves at most 4 KiB per request. The ext2 server writes through and
-  keeps no journal: a crash mid-write can leave the disk needing
+- The disk driver polls for completions instead of taking interrupts. The
+  ext2 server writes each 4 KiB block through to the disk at once, which
+  makes writing slow (some 18 MB/s), and keeps no journal: a crash mid-write can leave the disk needing
   `e2fsck`. ext2 images must be made without directory indexes
   (`mke2fs -O ^dir_index`).
 - Signals are not delivered asynchronously: `kill` ends the target, and

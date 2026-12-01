@@ -21,6 +21,7 @@ use alloc::vec::Vec;
 use jarvis_proto::file::{self as proto, DirEntry, Error, Kind, Stat};
 use jarvis_tmpfs::{Kind as NodeKind, NodeId, OpenFlags, Tmpfs};
 use jarvis_user::server::{Answer, serve};
+use jarvis_user::shared::SharedBuffers;
 use jarvis_user::{CapId, MessageBuffer, Received, Rights, cap_derive, exit, println, set_name};
 
 /// The root directory's badge.
@@ -28,6 +29,10 @@ const ROOT_BADGE: u64 = 1;
 const MESSAGE_BUFFER: u64 = 0x0000_0020_0000_0000;
 /// Open files at once, to bound the server's memory.
 const MAX_OPEN: usize = 8192;
+/// Where the buffers shared for large reads and writes are mapped.
+const SHARED_BASE: u64 = 0x0000_0030_0000_0000;
+/// Buffers to share at most; a client that finds none uses messages.
+const SHARED_BUFFERS: usize = 16;
 
 struct Open {
     node: NodeId,
@@ -41,11 +46,24 @@ struct Server {
     endpoint: CapId,
     open: BTreeMap<u64, Open>,
     next_badge: u64,
-    /// Mount points: directory node → mounted directory and its id.
-    mounts: BTreeMap<NodeId, (CapId, u64)>,
+    /// Mount points: directory node → the mounted directory, a read-only
+    /// view of it if the server gave one, and the mount's id.
+    mounts: BTreeMap<NodeId, Mount>,
+    shared: SharedBuffers<SHARED_BUFFERS>,
+}
+
+struct Mount {
+    directory: CapId,
+    read_only: Option<CapId>,
+    id: u64,
 }
 
 type Outcome = Result<Answer, Error>;
+
+/// Whether `flags` would let a file opened with them change something.
+fn changes(flags: u64) -> bool {
+    flags & (proto::WRITE_ACCESS | proto::CREATE | proto::TRUNCATE_ON_OPEN | proto::APPEND) != 0
+}
 
 fn done(results: [u64; 3]) -> Outcome {
     Ok(Answer::words([
@@ -113,6 +131,7 @@ impl Server {
         if request.closed {
             if let Some(open) = self.open.remove(&request.badge) {
                 self.fs.close(open.node);
+                self.shared.take_back(request.badge);
             }
             return Answer::Later;
         }
@@ -125,7 +144,7 @@ impl Server {
 
     /// If `path` from `base` leads through a mount point, that mount point
     /// and the rest of the path.
-    fn crossing(&self, base: NodeId, path: &str) -> Option<(CapId, u64, String)> {
+    fn crossing(&self, base: NodeId, path: &str) -> Option<(&Mount, String)> {
         let parts: Vec<&str> = path
             .split('/')
             .filter(|part| !part.is_empty() && *part != ".")
@@ -133,16 +152,27 @@ impl Server {
         let mut current = base;
         for (index, part) in parts.iter().enumerate() {
             current = self.fs.lookup(current, part).ok()?;
-            if let Some(&(cap, id)) = self.mounts.get(&current) {
-                return Some((cap, id, parts[index + 1..].join("/")));
+            if let Some(mount) = self.mounts.get(&current) {
+                return Some((mount, parts[index + 1..].join("/")));
             }
         }
         None
     }
 
-    /// The redirect to a mount point: its directory, the rest of the path
-    /// (or paths) as data.
-    fn redirect(&self, buffer: &mut MessageBuffer, cap: CapId, id: u64, rest: &[u8]) -> Outcome {
+    /// The redirect to a mount point: its directory (read-only for a caller
+    /// whose own directory is), the rest of the path (or paths) as data.
+    fn redirect(
+        &self,
+        buffer: &mut MessageBuffer,
+        mount: &Mount,
+        read_only: bool,
+        rest: &[u8],
+    ) -> Outcome {
+        let (cap, id) = match (read_only, mount.read_only) {
+            (false, _) => (mount.directory, mount.id),
+            (true, Some(view)) => (view, mount.id),
+            (true, None) => return Err(Error::NotPermitted),
+        };
         let copy = cap_derive(cap, Rights::SEND | Rights::GRANT, 0).map_err(|_| Error::NoSpace)?;
         buffer.data_mut()[..rest.len()].copy_from_slice(rest);
         Ok(Answer::Reply {
@@ -158,13 +188,14 @@ impl Server {
         buffer: &mut MessageBuffer,
         request: &Received,
         node: NodeId,
+        read_only: bool,
     ) -> Option<Outcome> {
         let data = &buffer.data()[..request.length];
         match request.words[0] {
             proto::OPEN | proto::MKDIR | proto::UNLINK | proto::STAT_PATH => {
                 let path = core::str::from_utf8(data).ok()?;
-                let (cap, id, rest) = self.crossing(node, path)?;
-                Some(self.redirect(buffer, cap, id, rest.as_bytes()))
+                let (mount, rest) = self.crossing(node, path)?;
+                Some(self.redirect(buffer, mount, read_only, rest.as_bytes()))
             }
             proto::RENAME | proto::LINK => {
                 let (from, to) = proto::split_paths(data)?;
@@ -173,11 +204,11 @@ impl Server {
                 match (from, to) {
                     (None, None) => None,
                     // Both in the same mounted directory: carry on there.
-                    (Some((cap, id, from)), Some((_, to_id, to))) if id == to_id => {
+                    (Some((mount, from)), Some((other, to))) if mount.id == other.id => {
                         let mut both = from.into_bytes();
                         both.push(0);
                         both.extend_from_slice(to.as_bytes());
-                        Some(self.redirect(buffer, cap, id, &both))
+                        Some(self.redirect(buffer, mount, read_only, &both))
                     }
                     _ => Some(Err(Error::CrossDevice)),
                 }
@@ -186,7 +217,7 @@ impl Server {
         }
     }
 
-    fn mount(&mut self, buffer: &MessageBuffer, request: &Received) -> Outcome {
+    fn mount(&mut self, buffer: &mut MessageBuffer, request: &Received) -> Outcome {
         let cap = request.cap.ok_or(Error::BadRequest)?;
         let result = (|| {
             if request.badge != ROOT_BADGE {
@@ -200,10 +231,24 @@ impl Server {
             if self.mounts.contains_key(&node) {
                 return Err(Error::Busy);
             }
+            // For callers whose own directory is read-only. (The request's
+            // data is read already: this reuses the buffer.)
+            let flags = proto::DIRECTORY | proto::READ_ACCESS | proto::READ_ONLY;
+            let read_only = jarvis_user::file::File::from_cap(cap)
+                .open(buffer, "", flags, 0)
+                .ok()
+                .map(|view| view.cap());
             // The mount point stays as long as the mount.
             self.fs.reopen(node);
             let id = self.mounts.len() as u64 + 1;
-            self.mounts.insert(node, (cap, id));
+            self.mounts.insert(
+                node,
+                Mount {
+                    directory: cap,
+                    read_only,
+                    id,
+                },
+            );
             Ok(Answer::status(proto::OK))
         })();
         if result.is_err() {
@@ -216,9 +261,22 @@ impl Server {
         if request.words[0] == proto::MOUNT {
             return self.mount(buffer, request);
         }
-        let node = self.open.get(&request.badge).ok_or(Error::BadRequest)?.node;
-        if let Some(outcome) = self.check_mounts(buffer, request, node) {
+        let open = self.open.get(&request.badge).ok_or(Error::BadRequest)?;
+        let (node, read_only) = (open.node, open.flags & proto::READ_ONLY != 0);
+        if let Some(outcome) = self.check_mounts(buffer, request, node, read_only) {
             return outcome;
+        }
+        let changing = matches!(
+            request.words[0],
+            proto::MKDIR
+                | proto::UNLINK
+                | proto::RENAME
+                | proto::LINK
+                | proto::CHMOD
+                | proto::SET_TIME
+        ) || (request.words[0] == proto::OPEN && changes(request.words[1]));
+        if read_only && changing {
+            return Err(Error::NotPermitted);
         }
         let [op, a, b, _] = request.words;
         let open = self.open.get_mut(&request.badge).ok_or(Error::BadRequest)?;
@@ -245,6 +303,46 @@ impl Server {
                     open.position = self.fs.stat(node).size;
                 }
                 let n = self.fs.write(node, open.position, data).map_err(fs_error)?;
+                open.position += n as u64;
+                done([n as u64, 0, 0])
+            }
+            proto::SHARE => {
+                let (id, cap) = self
+                    .shared
+                    .lend(request.badge)
+                    .map_err(|_| Error::NoSpace)?;
+                Ok(Answer::ReplyWith {
+                    words: [proto::OK, id, proto::SHARE_SIZE as u64, 0],
+                    cap,
+                    rights: Rights::READ | Rights::WRITE,
+                })
+            }
+            proto::READ_SHARED => {
+                if open.flags & proto::READ_ACCESS == 0 {
+                    return Err(Error::NotPermitted);
+                }
+                let shared = self.shared.get(request.badge, a).ok_or(Error::BadRequest)?;
+                let want = (b as usize).min(shared.len());
+                let n = self
+                    .fs
+                    .read(node, open.position, &mut shared[..want])
+                    .map_err(fs_error)?;
+                open.position += n as u64;
+                done([n as u64, 0, 0])
+            }
+            proto::WRITE_SHARED => {
+                if open.flags & proto::WRITE_ACCESS == 0 {
+                    return Err(Error::NotPermitted);
+                }
+                if open.flags & proto::APPEND != 0 {
+                    open.position = self.fs.stat(node).size;
+                }
+                let shared = self.shared.get(request.badge, a).ok_or(Error::BadRequest)?;
+                let length = (b as usize).min(shared.len());
+                let n = self
+                    .fs
+                    .write(node, open.position, &shared[..length])
+                    .map_err(fs_error)?;
                 open.position += n as u64;
                 done([n as u64, 0, 0])
             }
@@ -291,7 +389,9 @@ impl Server {
             proto::READ_DIR => self.read_dir(buffer, node, a),
             proto::OPEN => {
                 let path = text(data)?;
-                self.open_file(node, &path, a, b as u32)
+                // Below a read-only directory, everything is.
+                let flags = if read_only { a | proto::READ_ONLY } else { a };
+                self.open_file(node, &path, flags, b as u32)
             }
             proto::MKDIR => {
                 let path = text(data)?;
@@ -392,7 +492,11 @@ impl Server {
             return Err(Error::NoSpace);
         };
         self.next_badge += 1;
-        let keep = proto::READ_ACCESS | proto::WRITE_ACCESS | proto::APPEND | proto::NONBLOCK;
+        let keep = proto::READ_ACCESS
+            | proto::WRITE_ACCESS
+            | proto::APPEND
+            | proto::NONBLOCK
+            | proto::READ_ONLY;
         self.open.insert(
             badge,
             Open {
@@ -437,6 +541,7 @@ extern "C" fn _start(_arg: u64, endpoint: u64, console: u64) -> ! {
         open: BTreeMap::new(),
         next_badge: ROOT_BADGE + 1,
         mounts: BTreeMap::new(),
+        shared: SharedBuffers::new(SHARED_BASE, proto::SHARE_SIZE),
     };
     server.open.insert(
         ROOT_BADGE,

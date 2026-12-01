@@ -6,7 +6,7 @@ use alloc::{string::String, vec::Vec};
 use jarvis_abi::CapId;
 use jarvis_proto::file as proto;
 
-use super::{ipc, kernel};
+use super::{ipc, kernel, share};
 use crate::{
     error::{Errno, Result},
     header::errno::*,
@@ -87,6 +87,7 @@ pub fn place(fd: Fd, number: c_int) -> Result<()> {
     let old = state.table[slot].replace(fd);
     drop(state);
     if let Some(old) = old {
+        share::forget(old.cap);
         kernel::cap_delete(old.cap);
     }
     Ok(())
@@ -102,6 +103,7 @@ pub fn close(fd: c_int) -> Result<()> {
     };
     match old {
         Some(old) => {
+            share::forget(old.cap);
             kernel::cap_delete(old.cap);
             Ok(())
         }
@@ -248,6 +250,11 @@ pub fn stat_path(dirfd: c_int, path: &[u8]) -> Result<proto::Stat> {
 }
 
 pub fn read(cap: CapId, out: &mut [u8]) -> Result<usize> {
+    if out.len() >= share::THRESHOLD
+        && let Some(result) = share::read(cap, out)
+    {
+        return result;
+    }
     let want = out.len().min(proto::IO_MAX);
     let reply = ipc::file_call(cap, proto::READ, [want as u64, 0, 0], &[])?;
     let data = reply.data();
@@ -257,6 +264,11 @@ pub fn read(cap: CapId, out: &mut [u8]) -> Result<usize> {
 }
 
 pub fn write(cap: CapId, bytes: &[u8]) -> Result<usize> {
+    if bytes.len() >= share::THRESHOLD
+        && let Some(result) = share::write(cap, bytes)
+    {
+        return result;
+    }
     let mut done = 0;
     for chunk in bytes.chunks(proto::IO_MAX) {
         match ipc::file_call(cap, proto::WRITE, [0; 3], chunk) {

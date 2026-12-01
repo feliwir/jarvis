@@ -735,7 +735,7 @@ index 386b971a..203402fc 100644
  
  #[cfg(target_os = "redox")]
 diff --git a/src/pthread/mod.rs b/src/pthread/mod.rs
-index 1a5ee232..3d95a51a 100644
+index 1a5ee232..d550f7e7 100644
 --- a/src/pthread/mod.rs
 +++ b/src/pthread/mod.rs
 @@ -30,7 +30,7 @@ pub unsafe fn init() {
@@ -747,7 +747,17 @@ index 1a5ee232..3d95a51a 100644
      let (stack_base, stack_size) = (ptr::null_mut(), 0);
  
      let thread = Pthread {
-@@ -93,7 +93,7 @@ pub struct Pthread {
+@@ -70,6 +70,9 @@ pub unsafe fn terminate_from_main_thread() {
+ bitflags::bitflags! {
+     pub struct PthreadFlags: usize {
+         const DETACHED = 1;
++        // Jarvis: relibc mapped the stack (the program did not give one),
++        // so it is relibc's to unmap once the thread is gone.
++        const OWN_STACK = 2;
+     }
+ }
+ 
+@@ -93,7 +96,7 @@ pub struct Pthread {
  pub struct OsTid {
      #[cfg(target_os = "redox")]
      pub thread_fd: usize,
@@ -756,6 +766,30 @@ index 1a5ee232..3d95a51a 100644
      pub thread_id: usize,
  }
  
+@@ -167,6 +170,9 @@ pub(crate) unsafe fn create(
+         mmap_size: stack_size,
+     };
+ 
++    if attrs.stack == 0 {
++        flags |= PthreadFlags::OWN_STACK;
++    }
+     let current_tcb = unsafe { Tcb::current() }.expect("no TCB!");
+     let new_tcb = unsafe { Tcb::new(current_tcb.tls_len) }.map_err(|_| Errno(ENOMEM))?;
+     new_tcb.pthread.flags = flags.bits().into();
+@@ -311,6 +317,13 @@ pub unsafe fn exit_current_thread(retval: Retval) -> ! {
+     let this = current_thread().expect("failed to obtain current thread when exiting");
+     let stack_base = this.stack_base;
+     let stack_size = this.stack_size;
++    // Jarvis: a size of 0 tells the platform the stack is not its to free.
++    #[cfg(target_os = "jarvis")]
++    let stack_size = if this.flags.load(Ordering::Acquire) & PthreadFlags::OWN_STACK.bits() != 0 {
++        stack_size
++    } else {
++        0
++    };
+ 
+     // dealloc_thread() or waitval.post() might unmaps the tcb so extract the thread_fd now
+     #[cfg(target_os = "redox")]
 diff --git a/src/start.rs b/src/start.rs
 index 4cdfdcb1..d6a59573 100644
 --- a/src/start.rs

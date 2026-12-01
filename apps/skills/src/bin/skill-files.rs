@@ -1,6 +1,6 @@
-//! The files skill: lists and reads files on the data disk. It is started
-//! with the data disk's root as its own root directory, so it cannot reach
-//! any other file; paths it is given are inside the data disk.
+//! The files skill: lists and reads files anywhere in the file tree. It is
+//! started with a read-only view of the root (`jarvis_proto::file::
+//! READ_ONLY`), so it can change nothing, also not if it misbehaved.
 
 use serde_json::Value;
 use skills::{Tool, serve, string_parameters};
@@ -8,25 +8,16 @@ use skills::{Tool, serve, string_parameters};
 /// Most bytes of a file it hands to the model.
 const READ_MAX: usize = 3000;
 
-/// A path inside the data disk. The model may name it as the user sees
-/// it, under /mnt/data.
+/// The path the model named, from the root.
 fn path(arguments: &Value) -> String {
     let given = arguments["path"].as_str().unwrap_or("/");
-    let inside = given
-        .strip_prefix("/mnt/data")
-        .unwrap_or(given)
-        .trim_start_matches('/');
-    format!("/{inside}")
-}
-
-fn shown(path: &str) -> String {
-    format!("/mnt/data{}", if path == "/" { "" } else { path })
+    format!("/{}", given.trim_start_matches('/'))
 }
 
 fn list_directory(arguments: &Value) -> Result<String, String> {
     let path = path(arguments);
     let mut entries: Vec<String> = std::fs::read_dir(&path)
-        .map_err(|e| format!("{}: {e}", shown(&path)))?
+        .map_err(|e| format!("{}: {e}", path))?
         .filter_map(|entry| entry.ok())
         .map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -39,15 +30,15 @@ fn list_directory(arguments: &Value) -> Result<String, String> {
         .collect();
     entries.sort();
     if entries.is_empty() {
-        return Ok(format!("{} is empty.", shown(&path)));
+        return Ok(format!("{} is empty.", path));
     }
-    Ok(format!("{}:\n{}", shown(&path), entries.join("\n")))
+    Ok(format!("{}:\n{}", path, entries.join("\n")))
 }
 
 fn read_file(arguments: &Value) -> Result<String, String> {
     use std::io::Read;
     let path = path(arguments);
-    let mut file = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", shown(&path)))?;
+    let mut file = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path))?;
     let mut bytes = vec![0u8; READ_MAX];
     let n = file.read(&mut bytes).map_err(|e| e.to_string())?;
     bytes.truncate(n);
@@ -55,10 +46,10 @@ fn read_file(arguments: &Value) -> Result<String, String> {
     match String::from_utf8(bytes) {
         Ok(text) if size as usize > n => Ok(format!(
             "{text}\n[the first {n} of {size} bytes of {}]",
-            shown(&path)
+            path
         )),
         Ok(text) => Ok(text),
-        Err(_) => Ok(format!("{} is not text ({size} bytes).", shown(&path))),
+        Err(_) => Ok(format!("{} is not text ({size} bytes).", path)),
     }
 }
 
@@ -66,15 +57,17 @@ fn main() {
     serve(vec![
         Tool {
             name: "list_directory",
-            description: "Lists the files in a directory on the data disk, which is mounted \
-                          at /mnt/data.",
-            parameters: string_parameters(&[("path", "the directory, e.g. /mnt/data/models")]),
+            description: "Lists the files in any directory of the file system, for reading \
+                          only: / is the root, /bin holds the programs, /mnt/data is the data \
+                          disk.",
+            parameters: string_parameters(&[("path", "the directory, e.g. /bin or /mnt/data")]),
             run: list_directory,
         },
         Tool {
             name: "read_file",
-            description: "Reads a text file on the data disk (/mnt/data), up to 3000 bytes.",
-            parameters: string_parameters(&[("path", "the file, e.g. /mnt/data/notes.txt")]),
+            description: "Reads a text file anywhere in the file system, up to 3000 bytes. \
+                          Files cannot be changed.",
+            parameters: string_parameters(&[("path", "the file, e.g. /etc/greeting")]),
             run: read_file,
         },
     ])

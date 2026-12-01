@@ -28,7 +28,9 @@ const INSTRUCTIONS_FILE: &str = "/mnt/data/jarvis/instructions.txt";
 const INSTRUCTIONS: &str = "You are Jarvis, the assistant built into the Jarvis operating \
 system. Jarvis is a capability-based microkernel system: programs can only reach what they \
 were given capabilities for, and the kernel records every security-relevant operation in an \
-audit stream. To learn about the system, call the tools; never guess what they would say. \
+audit stream. You run on the user's computer, and your tools work on it: they see its files \
+and programs. When the user asks about either, call a tool rather than saying you have no \
+access, and never guess what a tool would say. You can read files but not change them. \
 Answer briefly. If neither the tools nor the conversation tell you, say that you do not know.";
 /// Tool calls in one answer, at most.
 const MAX_ROUNDS: usize = 4;
@@ -409,7 +411,7 @@ fn main() {
         loading: Some(loading),
         prompt,
         sampling: Sampling {
-            max_tokens: 300,
+            max_tokens: 800,
             ..Sampling::default()
         },
         observations,

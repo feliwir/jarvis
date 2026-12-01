@@ -132,8 +132,14 @@ pub fn thread_create(entry: u64, stack_top: u64, arg: u64) -> Result<u64> {
 }
 
 pub fn thread_exit() -> ! {
+    thread_exit_clearing(core::ptr::null())
+}
+
+/// Ends the calling thread; once it is gone, the kernel sets the `u32` at
+/// `word` (unless null) to 0 and wakes its futex waiters.
+pub fn thread_exit_clearing(word: *const u32) -> ! {
     loop {
-        let _ = raw(sc::THREAD_EXIT, [0; 6]);
+        let _ = raw(sc::THREAD_EXIT, [word as u64, 0, 0, 0, 0, 0]);
     }
 }
 

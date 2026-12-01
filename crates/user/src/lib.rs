@@ -10,6 +10,7 @@ pub mod file;
 pub mod heap;
 pub mod process;
 pub mod server;
+pub mod shared;
 
 use core::fmt;
 

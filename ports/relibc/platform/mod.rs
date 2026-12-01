@@ -52,7 +52,9 @@ mod kernel;
 mod native;
 pub mod process;
 mod ptrace;
+mod share;
 mod signal;
+mod stacks;
 mod socket;
 mod vm;
 
@@ -273,9 +275,14 @@ impl Pal for Sys {
         kernel::exit(status as u32 as u64)
     }
 
-    unsafe fn exit_thread(_stack_base: *mut (), _stack_size: usize) -> ! {
-        // The stack cannot be unmapped while it is in use; it is left.
-        kernel::thread_exit()
+    unsafe fn exit_thread(stack_base: *mut (), stack_size: usize) -> ! {
+        // The stack is in use until the very end, so it is unmapped later,
+        // by another thread, once the kernel says this one is gone.
+        if stack_size == 0 {
+            kernel::thread_exit()
+        }
+        let gone = stacks::retire(stack_base as u64, stack_size);
+        kernel::thread_exit_clearing(gone)
     }
 
     fn fchdir(fildes: c_int) -> Result<()> {
@@ -819,6 +826,8 @@ impl Pal for Sys {
     }
 
     unsafe fn rlct_clone(stack: *mut usize, _os_specific: &mut OsSpecific) -> Result<pthread::OsTid> {
+        // A good moment to free the stacks of threads that have ended.
+        stacks::reap();
         // The kernel starts a thread 8 bytes below the stack top it is
         // given, as a function entry expects; the trampoline wants the
         // stack pointer right at the words prepared for it.

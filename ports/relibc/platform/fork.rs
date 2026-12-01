@@ -237,6 +237,7 @@ pub fn resume(pid: pid_t) -> ! {
     state.cwd = cwd;
     drop(state);
     for entry in copies.into_iter().flatten() {
+        super::share::forget(entry.cap);
         kernel::cap_delete(entry.cap);
     }
     unsafe {

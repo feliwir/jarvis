@@ -20,6 +20,15 @@
 //! capability, the rest of the path as its data and an id of the mount
 //! point as its second word. The caller repeats the operation there.
 //!
+//! **Large reads and writes.** A message carries at most [`IO_MAX`] bytes.
+//! For more, a client asks for a buffer shared with the server ([`SHARE`])
+//! and then reads and writes through it ([`READ_SHARED`],
+//! [`WRITE_SHARED`]), a buffer's worth per call. The server owns the
+//! buffer, so a client cannot pull it away while the server copies; the
+//! server takes it back when the file is closed. Servers have a few
+//! buffers each and may have none left, or no support for them: the
+//! client then uses [`READ`] and [`WRITE`].
+//!
 //! **Directories.** An open directory can open files below it ([`OPEN`])
 //! and change entries below it. Paths are relative to that directory and
 //! may not contain `..`, so a process given a directory cannot reach
@@ -56,6 +65,19 @@ pub const SET_FLAGS: u64 = 7;
 pub const CHMOD: u64 = 8;
 /// `[modification time, seconds]`.
 pub const SET_TIME: u64 = 9;
+/// → `[share id, bytes]`, and a memory capability (read and write) of that
+/// size: a buffer for [`READ_SHARED`] and [`WRITE_SHARED`] on this file.
+/// Fails with [`Error::NoSpace`] when the server has none to spare, and
+/// with [`Error::BadRequest`] where large transfers are not supported.
+pub const SHARE: u64 = 10;
+/// `[share id, max length]` → `[bytes]`: like [`READ`], but the data is put
+/// at the start of the shared buffer. At most the buffer's size.
+pub const READ_SHARED: u64 = 11;
+/// `[share id, length]` → `[bytes written]`: like [`WRITE`], with the data
+/// taken from the start of the shared buffer.
+pub const WRITE_SHARED: u64 = 12;
+/// Size of a shared buffer.
+pub const SHARE_SIZE: usize = 256 * 1024;
 
 // ---- operations on directories ----
 
@@ -120,6 +142,11 @@ pub const DIRECTORY: u64 = 1 << 5;
 pub const APPEND: u64 = 1 << 6;
 /// Reads and writes fail with [`Error::WouldBlock`] instead of waiting.
 pub const NONBLOCK: u64 = 1 << 7;
+/// For a directory: nothing in it or below can be changed through it.
+/// Files opened through it can only be read (and their metadata not
+/// changed), directories opened through it are read-only too, and a mount
+/// point below leads to a read-only view of the mounted directory.
+pub const READ_ONLY: u64 = 1 << 8;
 
 pub const SEEK_SET: u64 = 0;
 pub const SEEK_CUR: u64 = 1;

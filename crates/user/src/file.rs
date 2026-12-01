@@ -6,7 +6,7 @@
 use jarvis_proto::file as proto;
 pub use jarvis_proto::file::{
     APPEND, CREATE, DIRECTORY, DirEntry, EXCLUSIVE, Error as FileError, IO_MAX, Kind, NONBLOCK,
-    READ_ACCESS, Stat, TRUNCATE_ON_OPEN, TTY_CANONICAL, TTY_ECHO, WRITE_ACCESS,
+    READ_ACCESS, READ_ONLY, Stat, TRUNCATE_ON_OPEN, TTY_CANONICAL, TTY_ECHO, WRITE_ACCESS,
 };
 
 use crate::syscall::MAP_WRITE;

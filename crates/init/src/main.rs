@@ -661,8 +661,9 @@ fn mount_ext2(
         Some((endpoint, Rights::SEND | Rights::RECV | Rights::GRANT)),
         Some((disk.cap(), Rights::SEND | Rights::GRANT)),
     ];
-    // Room for the disk cache (16 MiB) and the open files.
-    require(spawn(image, size, 8192, 0, caps), 197);
+    // Room for the disk cache (16 MiB), 4 MiB of buffers shared with
+    // clients, and the open files.
+    require(spawn(image, size, 10240, 0, caps), 197);
     let _ = cap_delete(endpoint);
     let ok = root.mkdir(buffer, path, 0o755).is_ok() && root.mount(buffer, path, ext2_root).is_ok();
     checks.check(ok, "mount a disk");
@@ -713,6 +714,57 @@ fn check_mounted(buffer: &mut MessageBuffer, root: File, checks: &mut Checks) {
             )),
         "rename across file systems is refused",
     );
+
+    // A read-only view reads everywhere and changes nothing, on either
+    // side of the mount point.
+    let Ok(view) = read_only_view(buffer, root) else {
+        checks.check(false, "open a read-only view of the root");
+        return;
+    };
+    let refused = Err(jarvis_user::file::Error::File(
+        jarvis_user::file::FileError::NotPermitted,
+    ));
+    for path in ["etc/view-check", "mnt/data/view-check"] {
+        checks.check(
+            view.open(buffer, path, CREATE | WRITE_ACCESS, 0o644)
+                .map(File::close)
+                == refused,
+            "a read-only view creates no file",
+        );
+    }
+    let writable = view
+        .open(buffer, "etc/greeting", WRITE_ACCESS, 0)
+        .map(File::close);
+    checks.check(writable == refused, "a read-only view writes no file");
+    checks.check(
+        view.mkdir(buffer, "mnt/data/view-dir", 0o755).is_err()
+            && view.unlink(buffer, "etc/greeting", false).is_err(),
+        "a read-only view makes and removes nothing",
+    );
+    let inner = view.open(
+        buffer,
+        "mnt/data",
+        jarvis_user::file::DIRECTORY | READ_ACCESS,
+        0,
+    );
+    checks.check(
+        inner.is_ok_and(|inner| {
+            let refused_inside = inner
+                .open(buffer, "view-check", CREATE | WRITE_ACCESS, 0o644)
+                .map(File::close)
+                == refused;
+            let reads = inner.stat_path(buffer, "jarvis").is_ok()
+                || inner.stat_path(buffer, "models").is_ok();
+            inner.close();
+            refused_inside && reads
+        }),
+        "a directory opened through it is read-only too, and reads",
+    );
+    checks.check(
+        view.stat_path(buffer, "etc/greeting").is_ok(),
+        "a read-only view reads",
+    );
+    view.close();
 }
 
 /// Writes and reads back across sector and request boundaries on a disk
@@ -1531,10 +1583,12 @@ fn start_assistant(
     let endpoint = require(jarvis_user::endpoint_create_watching(), 210);
     let ask = require(cap_derive(endpoint, Rights::SEND | Rights::GRANT, 1), 211);
     let program = require_file(root.open(buffer, "bin/jarvisd", READ_ACCESS, 0), 212);
+    // The assistant and its skills see every file, but change none.
+    let view = require_file(read_only_view(buffer, root), 217);
     let files = [
         (1, terminal.cap()),
         (2, terminal.cap()),
-        (SLOT_ROOT, root.cap()),
+        (SLOT_ROOT, view.cap()),
         (SLOT_PIPES, pipes.cap()),
     ];
     let special = [
@@ -1557,34 +1611,24 @@ fn start_assistant(
 
     // The skills: each a process with only what its tools need, and an
     // endpoint the assistant calls it on.
-    let data_disk = root.open(
-        buffer,
-        "mnt/data",
-        jarvis_user::file::DIRECTORY | READ_ACCESS,
-        0,
-    );
     let mut registered = 0;
-    for (name, own_root) in [("skill-system", None), ("skill-files", data_disk.ok())] {
+    for name in ["skill-system", "skill-files"] {
         let Ok(program) = root.open(buffer, &bin_path(name), READ_ACCESS, 0) else {
             continue;
         };
         let serve = require(jarvis_user::endpoint_create(), 216);
-        let skill_root = own_root.map_or(root.cap(), File::cap);
         // Rust's std wants the standard streams open, or opens /dev/null
         // from the pipe server.
         let files = [
             (0, terminal.cap()),
             (1, terminal.cap()),
             (2, terminal.cap()),
-            (SLOT_ROOT, skill_root),
+            (SLOT_ROOT, view.cap()),
             (SLOT_PIPES, pipes.cap()),
         ];
         let special = [(SLOT_SERVE, serve, Rights::RECV)];
         let started = manager.spawn_with(buffer, program, &[name], &[], "/", &files, &special);
         program.close();
-        if let Some(own_root) = own_root {
-            own_root.close();
-        }
         let registered_now = started.is_ok()
             && jarvis_user::call_endpoint(
                 registry,
@@ -1598,6 +1642,8 @@ fn start_assistant(
         }
     }
     let _ = cap_delete(registry);
+    // The processes hold copies of it.
+    view.close();
     checks.check(registered == 2, "start and register the two skills");
 
     // Ask through the frontend, as a user would.
@@ -1629,6 +1675,15 @@ fn start_assistant(
         "the assistant answered a question",
     );
     Some(ask)
+}
+
+/// The root directory, read-only (`jarvis_proto::file::READ_ONLY`).
+fn read_only_view(
+    buffer: &mut MessageBuffer,
+    root: File,
+) -> Result<File, jarvis_user::file::Error> {
+    use jarvis_user::file::{DIRECTORY, READ_ACCESS, READ_ONLY};
+    root.open(buffer, "", DIRECTORY | READ_ACCESS | READ_ONLY, 0)
 }
 
 fn bin_path(name: &str) -> alloc_path::Path {

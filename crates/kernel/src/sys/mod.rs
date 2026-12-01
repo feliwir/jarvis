@@ -177,6 +177,9 @@ struct Cpu {
     fpu_owner: Option<Tid>,
     /// The process whose address space it has loaded.
     space: Option<Pid>,
+    /// Its translations of that space may be out of date: set instead of
+    /// interrupting it while it idles (see `System::flush_process`).
+    stale: bool,
     /// Vector state to load once the lock is released: the thread it is
     /// about to run, whose state no other processor touches meanwhile.
     restore: Option<PendingRestore>,
@@ -1225,11 +1228,24 @@ impl System {
 
     /// Has the other processors with `pid`'s address space loaded drop
     /// their translations of it. Needed after unmapping, before the frames
-    /// can be reused.
-    fn flush_process(&self, pid: Pid) {
-        let others = self.loaded_elsewhere(pid);
-        if others != 0 {
-            arch::shoot_down(others, false);
+    /// can be reused. An idle one only has to before it runs the process
+    /// again: it is marked, and `resume` reloads the space. The others are
+    /// interrupted, and waited for.
+    fn flush_process(&mut self, pid: Pid) {
+        let loaded = self.loaded_elsewhere(pid);
+        let mut running = 0;
+        for (index, cpu) in self.cpus.iter_mut().enumerate() {
+            if loaded & 1 << index == 0 {
+                continue;
+            }
+            if cpu.current.is_none() {
+                cpu.stale = true;
+            } else {
+                running |= 1 << index;
+            }
+        }
+        if running != 0 {
+            arch::shoot_down(running, false);
         }
     }
 
@@ -1364,8 +1380,15 @@ impl System {
             .space
             .as_ref()
             .expect("a live thread's process has an address space");
-        space.activate();
+        if self.cpus[me].space == Some(thread.process) && !self.cpus[me].stale {
+            space.activate();
+        } else {
+            // It may hold stale translations from when it last ran here
+            // (see `flush_process`).
+            space.activate_flushing();
+        }
         self.cpus[me].space = Some(thread.process);
+        self.cpus[me].stale = false;
         arch::set_thread_pointer(thread.thread_pointer);
         *context = thread.context;
         self.cpus[me].current = Some(tid);

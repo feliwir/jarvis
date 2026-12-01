@@ -113,6 +113,13 @@ impl AddressSpace {
         }
     }
 
+    /// Makes the CPU run in this address space, dropping any translations
+    /// it holds for it, even if it is the active one.
+    pub fn activate_flushing(&self) {
+        // SAFETY: as in `activate`.
+        unsafe { asm!("mov cr3, {}", in(reg) self.root, options(nostack, preserves_flags)) };
+    }
+
     /// Walks to the entry for the page at `virt`. With `create`, missing
     /// tables are allocated; without, a missing table is `Ok(None)`.
     ///

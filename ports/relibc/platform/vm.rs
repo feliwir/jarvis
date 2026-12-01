@@ -128,6 +128,31 @@ pub fn map_anonymous(len: usize, fixed: Option<u64>) -> Result<u64> {
     mapped
 }
 
+/// Maps the memory object `memory` (`len` bytes), writable, at a free
+/// address, and returns it. The mapping owns the capability from then on;
+/// [`unmap`] deletes it.
+pub fn map_memory(memory: CapId, len: usize) -> Result<u64> {
+    let pages = len.div_ceil(PAGE) as u64;
+    with_space(|space| {
+        let slot = space
+            .mappings
+            .iter()
+            .position(Option::is_none)
+            .ok_or(Errno(ENOMEM))?;
+        let start = space.reserve(pages).ok_or(Errno(ENOMEM))?;
+        if let Err(error) = kernel::map(memory, start, true, false) {
+            space.release(start, pages);
+            return Err(error);
+        }
+        space.mappings[slot] = Some(Mapping {
+            start,
+            pages,
+            memory,
+        });
+        Ok(start)
+    })
+}
+
 /// Whether this thread is asking for more memory already.
 #[thread_local]
 static GROWING: core::cell::Cell<bool> = core::cell::Cell::new(false);
