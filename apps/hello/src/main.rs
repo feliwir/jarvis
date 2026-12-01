@@ -24,7 +24,14 @@ fn as_user() -> i32 {
             failures += 1;
         }
     };
-    let ids = unsafe { [libc::getuid(), libc::geteuid(), libc::getgid(), libc::getegid()] };
+    let ids = unsafe {
+        [
+            libc::getuid(),
+            libc::geteuid(),
+            libc::getgid(),
+            libc::getegid(),
+        ]
+    };
     check(ids == [1000, 1000, 100, 100], "the ids set before exec");
     let mut groups = [0; 4];
     let count = unsafe { libc::getgroups(4, groups.as_mut_ptr()) };
@@ -35,15 +42,22 @@ fn as_user() -> i32 {
     );
     let mine = std::fs::write("/tmp/mine", "a user's\n");
     check(
-        mine.is_ok() && std::fs::metadata("/tmp/mine").is_ok_and(|m| m.uid() == 1000 && m.gid() == 100),
+        mine.is_ok()
+            && std::fs::metadata("/tmp/mine").is_ok_and(|m| m.uid() == 1000 && m.gid() == 100),
         "what a user makes is the user's",
     );
     check(
         std::os::unix::fs::chown("/tmp/mine", Some(0), None).is_err(),
         "only root gives files away",
     );
-    check(unsafe { libc::setuid(0) } == -1, "a user cannot become root");
-    check(unsafe { libc::kill(1, 0) } == -1, "a user cannot signal root's processes");
+    check(
+        unsafe { libc::setuid(0) } == -1,
+        "a user cannot become root",
+    );
+    check(
+        unsafe { libc::kill(1, 0) } == -1,
+        "a user cannot signal root's processes",
+    );
     check(unsafe { libc::kill(libc::getpid(), 0) } == 0, "but its own");
     let _ = std::fs::remove_file("/tmp/mine");
     failures
@@ -164,7 +178,10 @@ fn main() {
     );
 
     // Users: root starts a program as user 1000, the Unix way.
-    check(unsafe { libc::getuid() == 0 && libc::geteuid() == 0 }, "started as root");
+    check(
+        unsafe { libc::getuid() == 0 && libc::geteuid() == 0 },
+        "started as root",
+    );
     std::fs::create_dir_all("/tmp/private").ok();
     std::fs::set_permissions("/tmp/private", std::fs::Permissions::from_mode(0o700)).ok();
     std::fs::write(PRIVATE, "root's\n").ok();
@@ -197,7 +214,8 @@ fn main() {
     // Root lends itself a user's rights and takes them back.
     check(unsafe { libc::seteuid(1000) } == 0, "seteuid to a user");
     check(
-        unsafe { libc::getuid() == 0 && libc::geteuid() == 1000 } && std::fs::read(PRIVATE).is_err(),
+        unsafe { libc::getuid() == 0 && libc::geteuid() == 1000 }
+            && std::fs::read(PRIVATE).is_err(),
         "with that user's rights",
     );
     check(unsafe { libc::seteuid(0) } == 0, "and back to root");
