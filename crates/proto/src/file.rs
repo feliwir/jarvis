@@ -184,13 +184,20 @@ pub enum Kind {
     Directory = 2,
     Pipe = 3,
     Terminal = 4,
+    Socket = 5,
 }
 
 impl Kind {
     pub fn from_raw(raw: u32) -> Option<Self> {
-        [Self::File, Self::Directory, Self::Pipe, Self::Terminal]
-            .into_iter()
-            .find(|kind| *kind as u32 == raw)
+        [
+            Self::File,
+            Self::Directory,
+            Self::Pipe,
+            Self::Terminal,
+            Self::Socket,
+        ]
+        .into_iter()
+        .find(|kind| *kind as u32 == raw)
     }
 }
 
@@ -321,10 +328,21 @@ pub enum Error {
     AccessDenied = 18,
     /// Only the owner (or root) may do this.
     NotOwner = 19,
+    // Sockets (see `crate::net`).
+    ConnectionRefused = 20,
+    ConnectionReset = 21,
+    NotConnected = 22,
+    AddressInUse = 23,
+    TimedOut = 24,
+    /// No route to the address, or the interface is not configured.
+    Unreachable = 25,
+    /// A non-blocking connect is under way.
+    InProgress = 26,
+    AlreadyConnected = 27,
 }
 
 impl Error {
-    const ALL: [Self; 19] = [
+    const ALL: [Self; 27] = [
         Self::BadRequest,
         Self::NotFound,
         Self::Exists,
@@ -344,6 +362,14 @@ impl Error {
         Self::Mounted,
         Self::AccessDenied,
         Self::NotOwner,
+        Self::ConnectionRefused,
+        Self::ConnectionReset,
+        Self::NotConnected,
+        Self::AddressInUse,
+        Self::TimedOut,
+        Self::Unreachable,
+        Self::InProgress,
+        Self::AlreadyConnected,
     ];
 
     /// Interprets a reply's status word. Unknown codes read as

@@ -81,6 +81,14 @@ pub fn file_errno(error: FileError) -> Errno {
         FileError::Mounted => EIO,
         FileError::AccessDenied => EACCES,
         FileError::NotOwner => EPERM,
+        FileError::ConnectionRefused => ECONNREFUSED,
+        FileError::ConnectionReset => ECONNRESET,
+        FileError::NotConnected => ENOTCONN,
+        FileError::AddressInUse => EADDRINUSE,
+        FileError::TimedOut => ETIMEDOUT,
+        FileError::Unreachable => ENETUNREACH,
+        FileError::InProgress => EINPROGRESS,
+        FileError::AlreadyConnected => EISCONN,
     })
 }
 

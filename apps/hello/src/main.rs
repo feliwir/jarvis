@@ -222,6 +222,33 @@ fn main() {
     check(std::fs::read(PRIVATE).is_ok(), "with root's rights again");
     let _ = std::fs::remove_dir_all("/tmp/private");
 
+    // The network: TCP to the echo service the host provides for the
+    // checks (see tools/run-x86.sh).
+    let echoed = (|| {
+        let mut stream = std::net::TcpStream::connect("10.0.2.100:7")?;
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        stream.write_all(b"ping over TCP")?;
+        let mut answer = [0u8; 13];
+        stream.read_exact(&mut answer)?;
+        let local = stream.local_addr()?;
+        let peer = stream.peer_addr()?;
+        Ok::<_, std::io::Error>((answer, local, peer))
+    })();
+    match &echoed {
+        Ok((answer, local, peer)) => {
+            check(answer == b"ping over TCP", "TCP: an echo comes back");
+            check(
+                local.ip().to_string() == "10.0.2.15" && peer.to_string() == "10.0.2.100:7",
+                "TCP: both ends' addresses",
+            );
+        }
+        Err(error) => check(false, &format!("TCP: connect and echo: {error}")),
+    }
+    check(
+        std::net::TcpStream::connect("10.0.2.2:9").is_err(),
+        "TCP: a refused connection fails",
+    );
+
     let mut child = std::process::Command::new("/bin/hello")
         .arg("child")
         .stdout(std::process::Stdio::piped())

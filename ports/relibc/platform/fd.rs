@@ -272,7 +272,14 @@ pub fn write(cap: CapId, bytes: &[u8]) -> Result<usize> {
     let mut done = 0;
     for chunk in bytes.chunks(proto::IO_MAX) {
         match ipc::file_call(cap, proto::WRITE, [0; 3], chunk) {
-            Ok(_) => done += chunk.len(),
+            Ok(reply) => {
+                // A non-blocking socket may take less.
+                let n = (reply.words[1] as usize).min(chunk.len());
+                done += n;
+                if n < chunk.len() {
+                    break;
+                }
+            }
             Err(error) if done == 0 => return Err(error),
             Err(_) => break,
         }

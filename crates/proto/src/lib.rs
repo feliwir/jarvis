@@ -13,3 +13,5 @@ pub mod assistant;
 pub mod block;
 
 pub mod skill;
+
+pub mod net;

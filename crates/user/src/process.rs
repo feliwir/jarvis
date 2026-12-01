@@ -4,8 +4,8 @@
 
 use jarvis_proto::process::{self as proto, Block};
 pub use jarvis_proto::process::{
-    EXITED, Error as ProcessError, NO_HANG, SIGNALED, SLOT_ASSISTANT, SLOT_AUDIT, SLOT_PIPES,
-    SLOT_ROOT, SLOT_SERVE, STARTED,
+    EXITED, Error as ProcessError, NO_HANG, SIGNALED, SLOT_ASSISTANT, SLOT_AUDIT, SLOT_NET,
+    SLOT_PIPES, SLOT_ROOT, SLOT_SERVE, STARTED,
 };
 
 use crate::file::File;

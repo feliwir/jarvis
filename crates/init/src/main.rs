@@ -32,6 +32,7 @@ const PROCESS_MANAGER: &str = "jarvis-procmgr";
 const BLOCK_DRIVER: &str = "jarvis-blk";
 /// The ext2 file system server.
 const EXT2_SERVER: &str = "jarvis-ext2fs";
+const NET_SERVER: &str = "jarvis-net";
 const PAGE: u64 = 4096;
 
 /// Role numbers, as the test program knows them.
@@ -305,16 +306,30 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
 
     let mut buffer = require(MessageBuffer::install(MESSAGE_BUFFER), 109);
     check_messages(&mut buffer, image, image_size, checks);
-    let block_layout = check_devices(table, checks);
+    let (block_layout, network_device) = check_devices(table, checks);
     check_notifications(image, image_size, checks);
     check_pipe(image, image_size, checks);
     let root = check_files(table, &mut buffer, image, image_size, checks);
     check_disks(table, &mut buffer, &block_layout, root, checks);
+    match network_device {
+        Some(device) => {
+            if let Some(network) = start_network(table, &mut buffer, device, checks) {
+                NETWORK.store(
+                    network.cap().to_raw(),
+                    core::sync::atomic::Ordering::Relaxed,
+                );
+            }
+        }
+        None => checks.check(false, "find the network device's registers"),
+    }
     let terminal = check_terminal(table, &mut buffer, checks);
     let pipes = check_pipes(table, &mut buffer, image, image_size, checks);
     let manager = check_processes(table, &mut buffer, root, pipes, terminal, checks);
     setup_accounts(&mut buffer, root, checks);
     check_accounts(&mut buffer, manager, root, pipes, checks);
+    if NETWORK.load(core::sync::atomic::Ordering::Relaxed) != u64::MAX {
+        check_tls(&mut buffer, manager, root, pipes, checks);
+    }
 
     // A blocking audit read wakes up when an event arrives. Older events
     // are taken first, so only a new one can end the wait.
@@ -427,7 +442,29 @@ fn virtio_layout(config: &mut PortConfig, address: jarvis_pci::Address) -> Optio
 /// Register layouts of the virtio block devices found, in bus order.
 type Disks = [Option<(u64, u64, u64)>; 4];
 
-fn check_devices(table: &BootTable, checks: &mut Checks) -> Disks {
+/// The virtio network device: its register layout, the offset of its
+/// interrupt status, and its legacy interrupt line.
+#[derive(Clone, Copy)]
+struct NetworkDevice {
+    layout: (u64, u64, u64),
+    isr: u16,
+    line: u8,
+}
+
+/// The offset of a virtio device's interrupt status in its BAR: the
+/// vendor capability of type 3.
+fn virtio_isr(config: &mut PortConfig, address: jarvis_pci::Address) -> Option<u16> {
+    use jarvis_pci::ConfigSpace as _;
+    let mut isr = None;
+    jarvis_pci::capabilities(config, address, |config, offset, id| {
+        if id == 0x09 && config.read8(address, offset + 3) == 3 && isr.is_none() {
+            isr = Some(config.read32(address, offset + 8) as u16);
+        }
+    });
+    isr
+}
+
+fn check_devices(table: &BootTable, checks: &mut Checks) -> (Disks, Option<NetworkDevice>) {
     use jarvis_pci::ConfigSpace as _;
     let (devices, _) = initial(table, boot::DEVICES);
     let (io_ports, _) = initial(table, boot::IO_PORTS);
@@ -530,8 +567,99 @@ fn check_devices(table: &BootTable, checks: &mut Checks) -> Disks {
     {
         *slot = virtio_layout(&mut config, function.address);
     }
+    let network = network.and_then(|function| {
+        Some(NetworkDevice {
+            layout: virtio_layout(&mut config, function.address)?,
+            isr: virtio_isr(&mut config, function.address)?,
+            // The interrupt line register; 0xff or 0 when unassigned.
+            line: config.read8(function.address, 0x3c),
+        })
+    });
     let _ = cap_delete(ports);
-    disks
+    (disks, network)
+}
+
+/// Starts the network server on the network device and waits a little
+/// for DHCP. Returns the network capability.
+fn start_network(
+    table: &BootTable,
+    buffer: &mut MessageBuffer,
+    device: NetworkDevice,
+    checks: &mut Checks,
+) -> Option<File> {
+    let (devices, _) = initial(table, boot::DEVICES);
+    let (irq_control, _) = initial(table, boot::IRQ_CONTROL);
+    let (image, size) = initial(table, NET_SERVER);
+    let endpoint = require(jarvis_user::endpoint_create_watching(), 240);
+    let network = File::from_cap(require(
+        cap_derive(
+            endpoint,
+            Rights::SEND | Rights::GRANT,
+            jarvis_proto::net::NETWORK_BADGE,
+        ),
+        241,
+    ));
+    let caps = [
+        Some((endpoint, Rights::SEND | Rights::RECV | Rights::GRANT)),
+        Some((devices, Rights::READ | Rights::WRITE)),
+    ];
+    // Buffers for the device and the sockets'.
+    require(spawn(image, size, 4096, 0, caps), 242);
+    let _ = cap_delete(endpoint);
+    let irq = (device.line != 0 && device.line != 0xff)
+        .then(|| jarvis_user::irq_create(irq_control, device.line).ok())
+        .flatten();
+    let (bar, bar_size, layout) = device.layout;
+    let data = [
+        device.isr.to_le_bytes()[0],
+        device.isr.to_le_bytes()[1],
+        device.line,
+    ];
+    let length = buffer.put(&data).unwrap_or(0);
+    let configured = buffer.call(
+        network.cap(),
+        [100, bar, bar_size, layout],
+        irq.map(|irq| (irq, Rights::READ)),
+        length,
+    );
+    if let Some(irq) = irq {
+        let _ = cap_delete(irq);
+    }
+    if !configured.is_ok_and(|reply| reply.words[0] == 0) {
+        checks.check(false, "start the network server");
+        network.close();
+        return None;
+    }
+    // DHCP takes a moment.
+    let started = system_info().ticks;
+    let hz = system_info().tick_hz as u64;
+    let status = loop {
+        let status = buffer
+            .call(network.cap(), [jarvis_proto::net::STATUS, 0, 0, 0], None, 0)
+            .ok()
+            .filter(|reply| reply.words[0] == 0)
+            .and_then(|_| jarvis_proto::net::Status::from_bytes(buffer.data()));
+        if status.is_some_and(|s| s.configured) || system_info().ticks > started + 5 * hz {
+            break status;
+        }
+        jarvis_user::sleep_until(system_info().ticks + hz / 20);
+    };
+    let configured = status.is_some_and(|s| s.configured);
+    checks.check(configured, "the network is configured by DHCP");
+    if let Some(status) = status {
+        let [a, b, c, d] = status.address.to_be_bytes();
+        let [g1, g2, g3, g4] = status.gateway.to_be_bytes();
+        let [n1, n2, n3, n4] = status.dns[0].to_be_bytes();
+        let interrupts = if irq.is_some() { "with" } else { "without" };
+        let _ = println!(
+            checks.console,
+            "network: {a}.{b}.{c}.{d}/{}, gateway {g1}.{g2}.{g3}.{g4}, DNS {n1}.{n2}.{n3}.{n4}, \
+             {interrupts} interrupts (line {})",
+            status.prefix,
+            device.line
+        );
+    }
+    Some(network)
 }
 
 /// Starts the virtio block driver for a disk. Returns the disk file and
@@ -1559,13 +1687,14 @@ fn check_processes(
         (SLOT_ROOT, root.cap()),
         (SLOT_PIPES, pipes.cap()),
     ];
+    let (files, count) = with_network(&files);
     let pid = manager.spawn(
         buffer,
         hello,
         &["hello", "first"],
         &["GREETING=hello", "PATH=/bin"],
         "/",
-        &files,
+        &files[..count],
     );
     hello.close();
     match pid {
@@ -1594,6 +1723,22 @@ fn check_processes(
         check_inference(buffer, manager, root, pipes, terminal, checks);
     }
     manager
+}
+
+/// The network capability, once the network server runs; processes init
+/// starts get it in `SLOT_NET`.
+static NETWORK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// `files` with the network added, if there is one.
+fn with_network(files: &[(u64, CapId)]) -> ([(u64, CapId); 8], usize) {
+    let mut all = [(0, files[0].1); 8];
+    all[..files.len()].copy_from_slice(files);
+    let mut count = files.len();
+    if let Some(network) = CapId::from_raw(NETWORK.load(core::sync::atomic::Ordering::Relaxed)) {
+        all[count] = (jarvis_user::process::SLOT_NET, network);
+        count += 1;
+    }
+    (all, count)
 }
 
 /// Set when the kernel command line asks for a shell after the checks.
@@ -1989,7 +2134,15 @@ fn run_program(
         (SLOT_ROOT, root.cap()),
         (SLOT_PIPES, pipes.cap()),
     ];
-    let started = manager.spawn(buffer, program, args, &["PATH=/bin", "HOME=/"], "/", &files);
+    let (files, count) = with_network(&files);
+    let started = manager.spawn(
+        buffer,
+        program,
+        args,
+        &["PATH=/bin", "HOME=/"],
+        "/",
+        &files[..count],
+    );
     program.close();
     in_reader.close();
     out_writer.close();
@@ -2105,6 +2258,64 @@ fn check_accounts(
 /// `login`'s exit code for the end of input at its prompt.
 const LOGIN_END_OF_INPUT: u64 = 2;
 
+/// The certificate authority of the test TLS server the host provides for
+/// the checks (see tools/run-x86.sh and tools/test-tls).
+const TEST_CA: &str = include_str!("../../../tools/test-tls/ca.pem");
+
+/// HTTPS with rustls: `fetch` gets a page from the host's test server,
+/// trusting the test CA, and must refuse it without that CA.
+fn check_tls(
+    buffer: &mut MessageBuffer,
+    manager: jarvis_user::process::Manager,
+    root: File,
+    pipes: File,
+    checks: &mut Checks,
+) {
+    use jarvis_user::file::{CREATE, TRUNCATE_ON_OPEN, WRITE_ACCESS};
+    let written = root
+        .open(
+            buffer,
+            "tmp/test-ca.pem",
+            CREATE | TRUNCATE_ON_OPEN | WRITE_ACCESS,
+            0o644,
+        )
+        .is_ok_and(|file| {
+            let ok = file.write(buffer, TEST_CA.as_bytes()).is_ok();
+            file.close();
+            ok
+        });
+    checks.check(written, "write the test CA");
+    let mut output = [0u8; 512];
+    let script = "fetch --ca /tmp/test-ca.pem https://10.0.2.100/ && \
+                  fetch https://10.0.2.100/ 2>/dev/null || echo refused without the CA";
+    let (n, status) = run_program(
+        buffer,
+        manager,
+        root,
+        pipes,
+        &["jsh", "-c", script],
+        b"",
+        &mut output,
+    );
+    let printed = core::str::from_utf8(&output[..n]).unwrap_or("(not text)");
+    let expected = "hello over TLS from the host\nrefused without the CA\n";
+    if printed != expected {
+        let _ = println!(checks.console, "fetch printed ({status:?}):");
+        for line in printed.lines() {
+            let _ = println!(checks.console, "  {line}");
+        }
+    }
+    checks.check(
+        printed == expected,
+        "HTTPS with rustls: a trusted server answers, an unknown one is refused",
+    );
+    let _ = root.unlink(buffer, "tmp/test-ca.pem", false);
+    let _ = println!(
+        checks.console,
+        "network: TLS 1.3 with rustls to the host's test server"
+    );
+}
+
 /// Runs `login` on the terminal, again each time the session it started
 /// ends, as a getty does, until Ctrl-D at its prompt.
 #[allow(clippy::too_many_arguments)]
@@ -2139,7 +2350,15 @@ fn interactive_shell(
     let files = &all[..if assistant.is_some() { 6 } else { 5 }];
     loop {
         let login = require_file(root.open(buffer, "bin/login", READ_ACCESS, 0), 180);
-        let started = manager.spawn(buffer, login, &["login"], &["TERM=vt100"], "/", files);
+        let (files, count) = with_network(files);
+        let started = manager.spawn(
+            buffer,
+            login,
+            &["login"],
+            &["TERM=vt100"],
+            "/",
+            &files[..count],
+        );
         login.close();
         match started.and_then(|pid| manager.wait(buffer, pid as i64, 0)) {
             Ok(status) if status.how == EXITED && status.value == LOGIN_END_OF_INPUT => return,

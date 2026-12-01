@@ -34,7 +34,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 
 # The programs loaded alongside the kernel, built with the kernel's
 # profile. The kernel starts jarvis-init; the rest are for init to use.
-programs="jarvis-init jarvis-fs jarvis-console jarvis-pipe jarvis-procmgr jarvis-blk jarvis-ext2fs jarvis-demo"
+programs="jarvis-init jarvis-fs jarvis-console jarvis-pipe jarvis-procmgr jarvis-blk jarvis-net jarvis-ext2fs jarvis-demo"
 profile=$(basename "$(dirname "$kernel")")
 profile_flag=
 if [ "$profile" = release ]; then profile_flag=--release; fi
@@ -45,7 +45,7 @@ for program in $programs; do packages="$packages -p $program"; done
 
 # Unix programs: Rust `std` programs linked against relibc for Jarvis. They
 # are always release builds, which are far smaller.
-apps="hello jsh jarvis skill-system skill-files bench login passwd useradd userdel su id"
+apps="hello jsh jarvis skill-system skill-files bench login passwd useradd userdel su id fetch"
 "$root/tools/build-relibc.sh" >/dev/null
 apps_dir=$root/apps/target/x86_64-unknown-redox/release
 # Cargo does not see the C library change; a program older than it is
@@ -203,6 +203,11 @@ if [ "${JARVIS_KVM:-1}" != 0 ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
 fi
 cpus=${JARVIS_CPUS:-$cpus}
 
+# The network checks talk to this address, which QEMU answers from the
+# host: port 7 echoes (cat), port 443 is a TLS server with a test
+# certificate (tools/test-tls). No network beyond the machine is needed.
+CHECK_HOST=10.0.2.100
+
 echo "run-x86: booting; the checks take a little while before the shell appears" >&2
 "$qemu" \
     -machine q35 "${accel[@]}" -smp "$cpus" -m "${JARVIS_MEMORY:-8G}" \
@@ -213,7 +218,7 @@ echo "run-x86: booting; the checks take a little while before the shell appears"
     -device virtio-blk-pci,drive=disk,disable-legacy=on \
     -drive if=none,id=scratch,format=raw,file="$scratch" \
     -device virtio-blk-pci,drive=scratch,disable-legacy=on \
-    -netdev user,id=net \
+    -netdev "user,id=net,guestfwd=tcp:$CHECK_HOST:7-cmd:cat,guestfwd=tcp:$CHECK_HOST:443-cmd:python3 $root/tools/test-tls/server.py" \
     -device virtio-net-pci,netdev=net,disable-legacy=on \
     -display none -serial stdio -no-reboot \
     ${QEMU_ARGS:-} || status=$?

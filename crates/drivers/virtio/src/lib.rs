@@ -180,6 +180,11 @@ impl Transport {
         unsafe { read::<T>(self.device + offset) }
     }
 
+    /// Where the interrupt status register is mapped.
+    pub fn interrupt_status_address(&self) -> u64 {
+        self.isr
+    }
+
     /// Reads, and so clears, the interrupt status: bit 0 for queue
     /// activity, bit 1 for a configuration change.
     pub fn interrupt_status(&self) -> u8 {

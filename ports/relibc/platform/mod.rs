@@ -29,7 +29,7 @@ use crate::{
         signal::sigevent,
         sys_resource::{RLIM_INFINITY, rlimit, rusage},
         sys_select::timeval,
-        sys_stat::{S_IFCHR, S_IFDIR, S_IFIFO, S_IFREG, stat},
+        sys_stat::{S_IFCHR, S_IFDIR, S_IFIFO, S_IFREG, S_IFSOCK, stat},
         sys_statvfs::statvfs,
         sys_time::timezone,
         sys_uio::iovec,
@@ -56,7 +56,7 @@ mod ptrace;
 mod share;
 mod signal;
 mod stacks;
-mod socket;
+pub(crate) mod socket;
 mod vm;
 
 pub use process::startup;
@@ -142,6 +142,7 @@ fn fill_stat(mut buf: Out<stat>, status: &proto::Stat) {
         Some(proto::Kind::Directory) => S_IFDIR,
         Some(proto::Kind::Pipe) => S_IFIFO,
         Some(proto::Kind::Terminal) => S_IFCHR,
+        Some(proto::Kind::Socket) => S_IFSOCK,
         _ => S_IFREG,
     };
     let time = || timespec {

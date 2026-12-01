@@ -129,17 +129,21 @@ shell prompt. There is no AI code yet.
 | `crates/pipe` | Pipes, the null device and random bytes |
 | `crates/procmgr` | The process manager: Unix processes, exits and signals |
 | `crates/drivers/pci` | PCI configuration space: devices, BARs, capabilities |
+| `crates/drivers/virtio` | Modern virtio over PCI: device setup and virtqueues, shared by the virtio drivers |
 | `crates/drivers/virtio-blk` | The virtio block driver: a disk as a file |
+| `crates/drivers/virtio-net` | The virtio network driver: Ethernet frames in and out (a library of the network server) |
+| `crates/net` | The network server: TCP/IP (smoltcp) with DHCP, TCP and UDP sockets as files |
 | `crates/ext2` | The ext2 file system, over any byte-addressed device |
 | `crates/ext2fs` | The ext2 file system server |
 | `crates/demo` | Test program init starts in many roles |
 | `ports/relibc` | The Jarvis port of relibc: a patch and the platform layer |
-| `apps` | Unix programs in Rust: `jsh`, the shell; `jarvisd`, the AI daemon, and `jarvis`, its frontend; `skills`, the skill services; `infer`, one-off inference; `llm`, the model library with conversations; `native`, native calls for `std` programs; `accounts`, `login`, `passwd`, `useradd`, `userdel`, `su` and `id`; `hello`, a test of `std` |
+| `apps` | Unix programs in Rust: `jsh`, the shell; `jarvisd`, the AI daemon, and `jarvis`, its frontend; `skills`, the skill services; `infer`, one-off inference; `llm`, the model library with conversations; `native`, native calls for `std` programs; `accounts`, `login`, `passwd`, `useradd`, `userdel`, `su` and `id`; `fetch`, HTTP and HTTPS (rustls); `hello`, a test of `std` |
 | `fuzz` | Fuzz targets for `kcore`: the capability store and the ELF parser |
 | `tools/run-x86.sh` | Builds everything and boots it in QEMU via Limine and UEFI |
 | `tools/build-relibc.sh` | Fetches relibc at a pinned commit and builds it for Jarvis |
 | `tools/build-coreutils.sh` | Builds the uutils programs listed in `tools/coreutils.txt` |
 | `tools/jarvis-ld.sh` | Links a program against relibc for Jarvis |
+| `tools/test-tls` | The host side of the TLS check: a test-only certificate and a server QEMU starts per connection |
 | `tools/fetch-model.sh` | Downloads the pinned language models into `disk/models`: Qwen2.5-1.5B-Instruct for the assistant, SmolLM2-135M for quick tests |
 
 The libraries without hardware or system-call dependencies (`abi`, `kcore`,
@@ -248,6 +252,12 @@ capabilities it needs, and verifies the outcome:
   candle; the assistant uses Qwen2.5-1.5B-Instruct.
 - **jsh** runs a script of coreutils commands with pipes, redirections,
   `/dev/null` and `$?`, and its output must match exactly.
+- **Network.** The network server gets an address from QEMU by DHCP.
+  **hello** connects over TCP to an echo service QEMU provides from the
+  host at 10.0.2.100 and gets its bytes back, and a refused connection
+  fails. `fetch` gets a page over HTTPS (TLS 1.3, rustls) from a test
+  server on the host, trusting its test CA, and must refuse the server
+  without it. None of this needs a network beyond the machine.
 - **Users.** The file servers check owners and permission bits for two
   users, in memory and on the disk. **hello** forks a child that becomes
   user 1000 and checks what it may and may not do, and lends itself a
@@ -291,6 +301,10 @@ editing itself is tested on the host.
   interrupt a program yet.
 - `fork` only supports fork-then-exec. While a child's branch runs, other
   threads of the parent see its file descriptor table.
+- Networking is IPv4 only, without a loopback interface (127.0.0.1) or
+  Unix domain sockets. The network server's clock is the 10 ms timer
+  tick. Name lookups use `/etc/resolv.conf`, or else the name server DHCP
+  gave. Every process may use the network.
 - `poll` reports every descriptor as ready; programs that wait on several
   files at once block in the first read instead.
 - Each process gets a fixed 64 MiB budget from the process manager, and
@@ -329,7 +343,7 @@ editing itself is tested on the host.
 | 5 | POSIX layer: data in messages, files as capabilities, pipe server, process manager, relibc port, Rust `std` programs, a shell, a first subset of uutils coreutils (done) |
 | 6 | Devices, storage and local inference: PCI, DMA, AVX, virtio block, ext2 and mount points, candle running a quantised model (done) |
 | 7 | AI daemon with a text frontend: local model, conversations, skills as services with tool calls, Unix users and login (done so far); next: approvals for skills that act, long-term memory |
-| 7b | Networking: virtio network, TCP/IP, sockets, TLS, remote model providers; a WebAssembly runtime with WASI |
+| 7b | Networking: virtio network, TCP/IP with DHCP, TCP and UDP sockets, TLS with rustls (done so far); next: remote model providers, a WebAssembly runtime with WASI |
 | 8 | Just-in-time apps: generate, review, approve, launch |
 | 9 | Graphics: display server, input, UI toolkit, graphical AI frontend |
 | 10 | aarch64 and riscv64, real hardware |

@@ -1,0 +1,14 @@
+[package]
+name = "jarvis-virtio-net"
+description = "The virtio network driver: Ethernet frames in and out"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+test = false
+bench = false
+
+[dependencies]
+jarvis-user = { path = "../../user" }
+jarvis-virtio = { path = "../virtio" }

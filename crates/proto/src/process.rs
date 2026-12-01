@@ -111,9 +111,12 @@ pub const SLOT_AUDIT: u64 = SLOT_SPECIAL + 3;
 /// programs. Not inherited.
 pub const SLOT_SERVE: u64 = SLOT_SPECIAL + 4;
 
+/// The network server (see `crate::net`).
+pub const SLOT_NET: u64 = SLOT_SPECIAL + 5;
+
 /// Whether a process passes a slot on to the processes it starts.
 pub fn inherited(slot: u64) -> bool {
-    slot < SLOT_SPECIAL || matches!(slot, SLOT_ROOT | SLOT_PIPES | SLOT_ASSISTANT)
+    slot < SLOT_SPECIAL || matches!(slot, SLOT_ROOT | SLOT_PIPES | SLOT_ASSISTANT | SLOT_NET)
 }
 
 /// Largest start block.
