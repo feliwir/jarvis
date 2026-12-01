@@ -596,45 +596,62 @@ impl Scheduler {
             }
         }
 
-        let Some(thread) = next else {
+        let mut next = next;
+        loop {
+            let Some(thread) = next.take() else {
+                let mut state = acquire(&cpu.state);
+                state.current = None;
+                cpu.idle.store(true, Ordering::Relaxed);
+                drop(state);
+                self.idle_waits.fetch_add(1, Ordering::Relaxed);
+                // The address space stays loaded (see `CpuState::stale`).
+                *context = Context::idle();
+                return;
+            };
+            // Its process may have ended since it was chosen. Whoever
+            // ends a process marks its threads dead under this lock, and
+            // only then looks for processors with its address space
+            // loaded, to make them leave before freeing it. So the check
+            // and the loading below happen under one hold of the lock:
+            // either the thread is seen dead here, or this processor is
+            // seen with the space loaded. (Found by the model in
+            // `kcore/tests/smp_protocol.rs`.)
+            let mut run = acquire(&thread);
+            if run.dead {
+                run.cpu = None;
+                drop(run);
+                next = self.next_ready();
+                continue;
+            }
+            run.cpu = Some(me);
             let mut state = acquire(&cpu.state);
-            state.current = None;
-            cpu.idle.store(true, Ordering::Relaxed);
+            // The registers still hold its state if it was the last to use
+            // them here and has not run anywhere else since.
+            if state.fpu_owner != Some(run.tid) || run.last_cpu != Some(me) {
+                state.restore = Some(thread.clone());
+                state.fpu_owner = Some(run.tid);
+            }
+            run.last_cpu = Some(me);
+            // SAFETY: the root is the live address space of the thread's
+            // process: a process's threads stop before its space goes.
+            let space = unsafe { AddressSpace::from_root(run.root) };
+            if state.space == Some(run.pid) && !state.stale {
+                space.activate();
+            } else {
+                // It may hold stale translations from when it last ran here.
+                space.activate_flushing();
+            }
+            state.space = Some(run.pid);
+            state.stale = false;
+            arch::set_thread_pointer(run.thread_pointer);
+            *context = run.context;
+            state.current = Some(thread.clone());
+            cpu.idle.store(false, Ordering::Relaxed);
             drop(state);
-            self.idle_waits.fetch_add(1, Ordering::Relaxed);
-            // The address space stays loaded (see `CpuState::stale`).
-            *context = Context::idle();
+            drop(run);
+            self.share_queue();
             return;
-        };
-
-        let mut run = acquire(&thread);
-        run.cpu = Some(me);
-        let mut state = acquire(&cpu.state);
-        // The registers still hold its state if it was the last to use
-        // them here and has not run anywhere else since.
-        if state.fpu_owner != Some(run.tid) || run.last_cpu != Some(me) {
-            state.restore = Some(thread.clone());
-            state.fpu_owner = Some(run.tid);
         }
-        run.last_cpu = Some(me);
-        // SAFETY: the root is the live address space of the thread's
-        // process: a process's threads stop before its space goes.
-        let space = unsafe { AddressSpace::from_root(run.root) };
-        if state.space == Some(run.pid) && !state.stale {
-            space.activate();
-        } else {
-            // It may hold stale translations from when it last ran here.
-            space.activate_flushing();
-        }
-        state.space = Some(run.pid);
-        state.stale = false;
-        arch::set_thread_pointer(run.thread_pointer);
-        *context = run.context;
-        state.current = Some(thread.clone());
-        cpu.idle.store(false, Ordering::Relaxed);
-        drop(state);
-        drop(run);
-        self.share_queue();
     }
 
     /// While this processor runs a thread, idle processors take over the
