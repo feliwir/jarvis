@@ -79,6 +79,7 @@ impl System {
         })();
         let pid = self.finish_spawn(pid, result)?;
         self.init = Some(pid);
+        self.issued = budget;
         Ok(pid)
     }
 

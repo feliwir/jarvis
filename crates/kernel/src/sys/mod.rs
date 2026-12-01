@@ -39,6 +39,8 @@
 //!   kernel's heap grows into the frames so paid for.
 
 mod calls;
+#[cfg(debug_assertions)]
+mod invariants;
 mod load;
 mod sched;
 
@@ -359,6 +361,16 @@ pub struct System {
     init: Option<Pid>,
     /// Unix time at tick 0, or 0 if unknown.
     boot_time: u64,
+    /// Frames of budget in circulation: what init was given. Budgets and
+    /// what is charged to them always add up to this (plus `unpaid`).
+    issued: u64,
+    /// Frames an heir could not pay for records it inherited (see
+    /// [`System::terminate`]).
+    unpaid: u64,
+    /// Traps handled under the system lock, to check the invariants now
+    /// and then.
+    #[cfg(debug_assertions)]
+    traps: u64,
 }
 
 /// Converts a capability-store refusal into what the caller sees.
@@ -394,6 +406,10 @@ impl System {
             boot_time: arch::wall_clock().map_or(0, |now| {
                 now.saturating_sub(crate::time::ticks() / crate::time::TICK_HZ as u64)
             }),
+            issued: 0,
+            unpaid: 0,
+            #[cfg(debug_assertions)]
+            traps: 0,
         };
         system.add_object(Object::Console);
         system.add_object(Object::AuditStream);
@@ -1358,7 +1374,10 @@ impl System {
                 // budget at all: records round up to frames for each
                 // process on its own.
                 if heir.small_costs_frame() {
-                    heir.budget = heir.budget.saturating_sub(1);
+                    match heir.budget.checked_sub(1) {
+                        Some(left) => heir.budget = left,
+                        None => self.unpaid += 1,
+                    }
                 }
                 heir.small += 1;
             }
@@ -1471,6 +1490,8 @@ fn with_system(f: impl FnOnce(&mut System)) {
             return;
         };
         f(system);
+        #[cfg(debug_assertions)]
+        system.check_now_and_then();
     }
     SCHEDULER.leaving();
 }
