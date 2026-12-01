@@ -241,7 +241,7 @@ fn server(endpoint: Option<CapId>) {
 /// kernel did not save these registers across preemption, one would see
 /// the other's.
 fn spinner(variant: u64) {
-    let value = 0x1111_1111_1111_1111 * (variant + 1);
+    let value = 0x1111_1111_1111_1111_u64.wrapping_mul(variant + 1);
     let (first, last) = hold_vector_registers(value, 60_000_000);
     check(first == value && last == value, 2);
     if avx_enabled() {

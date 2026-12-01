@@ -30,6 +30,14 @@
 //!   mappings
 //! - `USER_END`: first address above the user half of an address space
 //! - `paging::AddressSpace`: create, edit, activate and destroy page tables
+//! - processors: `cpu_count()`, `cpu_index()`,
+//!   `start_other_cpus()` (each then calls [`crate::sys::enter_secondary`]),
+//!   `wake_cpu(index)` (which calls [`crate::sys::on_wakeup`] there),
+//!   `shoot_down(mask, evict)` and `poll_requests()` (see the x86_64
+//!   `smp` module); every processor's timer calls [`crate::sys::on_timer`],
+//!   the first one's also [`crate::time::tick`]
+//! - `yield_pause()`: wait as long as a yield with nothing to switch to
+//!   should take
 //!
 //! and calls [`crate::kmain`] once the machine is in a state where portable
 //! Rust can run: traps are handled, interrupts are still off.

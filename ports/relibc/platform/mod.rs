@@ -112,6 +112,16 @@ fn tick_at(nanos: u64) -> u64 {
     nanos.div_ceil(NANOS / hz)
 }
 
+/// Processors the kernel runs threads on, for `sysconf`.
+pub fn cpu_count() -> usize {
+    let info = kernel::info();
+    if info.layout >= 3 {
+        (info.cpus as usize).max(1)
+    } else {
+        1
+    }
+}
+
 fn realtime_seconds() -> u64 {
     kernel::info().boot_time + monotonic_nanos() / NANOS
 }
@@ -877,7 +887,19 @@ impl Pal for Sys {
     }
 
     fn sched_yield() -> Result<()> {
-        kernel::yield_now();
+        // With nothing to give way to, a yield is only a pause, and needs
+        // no system call (see `jarvis_abi::info::YIELD_PAUSE`).
+        // SAFETY: the page is mapped in every process.
+        if unsafe { jarvis_abi::info::nothing_to_yield_to() } {
+            // SAFETY: reading the time-stamp counter has no side effects.
+            let start = unsafe { core::arch::x86_64::_rdtsc() };
+            // SAFETY: as above.
+            while unsafe { core::arch::x86_64::_rdtsc() } - start < jarvis_abi::info::YIELD_PAUSE {
+                core::hint::spin_loop();
+            }
+        } else {
+            kernel::yield_now();
+        }
         Ok(())
     }
 

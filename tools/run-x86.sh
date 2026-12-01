@@ -13,6 +13,8 @@
 #   QEMU_ARGS   extra arguments appended to the QEMU command line
 #   JARVIS_KVM  0 to emulate the CPU even where KVM is available
 #   JARVIS_MEMORY  guest memory (default 8G)
+#   JARVIS_CPUS  processors (default: the host's, at most 16, the kernel's
+#               limit; 2 without KVM)
 #   JARVIS_DISK_SIZE  size of a newly made data disk (default 8G, sparse)
 #   JARVIS_DISK, JARVIS_SCRATCH  other image files for the data and scratch
 #               disks, e.g. to run a second machine next to one in use
@@ -193,13 +195,17 @@ fi
 # Hardware virtualisation where this user may use it: the host CPU, at
 # native speed. Otherwise QEMU emulates a CPU with every feature it knows.
 accel=(-cpu max)
+cpus=2
 if [ "${JARVIS_KVM:-1}" != 0 ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
     accel=(-enable-kvm -cpu host)
+    cpus=$(nproc)
+    if [ "$cpus" -gt 16 ]; then cpus=16; fi
 fi
+cpus=${JARVIS_CPUS:-$cpus}
 
 echo "run-x86: booting; the checks take a little while before the shell appears" >&2
 "$qemu" \
-    -machine q35 "${accel[@]}" -m "${JARVIS_MEMORY:-8G}" \
+    -machine q35 "${accel[@]}" -smp "$cpus" -m "${JARVIS_MEMORY:-8G}" \
     -drive if=pflash,format=raw,readonly=on,file="$ovmf" \
     -drive format=raw,file=fat:rw:"$esp" \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \

@@ -3,7 +3,7 @@
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use super::{gdt, pic};
+use super::{apic, gdt, pic, smp};
 use crate::arch::Fault;
 
 const BREAKPOINT: u64 = 3;
@@ -155,7 +155,7 @@ impl TrapFrame {
             rflags: RFLAGS_USER,
             // Nothing else uses the trap stack while idling: an interrupt
             // from here pushes its frame below this point.
-            rsp: gdt::kernel_stack_top() - 8,
+            rsp: gdt::kernel_stack_top(smp::index()) - 8,
             ss: gdt::KERNEL_DATA as u64,
             ..Self::default()
         }
@@ -175,7 +175,7 @@ impl TrapFrame {
         [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9] = values;
     }
 
-    fn is_from_user(&self) -> bool {
+    pub(super) fn is_from_user(&self) -> bool {
         self.cs & 3 == 3
     }
 }
@@ -244,7 +244,7 @@ static mut IDT: [Gate; 256] = [Gate::MISSING; 256];
 
 static BREAKPOINTS: AtomicU64 = AtomicU64::new(0);
 
-/// Installs handlers for every vector.
+/// Fills in the table with a handler for every vector and loads it.
 pub fn init() {
     // SAFETY: single-threaded boot, interrupts off; the stubs are valid entry
     // points for the gates that point at them.
@@ -261,6 +261,15 @@ pub fn init() {
             };
             (*idt)[vector] = Gate::new(stubs + vector as u64 * STUB_SIZE, ist);
         }
+    }
+    load();
+}
+
+/// Makes this processor use the table, which [`init`] filled in.
+pub fn load() {
+    // SAFETY: the table is complete and never changes after `init`.
+    unsafe {
+        let idt = &raw const IDT;
         let pointer = TablePointer {
             limit: (size_of_val(&*idt) - 1) as u16,
             base: idt as u64,
@@ -321,6 +330,19 @@ extern "C" fn trap_handler(frame: &mut TrapFrame) {
                 }
             }
         }
+        apic::TIMER_VECTOR => {
+            apic::end_of_interrupt();
+            crate::sys::on_timer(frame);
+        }
+        apic::WAKE_VECTOR => {
+            apic::end_of_interrupt();
+            crate::sys::on_wakeup(frame);
+        }
+        apic::REQUEST_VECTOR => {
+            apic::end_of_interrupt();
+            smp::handle_requests(Some(frame));
+        }
+        apic::SPURIOUS_VECTOR => {}
         vector => panic!("unexpected interrupt vector {vector}"),
     }
 }

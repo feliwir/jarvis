@@ -7,10 +7,16 @@
 //! switches to the kernel stack and builds the same frame an interrupt
 //! would, so the rest of the kernel handles both alike and returns through
 //! `iretq`.
+//!
+//! Each processor's kernel stack is in its block of per-processor data,
+//! which `KERNEL_GS_BASE` points to. The entry swaps it in with `swapgs`
+//! only for the few instructions that need it and swaps back, so the
+//! kernel never runs on a `gs` that user code could have set.
 
 use core::arch::{asm, global_asm};
 
 use super::gdt;
+use super::smp::{PER_CPU_KERNEL_RSP, PER_CPU_USER_RSP};
 use super::trap::SYSCALL_VECTOR;
 
 const EFER: u32 = 0xc000_0080;
@@ -25,22 +31,16 @@ const ENTRY_CLEARS: u64 = 1 << 8 | 1 << 9 | 1 << 10 | 1 << 14 | 1 << 18;
 
 global_asm!(
     r#"
-    .section .data
-    .balign 8
-    // Where the entry switches the stack to. One CPU, so one of each.
-syscall_kernel_rsp:
-    .quad 0
-syscall_user_rsp:
-    .quad 0
-
     .section .text
     .global syscall_entry
 syscall_entry:
-    mov [rip + syscall_user_rsp], rsp
-    mov rsp, [rip + syscall_kernel_rsp]
+    swapgs
+    mov qword ptr gs:[{user_rsp}], rsp
+    mov rsp, qword ptr gs:[{kernel_rsp}]
     // The frame the CPU pushes for an interrupt from user mode...
     push {user_data}
-    push qword ptr [rip + syscall_user_rsp]
+    push qword ptr gs:[{user_rsp}]
+    swapgs
     push r11
     push {user_code}
     push rcx
@@ -48,12 +48,9 @@ syscall_entry:
     push 0
     push {vector}
     jmp trap_common
-
-    .global syscall_set_kernel_rsp
-syscall_set_kernel_rsp:
-    mov [rip + syscall_kernel_rsp], rdi
-    ret
 "#,
+    user_rsp = const PER_CPU_USER_RSP,
+    kernel_rsp = const PER_CPU_KERNEL_RSP,
     user_data = const gdt::USER_DATA as u64,
     user_code = const gdt::USER_CODE as u64,
     vector = const SYSCALL_VECTOR,
@@ -61,10 +58,9 @@ syscall_set_kernel_rsp:
 
 unsafe extern "C" {
     fn syscall_entry();
-    fn syscall_set_kernel_rsp(rsp: u64);
 }
 
-unsafe fn read_msr(msr: u32) -> u64 {
+pub(super) unsafe fn read_msr(msr: u32) -> u64 {
     let (low, high): (u32, u32);
     // SAFETY: forwarded to the caller.
     unsafe {
@@ -73,23 +69,23 @@ unsafe fn read_msr(msr: u32) -> u64 {
     (high as u64) << 32 | low as u64
 }
 
-unsafe fn write_msr(msr: u32, value: u64) {
+pub(super) unsafe fn write_msr(msr: u32, value: u64) {
     // SAFETY: forwarded to the caller.
     unsafe {
         asm!("wrmsr", in("ecx") msr, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nostack, preserves_flags));
     }
 }
 
-/// Turns on `syscall`. The GDT must be loaded first.
+/// Turns on `syscall` on this processor. The GDT and the per-processor
+/// block must be set up first.
 pub fn init() {
     // `syscall` loads the kernel code selector and the one after it for
     // the stack; `sysret` would load the two after the base it is given,
     // which the GDT lays out as user data, then user code.
     let star = (gdt::KERNEL_DATA as u64) << 48 | (gdt::KERNEL_CODE as u64) << 32;
-    // SAFETY: the selectors match the loaded GDT, the entry point is the
-    // code above, and the kernel stack is the one traps from user mode use.
+    // SAFETY: the selectors match the loaded GDT and the entry point is the
+    // code above.
     unsafe {
-        syscall_set_kernel_rsp(gdt::kernel_stack_top());
         write_msr(STAR, star);
         write_msr(LSTAR, syscall_entry as *const () as usize as u64);
         write_msr(SFMASK, ENTRY_CLEARS);

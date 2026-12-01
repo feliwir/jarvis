@@ -602,6 +602,46 @@ index 50a40fe6..5dde0492 100644
  #[path = "sysconf/redox.rs"]
  mod sys;
  
+diff --git a/src/header/unistd/sysconf/redox.rs b/src/header/unistd/sysconf/redox.rs
+index cc5c6ba3..15d5b82f 100644
+--- a/src/header/unistd/sysconf/redox.rs
++++ b/src/header/unistd/sysconf/redox.rs
+@@ -1,10 +1,10 @@
+ use core::convert::TryInto;
+ 
++#[cfg(not(target_os = "jarvis"))]
++use crate::{fs::File, io::Read};
+ use crate::{
+     error::Errno,
+-    fs::File,
+     header::{errno, fcntl, limits, sys_statvfs, unistd::sysconf::constants::*},
+-    io::Read,
+     out::Out,
+     platform::{
+         self, Pal, Sys,
+@@ -43,6 +43,9 @@ pub(super) fn sysconf_impl(name: c_int) -> c_long {
+         _SC_HOST_NAME_MAX => limits::HOST_NAME_MAX,
+         _SC_NPROCESSORS_CONF => get_cpu_count().unwrap_or(None).unwrap_or(1),
+         _SC_NPROCESSORS_ONLN => get_cpu_count().unwrap_or(None).unwrap_or(1),
++        // The numbers Rust's `std` for Redox still asks with.
++        #[cfg(target_os = "jarvis")]
++        57 | 58 => get_cpu_count().unwrap_or(None).unwrap_or(1),
+         _SC_PHYS_PAGES => get_mem_stat().map(|s| s.f_blocks as c_long).unwrap_or(-1),
+         _SC_AVPHYS_PAGES => get_mem_stat().map(|s| s.f_bfree as c_long).unwrap_or(-1),
+         _SC_SIGQUEUE_MAX => 32,
+@@ -54,6 +57,12 @@ pub(super) fn sysconf_impl(name: c_int) -> c_long {
+     }
+ }
+ 
++#[cfg(target_os = "jarvis")]
++pub fn get_cpu_count() -> Result<Option<c_long>, Errno> {
++    Ok(Some(platform::sys::cpu_count() as c_long))
++}
++
++#[cfg(not(target_os = "jarvis"))]
+ pub fn get_cpu_count() -> Result<Option<c_long>, Errno> {
+     // As long as CPUs: entry is in the first line, this is safe
+     let mut buffer = [0u8; 128];
 diff --git a/src/ld_so/mod.rs b/src/ld_so/mod.rs
 index af5b90ea..ba8df54a 100644
 --- a/src/ld_so/mod.rs
@@ -759,3 +799,178 @@ index 4cdfdcb1..d6a59573 100644
  
      let auxvs = unsafe { get_auxvs(sp.auxv().cast()) };
      if !is_dynamically_linked {
+diff --git a/src/sync/cond.rs b/src/sync/cond.rs
+index fa63fef0..055440cb 100644
+--- a/src/sync/cond.rs
++++ b/src/sync/cond.rs
+@@ -28,9 +28,15 @@ impl Default for CondAttr {
+     }
+ }
+ 
++// Jarvis: a sequence number and a count of waiters (in the 8 bytes of
++// `pthread_cond_t`), so that signalling a condition nobody waits on costs no
++// system call. A waiter counts itself before it reads the sequence; a
++// signaller bumps the sequence before it reads the count. If the signaller
++// sees no waiter, a waiter counting itself afterwards reads the new
++// sequence: the signal came before its wait, and it misses nothing.
+ pub struct Cond {
+-    cur: AtomicUint,
+-    prev: AtomicUint,
++    seq: AtomicUint,
++    waiters: AtomicUint,
+ }
+ 
+ type Result<T, E = Errno> = core::result::Result<T, E>;
+@@ -44,24 +50,24 @@ impl Default for Cond {
+ impl Cond {
+     pub fn new() -> Self {
+         Self {
+-            cur: AtomicUint::new(0),
+-            prev: AtomicUint::new(0),
++            seq: AtomicUint::new(0),
++            waiters: AtomicUint::new(0),
+         }
+     }
+     fn wake(&self, count: i32) -> Result<(), Errno> {
+         // This is formally correct as long as we don't have more than u32::MAX threads.
+-        let prev = self.prev.load(Ordering::Relaxed);
+-        self.cur.store(prev.wrapping_add(1), Ordering::Relaxed);
+-
+-        crate::sync::futex_wake(&self.cur, count);
++        self.seq.fetch_add(1, Ordering::SeqCst);
++        if self.waiters.load(Ordering::SeqCst) != 0 {
++            crate::sync::futex_wake(&self.seq, count);
++        }
+         Ok(())
+     }
+     pub fn broadcast(&self) -> Result<(), Errno> {
+         self.wake(i32::MAX)
+     }
+     pub fn signal(&self) -> Result<(), Errno> {
+-        self.broadcast()
+-        //self.wake(1)
++        // Jarvis: one waiter, as POSIX asks, not all of them.
++        self.wake(1)
+     }
+     pub fn clockwait(
+         &self,
+@@ -114,11 +120,15 @@ impl Cond {
+     ) -> Result<(), Errno> {
+         // TODO: Error checking for certain types (i.e. robust and errorcheck) of mutexes, e.g. if the
+         // mutex is not locked.
+-        let current = self.cur.load(Ordering::Relaxed);
+-        self.prev.store(current, Ordering::Relaxed);
++        self.waiters.fetch_add(1, Ordering::SeqCst);
++        let current = self.seq.load(Ordering::SeqCst);
+ 
+-        unlock()?;
+-        let futex_r = crate::sync::futex_wait(&self.cur, current, deadline);
++        if let Err(error) = unlock() {
++            self.waiters.fetch_sub(1, Ordering::SeqCst);
++            return Err(error);
++        }
++        let futex_r = crate::sync::futex_wait(&self.seq, current, deadline);
++        self.waiters.fetch_sub(1, Ordering::SeqCst);
+         lock()?;
+ 
+         match futex_r {
+diff --git a/src/sync/pthread_mutex.rs b/src/sync/pthread_mutex.rs
+index a2e435d4..4dd3c501 100644
+--- a/src/sync/pthread_mutex.rs
++++ b/src/sync/pthread_mutex.rs
+@@ -29,7 +29,9 @@ const INDEX_MASK: u32 = !WAITING_BIT;
+ const RECURSIVE_COUNT_MAX_INCLUSIVE: u32 = u32::MAX;
+ // TODO: How many spins should we do before it becomes more time-economical to enter kernel mode
+ // via futexes?
+-const SPIN_COUNT: usize = 0;
++// Jarvis: as Rust's std does on Linux, spin a little first: the owner
++// usually unlocks soon, and sleeping costs two system calls.
++const SPIN_COUNT: usize = 100;
+ 
+ impl RlctMutex {
+     pub(crate) const fn new(attr: &RlctMutexAttr) -> Result<Self, Errno> {
+@@ -74,13 +76,17 @@ impl RlctMutex {
+     }
+     fn lock_inner(&self, deadline: Option<&timespec>) -> Result<(), Errno> {
+         let this_thread = os_tid_invalid_after_fork();
+-
+-        //let mut spins_left = SPIN_COUNT;
++        // Jarvis: unlocking enters the kernel only if WAITING_BIT is set.
++        // A thread that has slept takes the lock with the bit set, as
++        // others may still sleep (the third mutex in Drepper's "Futexes
++        // are tricky").
++        let mut waited = false;
++        let mut spun = false;
+ 
+         loop {
+             let result = self.inner.compare_exchange_weak(
+                 STATE_UNLOCKED,
+-                this_thread,
++                if waited { this_thread | WAITING_BIT } else { this_thread },
+                 Ordering::Acquire,
+                 Ordering::Relaxed,
+             );
+@@ -106,6 +112,19 @@ impl RlctMutex {
+                 Err(thread) if thread & INDEX_MASK == 0 => {
+                     continue;
+                 }
++                // CAS failed because some other thread owned the lock. Spin
++                // once while it holds it and nobody sleeps, then wait.
++                Err(thread) if !spun && thread & WAITING_BIT == 0 => {
++                    spun = true;
++                    for _ in 0..SPIN_COUNT {
++                        let state = self.inner.load(Ordering::Relaxed);
++                        if state == STATE_UNLOCKED || state & WAITING_BIT != 0 {
++                            break;
++                        }
++                        core::hint::spin_loop();
++                    }
++                    continue;
++                }
+                 // CAS failed because some other thread owned the lock. We must now wait.
+                 Err(thread) => {
+                     /*if spins_left > 0 {
+@@ -123,9 +142,23 @@ impl RlctMutex {
+                         continue;
+                     }*/
+ 
+-                    // If the mutex is not robust, simply futex_wait until unblocked.
+-                    //crate::sync::futex_wait(&self.inner, inner | WAITING_BIT, None);
+-                    if crate::sync::futex_wait(&self.inner, thread, deadline)
++                    // Ask the owner to wake a sleeper when it unlocks. If
++                    // the owner changed meanwhile, look again.
++                    if thread & WAITING_BIT == 0
++                        && self
++                            .inner
++                            .compare_exchange(
++                                thread,
++                                thread | WAITING_BIT,
++                                Ordering::Relaxed,
++                                Ordering::Relaxed,
++                            )
++                            .is_err()
++                    {
++                        continue;
++                    }
++                    waited = true;
++                    if crate::sync::futex_wait(&self.inner, thread | WAITING_BIT, deadline)
+                         == FutexWaitResult::TimedOut
+                     {
+                         return Err(Errno(ETIMEDOUT));
+@@ -208,13 +241,10 @@ impl RlctMutex {
+             }
+         }
+ 
+-        self.inner.store(STATE_UNLOCKED, Ordering::Release);
+-        crate::sync::futex_wake(&self.inner, i32::MAX);
+-        /*let was_waiting = self.inner.swap(STATE_UNLOCKED, Ordering::Release) & WAITING_BIT != 0;
+-
+-        if was_waiting {
++        // Jarvis: wake one sleeper, and only if there is one.
++        if self.inner.swap(STATE_UNLOCKED, Ordering::Release) & WAITING_BIT != 0 {
+             let _ = crate::sync::futex_wake(&self.inner, 1);
+-        }*/
++        }
+ 
+         Ok(())
+     }

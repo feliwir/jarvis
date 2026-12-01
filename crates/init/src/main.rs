@@ -232,6 +232,20 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
             }
         }
     }
+    // One spinner more than there are processors, so the timer has to
+    // share one between them, and the registers are checked across real
+    // preemptions.
+    let cpus = system_info().cpus.max(1);
+    let mut extra_spinners = [None; 16];
+    for (variant, slot) in extra_spinners
+        .iter_mut()
+        .enumerate()
+        .take(cpus as usize - 1)
+    {
+        let arg = role::SPINNER | (variant as u64 + 2) << 8;
+        *slot = spawn(image, image_size, 64, arg, [None, None]).ok();
+        checks.check(slot.is_some(), "start another spinner");
+    }
     for (process, role) in started.iter().zip(&roles) {
         let Some(process) = process else { continue };
         let ended = match wait(*process) {
@@ -253,10 +267,17 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
         );
     }
 
+    for process in extra_spinners.iter().flatten() {
+        checks.check(
+            matches!(wait(*process), Ok(Exit::Code(0))),
+            "another spinner kept its registers",
+        );
+    }
     let info = system_info();
     let _ = println!(
         console,
-        "scheduler: {} preemptions, {} idle waits, {} ticks at {} Hz",
+        "scheduler: {} processors, {} preemptions, {} idle waits, {} ticks at {} Hz",
+        cpus,
         info.preemptions,
         info.idle_waits,
         info.ticks,
@@ -270,7 +291,7 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
 
     check_audit(
         audit,
-        roles.len(),
+        roles.len() + extra_spinners.iter().flatten().count(),
         roles
             .iter()
             .filter(|r| matches!(r.expect, Expect::Fault(_)))
@@ -861,7 +882,8 @@ fn check_audit(audit: CapId, roles: usize, role_faults: usize, checks: &mut Chec
         count(AuditKind::CapDenied),
     );
     checks.check(gaps == 0, "no audit events were lost");
-    // Init itself, the roles, and what the launcher starts.
+    // Init itself, the roles (with the extra spinners), and what the
+    // launcher starts.
     let processes = 1 + roles + LAUNCHED;
     let faults = role_faults + LAUNCHED_FAULTS;
     checks.check(
@@ -1177,13 +1199,18 @@ fn check_terminal(table: &BootTable, buffer: &mut MessageBuffer, checks: &mut Ch
             .is_ok_and(|s| s.kind == Kind::Terminal as u32),
         "it is a terminal",
     );
-    let mut bytes = [0u8; 16];
-    checks.check(
-        terminal.set_flags(buffer, NONBLOCK).is_ok()
-            && terminal.read(buffer, &mut bytes) == Err(Error::File(FileError::WouldBlock))
-            && terminal.set_flags(buffer, 0).is_ok(),
-        "nothing typed yet",
-    );
+    // Only when no shell follows: someone about to use one may have typed
+    // already, and the read would take it from them.
+    if !INTERACTIVE.load(core::sync::atomic::Ordering::Relaxed) {
+        let mut bytes = [0u8; 16];
+        let nonblocking = terminal.set_flags(buffer, NONBLOCK).is_ok();
+        let read = terminal.read(buffer, &mut bytes);
+        checks.check(
+            nonblocking && read == Err(Error::File(FileError::WouldBlock)),
+            "nothing typed yet",
+        );
+    }
+    checks.check(terminal.set_flags(buffer, 0).is_ok(), "reads block again");
     let canonical_echo = TTY_CANONICAL | TTY_ECHO;
     checks.check(
         terminal

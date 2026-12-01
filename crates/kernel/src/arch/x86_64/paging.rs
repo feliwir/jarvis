@@ -5,6 +5,7 @@
 //! the task. Page-table frames are reached through the direct map.
 
 use core::arch::asm;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::{MapError, MapFlags, PAGE_SIZE, USER_END};
 use crate::mm;
@@ -25,6 +26,33 @@ const ENTRIES: usize = 512;
 /// Root-table entries below this index map the user half.
 const USER_ROOT_ENTRIES: usize = ENTRIES / 2;
 type Table = [u64; ENTRIES];
+
+/// Root of the address space the kernel booted in, which has no user half.
+static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
+
+/// Remembers the active address space as the kernel's own. Called once,
+/// at boot.
+pub fn remember_kernel_space() {
+    KERNEL_ROOT.store(active_root(), Ordering::Relaxed);
+}
+
+/// Switches this processor to the kernel's own address space.
+pub fn activate_kernel_space() {
+    let root = KERNEL_ROOT.load(Ordering::Relaxed);
+    if root != 0 && active_root() != root {
+        // SAFETY: as in `AddressSpace::activate`.
+        unsafe { asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags)) };
+    }
+}
+
+/// Drops this processor's cached translations of the user half (and of
+/// any kernel page not marked global).
+pub fn flush_user() {
+    // SAFETY: reloading CR3 with its own value only empties the TLB.
+    unsafe {
+        asm!("mov {tmp}, cr3", "mov cr3, {tmp}", tmp = out(reg) _, options(nostack, preserves_flags))
+    };
+}
 
 /// Index into the table at `level` (3 is the root, 0 holds the pages).
 fn index(virt: u64, level: u32) -> usize {
@@ -156,8 +184,14 @@ impl AddressSpace {
             if flags.device {
                 bits |= DEVICE | NO_CACHE | WRITE_THROUGH;
             }
-            // The entry was not present, so no stale translation can be cached.
             *entry = bits;
+            // The entry was not present, but this processor may still hold
+            // a translation from when it was, made while another processor
+            // had it mapped. User mappings are covered by the flush the
+            // kernel requests whenever it unmaps; kernel ones are not.
+            if !flags.user {
+                asm!("invlpg [{}]", in(reg) virt, options(nostack, preserves_flags));
+            }
         }
         Ok(())
     }

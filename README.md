@@ -34,6 +34,15 @@ shell prompt. There is no AI code yet.
   itself, so processes cannot opt out or forge records. The AI daemon will be
   the process holding the capability to read that stream; it observes and
   proposes, and acts only through capabilities the user granted it.
+- **Several processors, one kernel lock.** Threads run on up to 16
+  processors at once, but only one runs in the kernel at a time: each trap
+  holds a single lock from start to end, as in seL4. Kernel work is short,
+  so this costs little, and the kernel stays as simple to reason about as
+  on one processor. A shared run queue feeds the processors; an idle one
+  is woken by an interrupt when a thread becomes ready. Processors ask
+  each other to flush translations before memory is unmapped, and to leave
+  an address space before it is freed. Yielding with nothing else to run
+  never enters the kernel: the information page says when that is so.
 - **Talking to servers.** Requests are synchronous calls on an endpoint;
   a message carries four words, optionally a capability, and up to a page
   of data that the kernel copies between the threads' message buffers. A
@@ -140,8 +149,9 @@ sudo apt install qemu-system-x86 ovmf
 | `cargo run-x86 -- shell` | Always opens the shell after the checks |
 
 Where this user may use `/dev/kvm`, QEMU runs with hardware
-virtualisation and the host's CPU (set `JARVIS_KVM=0` to emulate instead);
-the machine gets 8 GiB (`JARVIS_MEMORY`).
+virtualisation and the host's CPU (set `JARVIS_KVM=0` to emulate instead),
+with as many processors as the host has, up to 16 (`JARVIS_CPUS`; 2 when
+emulating); the machine gets 8 GiB (`JARVIS_MEMORY`).
 
 The machine has two virtio disks in `target/`. `disk-x86.img` holds an
 ext2 file system labelled `data`, 8 GiB and sparse, made once from the
@@ -166,11 +176,12 @@ capabilities it needs, and verifies the outcome:
   Both also try things they hold no right for (guessed handles, the wrong
   direction on the endpoint, adding rights or changing a badge when copying a
   capability, pointers into kernel memory) and must be refused.
-- **spinner-a** and **spinner-b** compute without calling the kernel, each
-  with its own values in vector registers, the upper halves of the AVX
-  registers included where the CPU has AVX. Both finish only if the timer
-  preempts them, and both fail if the kernel mixes up their floating-point
-  state.
+- **spinner-a**, **spinner-b**, and one more spinner for each further
+  processor, compute without calling the kernel, each with its own values
+  in vector registers, the upper halves of the AVX registers included where
+  the CPU has AVX. There is one more of them than there are processors, so
+  the timer must preempt them, and they fail if the kernel mixes up their
+  floating-point state, also when a thread moves between processors.
 - **intruder** reads kernel memory, and **old-entry** tries the closed
   `int 0x80` gate; both must be stopped without affecting anything else.
 - **launcher** starts copies of the program: a **worker** that runs three
@@ -224,7 +235,17 @@ editing itself is tested on the host.
 
 ## Known limits
 
-- One CPU, with the legacy timer and interrupt controller.
+- Device interrupts go through the legacy interrupt controller, to the
+  first processor only; the others take only their own timer and
+  interrupts from other processors. Processors are used only where the
+  bootloader can put them in x2APIC mode; otherwise the system runs on one.
+- One kernel lock. Parallel programs that wake their threads very often
+  (candle wakes rayon's workers hundreds of times per token) stop gaining
+  from more threads sooner than on Linux: with 16 threads, Qwen2.5-1.5B
+  generates 32 tokens/s against Linux's 43 on the same machine, 38 against
+  45 with 2. The assistant therefore uses 2 threads for its model.
+- Idle processors halt and are woken by an interrupt; there is no
+  power management.
 - System calls enter through `syscall` but return through `iretq`.
 - Page tables are not charged to a process's budget; the number of mappings
   per process is capped instead.

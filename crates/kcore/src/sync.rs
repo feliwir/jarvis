@@ -35,6 +35,18 @@ impl<T> SpinLock<T> {
         }
         SpinGuard { lock: self }
     }
+
+    /// Takes the lock if it is free. Reads before trying, so waiting
+    /// processors share the line rather than fight over it.
+    pub fn try_lock(&self) -> Option<SpinGuard<'_, T>> {
+        if self.locked.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| SpinGuard { lock: self })
+    }
 }
 
 pub struct SpinGuard<'a, T> {
@@ -69,6 +81,15 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
     use std::vec::Vec;
+
+    #[test]
+    fn try_lock_fails_while_held() {
+        let lock = SpinLock::new(1);
+        let guard = lock.try_lock().expect("free lock");
+        assert!(lock.try_lock().is_none());
+        drop(guard);
+        assert_eq!(*lock.try_lock().expect("free again"), 1);
+    }
 
     #[test]
     fn excludes_concurrent_holders() {

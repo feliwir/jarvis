@@ -6,6 +6,7 @@
 
 use core::cell::UnsafeCell;
 use core::ptr::null_mut;
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 pub const BASE_REVISION: u64 = 3;
 pub const MEMMAP_USABLE: u64 = 0;
@@ -56,6 +57,62 @@ struct ModuleResponse {
     modules: *const *const File,
 }
 
+/// One processor, as the bootloader describes it. The bootloader parks
+/// every processor but the first until its entry point is stored here.
+#[repr(C)]
+pub struct MpInfo {
+    processor_id: u32,
+    pub lapic_id: u32,
+    reserved: u64,
+    goto_address: AtomicPtr<()>,
+    extra_argument: AtomicU64,
+}
+
+impl MpInfo {
+    /// Starts the processor at `entry` with `argument` for it to read.
+    pub fn start(&self, entry: extern "C" fn(*const MpInfo) -> !, argument: u64) {
+        self.extra_argument.store(argument, Ordering::Relaxed);
+        // The protocol wants a release store or stronger, after everything
+        // the processor must see.
+        self.goto_address.store(entry as *mut (), Ordering::SeqCst);
+    }
+
+    /// The argument given to [`start`](Self::start).
+    pub fn argument(&self) -> u64 {
+        self.extra_argument.load(Ordering::Relaxed)
+    }
+}
+
+#[repr(C)]
+struct MpResponse {
+    revision: u64,
+    flags: u32,
+    bsp_lapic_id: u32,
+    cpu_count: u64,
+    cpus: *const *const MpInfo,
+}
+
+/// Asks the bootloader to start the other processors (and park them).
+#[repr(C)]
+struct MpRequest {
+    id: [u64; 4],
+    revision: u64,
+    response: *mut MpResponse,
+    flags: u64,
+}
+
+/// Put every processor in x2APIC mode where possible.
+const MP_X2APIC: u64 = 1 << 0;
+
+/// The processors, as [`multiprocessor`] reports them.
+pub struct Multiprocessor {
+    /// Whether the bootloader put every processor in x2APIC mode.
+    pub x2apic: bool,
+    pub bsp_lapic_id: u32,
+    /// All processors, the first one included.
+    pub cpus: &'static [&'static MpInfo],
+}
+
 /// Layout shared by every request; only the response type differs.
 #[repr(C)]
 struct Request<Response> {
@@ -100,6 +157,7 @@ struct Requests {
     internal_modules: [u64; 2],
     stack_size: StackSizeRequest,
     executable_file: Request<ExecutableFileResponse>,
+    multiprocessor: MpRequest,
     end_marker: [u64; 2],
 }
 
@@ -136,6 +194,17 @@ static REQUESTS: BootloaderWritten = BootloaderWritten(UnsafeCell::new(Requests 
         size: BOOT_STACK_SIZE,
     },
     executable_file: Request::new([0xad97e90e83f1ed67, 0x31eb5d1c5ff23b69]),
+    multiprocessor: MpRequest {
+        id: [
+            0xc7b1dd30df4c8b88,
+            0x0a82e883a194f07b,
+            0x95a67b819a1b857e,
+            0xa0b61b723b6a73e0,
+        ],
+        revision: 0,
+        response: null_mut(),
+        flags: MP_X2APIC,
+    },
     end_marker: [0xadc0e0531bb10d03, 0x9572709f31764c62],
 }));
 
@@ -199,6 +268,23 @@ pub fn command_line() -> &'static str {
                 .unwrap_or(""),
             _ => "",
         }
+    }
+}
+
+/// The processors the bootloader found, if it answered.
+pub fn multiprocessor() -> Option<Multiprocessor> {
+    // SAFETY: as in `memory_map`; the entries live in bootloader memory the
+    // kernel does not reuse, and `*const MpInfo` has the layout of
+    // `&MpInfo`.
+    unsafe {
+        let response = (&raw const (*REQUESTS.0.get()).multiprocessor.response)
+            .read_volatile()
+            .as_ref()?;
+        Some(Multiprocessor {
+            x2apic: response.flags & 1 != 0,
+            bsp_lapic_id: response.bsp_lapic_id,
+            cpus: core::slice::from_raw_parts(response.cpus.cast(), response.cpu_count as usize),
+        })
     }
 }
 

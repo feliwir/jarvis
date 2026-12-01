@@ -1,3 +1,4 @@
+mod apic;
 mod fpu;
 mod gdt;
 mod limine;
@@ -5,6 +6,7 @@ pub mod paging;
 mod pic;
 mod port;
 mod rtc;
+mod smp;
 mod syscall;
 mod trap;
 
@@ -13,6 +15,10 @@ use core::arch::asm;
 use super::{BootInfo, MemRegion};
 
 pub use fpu::FpuState;
+pub use smp::{
+    count as cpu_count, index as cpu_index, poll_requests, shoot_down,
+    start_others as start_other_cpus, wake as wake_cpu,
+};
 pub use trap::{TrapFrame as Context, resume};
 
 pub const NAME: &str = "x86_64";
@@ -130,9 +136,10 @@ pub fn irq_unmask(line: u8) {
 pub const PORT_COUNT: u32 = 0x1_0000;
 
 /// Ports the kernel drives itself, which no capability may reach.
-const RESERVED_PORTS: [(u16, u16); 6] = [
+const RESERVED_PORTS: [(u16, u16); 7] = [
     (0x20, 2), // primary interrupt controller
     (0x40, 4), // interval timer
+    (0x61, 1), // gate of the timer channel used to calibrate the others
     (0xa0, 2), // secondary interrupt controller
     (DEBUG_EXIT, 4),
     (COM1, 8),  // kernel console
@@ -195,7 +202,7 @@ pub fn set_thread_pointer(address: u64) {
 
 /// Turns on the CPU's protections against the kernel being tricked into
 /// using user memory, where the CPU has them. Returns their names.
-fn harden() -> [Option<&'static str>; 3] {
+pub(super) fn harden() -> [Option<&'static str>; 3] {
     const CR4_UMIP: u64 = 1 << 11;
     const CR4_SMEP: u64 = 1 << 20;
     const CR4_SMAP: u64 = 1 << 21;
@@ -247,6 +254,17 @@ pub fn self_check() {
     assert_eq!(value, sent, "registers not preserved across a trap");
 }
 
+/// Waits as long as a yield with nothing to yield to should take (see
+/// [`jarvis_abi::info::YIELD_PAUSE`]).
+pub fn yield_pause() {
+    // SAFETY: reading the time-stamp counter has no side effects.
+    let start = unsafe { core::arch::x86_64::_rdtsc() };
+    // SAFETY: as above.
+    while unsafe { core::arch::x86_64::_rdtsc() } - start < jarvis_abi::info::YIELD_PAUSE {
+        core::hint::spin_loop();
+    }
+}
+
 pub fn halt() -> ! {
     loop {
         // SAFETY: stopping the CPU with interrupts off has no memory effects.
@@ -259,7 +277,9 @@ pub fn halt() -> ! {
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     serial_init();
-    gdt::init();
+    paging::remember_kernel_space();
+    gdt::init(0);
+    smp::init_boot_cpu();
     trap::init();
     syscall::init();
     pic::init();
@@ -313,7 +333,12 @@ extern "C" fn _start() -> ! {
             boot.usable_count += 1;
         }
     }
-    crate::kprintln!("cpu: protections:{}", Protections(protections));
+    let cpus = smp::detect(crate::time::TICK_HZ);
+    crate::kprintln!(
+        "cpu: {cpus} processor{}, protections:{}",
+        if cpus == 1 { "" } else { "s" },
+        Protections(protections)
+    );
     crate::kprintln!(
         "cpu: vector registers for programs: sse{}{}, {} bytes saved per thread",
         if vectors.avx { " avx" } else { "" },
