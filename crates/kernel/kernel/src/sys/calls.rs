@@ -27,8 +27,8 @@ enum Flow {
     Handled,
 }
 
-/// A message's capability transfer, checked, and its data.
-type Outgoing = (Option<(CapId, Rights)>, Vec<u8>);
+/// A message's capability transfer, checked, and the length of its data.
+type Outgoing = (Option<(CapId, Rights)>, usize);
 
 const DONE: Result<Flow, SysError> = Ok(Flow::Done([0; 6]));
 
@@ -188,13 +188,13 @@ impl System {
         if self.endpoint(via.object).orphaned {
             return Err(SysError::PeerGone);
         }
-        let (transfer, data) = self.outgoing(tid, pid, args[5])?;
+        let (transfer, length) = self.outgoing(tid, pid, args[5])?;
         let message = Message {
             endpoint: via.object,
             badge: via.badge,
             words: words(&args[1..5]),
             transfer,
-            data,
+            length,
         };
         match self.endpoint(via.object).receivers.pop_front() {
             Some(receiver) => {
@@ -264,7 +264,7 @@ impl System {
         let handle = message
             .transfer
             .and_then(|transfer| self.grant(from, transfer, to).ok());
-        let info = self.incoming(receiver, handle, &message.data);
+        let info = self.pass_data(sender, receiver, handle, message.length);
         let [a, b, c, d] = message.words;
         self.wake(receiver, OK, [message.badge, a, b, c, d, info]);
         if call {
@@ -275,8 +275,9 @@ impl System {
         self.audit(to, AuditKind::IpcRecv, message.endpoint, message.badge);
     }
 
-    /// Checks a message description from `tid` and copies the data it
-    /// names out of the thread's message buffer.
+    /// Checks a message description from `tid`: that the capability it
+    /// names may be passed on, and that the data it names is there, in
+    /// the thread's message buffer. The data stays in the buffer.
     fn outgoing(&mut self, tid: Tid, pid: Pid, description: u64) -> Result<Outgoing, SysError> {
         let (transfer, length) =
             sc::unpack_message(description).ok_or(SysError::InvalidArgument)?;
@@ -284,51 +285,50 @@ impl System {
             Some((cap, rights)) => Some(self.check_transfer(pid, sc::pack_transfer(cap, rights))?),
             None => None,
         };
-        let mut data = Vec::new();
         if length > 0 {
             let buffer = self.threads[&tid].ipc_buffer;
             if buffer == 0 {
                 return Err(SysError::BadAddress);
             }
-            data.try_reserve_exact(length)
-                .map_err(|_| SysError::OutOfMemory)?;
-            data.resize(length, 0);
-            self.read_user(pid, buffer, &mut data)?;
+            self.readable(pid, buffer, length)?;
         }
-        Ok((transfer, data))
+        Ok((transfer, length))
     }
 
-    /// Puts message data into `receiver`'s buffer and returns the
-    /// description of what arrived.
-    fn incoming(&mut self, receiver: Tid, cap: Option<CapId>, data: &[u8]) -> u64 {
+    /// Copies `length` bytes of message data from `sender`'s buffer to
+    /// `receiver`'s and returns the description of what arrived. The
+    /// sender's buffer was checked when it sent; if either buffer is not
+    /// there now, the receiver is told that data was lost.
+    fn pass_data(&mut self, sender: Tid, receiver: Tid, cap: Option<CapId>, length: usize) -> u64 {
         let mut flags = 0;
-        let mut length = 0;
-        if !data.is_empty() {
-            let thread = &self.threads[&receiver];
-            let pid = thread.process;
-            match thread.ipc_buffer {
-                0 => flags |= sc::TRUNCATED,
-                buffer => match self.write_user(pid, buffer, data) {
-                    Ok(()) => length = data.len(),
-                    Err(_) => flags |= sc::TRUNCATED,
-                },
+        let mut arrived = 0;
+        if length > 0 {
+            let buffer = |thread: &super::Thread| (thread.process, thread.ipc_buffer);
+            let (from, to) = (
+                buffer(&self.threads[&sender]),
+                buffer(&self.threads[&receiver]),
+            );
+            if from.1 != 0 && to.1 != 0 && self.copy_user(from, to, length).is_ok() {
+                arrived = length;
+            } else {
+                flags |= sc::TRUNCATED;
             }
         }
-        sc::pack_received(cap, flags, length)
+        sc::pack_received(cap, flags, arrived)
     }
 
-    /// Answers `caller` on behalf of `pid`.
+    /// Answers `caller` from thread `tid` of `pid`.
     fn answer(
         &mut self,
-        pid: Pid,
+        (tid, pid): (Tid, Pid),
         caller: Tid,
         words: [u64; 4],
         transfer: Option<(CapId, Rights)>,
-        data: &[u8],
+        length: usize,
     ) {
         let to = self.threads[&caller].process;
         let handle = transfer.and_then(|transfer| self.grant(pid, transfer, to).ok());
-        let info = self.incoming(caller, handle, data);
+        let info = self.pass_data(tid, caller, handle, length);
         let [a, b, c, d] = words;
         self.wake(caller, OK, [0, a, b, c, d, info]);
         self.audit(pid, AuditKind::IpcSend, ObjectId::NONE, a);
@@ -345,9 +345,9 @@ impl System {
         if self.thread(tid).reply_to.is_none() {
             return Err(SysError::InvalidArgument);
         }
-        let (transfer, data) = self.outgoing(tid, pid, description)?;
+        let (transfer, length) = self.outgoing(tid, pid, description)?;
         let caller = self.thread(tid).reply_to.take().expect("checked above");
-        self.answer(pid, caller, words, transfer, &data);
+        self.answer((tid, pid), caller, words, transfer, length);
         DONE
     }
 
@@ -378,13 +378,13 @@ impl System {
         description: u64,
     ) -> Result<Flow, SysError> {
         let cap = self.lookup(pid, handle, ObjectKind::Reply, Rights::SEND)?;
-        let (transfer, data) = self.outgoing(tid, pid, description)?;
+        let (transfer, length) = self.outgoing(tid, pid, description)?;
         let caller = match self.objects.get_mut(&cap.object.0) {
             Some(Object::Reply(caller)) => caller.take(),
             _ => unreachable!("capability kind was checked against the object"),
         };
         if let Some(caller) = caller {
-            self.answer(pid, caller, words, transfer, &data);
+            self.answer((tid, pid), caller, words, transfer, length);
         }
         let id = CapId::from_raw(handle).expect("looked up above");
         if let Ok(removed) = self.caps.delete(pid, id) {

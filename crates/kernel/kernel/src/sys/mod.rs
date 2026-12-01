@@ -83,10 +83,11 @@ const SMALL_PER_FRAME: u64 = 32;
 /// for each frame of its budget.
 const CLOSED_PER_FRAME: usize = 512;
 
-/// Frames a thread costs its process: its registers and vector state,
-/// and a message of up to a page that waits with it for a receiver.
+/// Frames a thread costs its process, for its registers, its vector
+/// state and the kernel's records of it: one, or more where the vector
+/// state is large.
 fn thread_frames() -> u64 {
-    1 + (arch::FpuState::size() as u64 + 1024).div_ceil(PAGE_SIZE)
+    (arch::FpuState::size() as u64 + 1024).div_ceil(PAGE_SIZE)
 }
 
 // Locked for the duration of each trap, by whichever processor took it.
@@ -252,8 +253,10 @@ struct Message {
     /// the rights to copy it with. Checked when the message was sent; the
     /// copy is made on delivery.
     transfer: Option<(CapId, Rights)>,
-    /// Copied from the sender's message buffer when the message was sent.
-    data: Vec<u8>,
+    /// Bytes of data in the sender's message buffer. They stay there
+    /// until the message is delivered, and are copied from buffer to
+    /// buffer then: the kernel keeps no copy.
+    length: usize,
 }
 
 enum Object {
@@ -1157,6 +1160,50 @@ impl System {
                 mm::phys_to_virt(phys).copy_from_nonoverlapping(bytes[copied..].as_ptr(), chunk)
             };
             copied += chunk;
+        }
+        Ok(())
+    }
+
+    /// Copies `length` bytes from one process's memory to another's (or
+    /// to its own), without a copy in between. What was copied before a
+    /// failure stays copied.
+    fn copy_user(
+        &mut self,
+        from: (Pid, u64),
+        to: (Pid, u64),
+        length: usize,
+    ) -> Result<(), SysError> {
+        let mut copied = 0;
+        while copied < length {
+            let offset = copied as u64;
+            let source = from.1.checked_add(offset).ok_or(SysError::BadAddress)?;
+            let target = to.1.checked_add(offset).ok_or(SysError::BadAddress)?;
+            let source_phys = self.user_phys(from.0, source, false)?;
+            let target_phys = self.user_phys(to.0, target, true)?;
+            // As much as lies in one page on both sides.
+            let in_page = |address: u64| (PAGE_SIZE - address % PAGE_SIZE) as usize;
+            let chunk = in_page(source).min(in_page(target)).min(length - copied);
+            // SAFETY: both frames are mapped in their processes, so they
+            // are allocated RAM in the direct map, and the chunk stays
+            // within one page of each. They may be the same frame (memory
+            // shared between the two), which `copy` allows.
+            unsafe {
+                mm::phys_to_virt(source_phys).copy_to(mm::phys_to_virt(target_phys), chunk);
+            }
+            copied += chunk;
+        }
+        Ok(())
+    }
+
+    /// Whether `pid` could read `length` bytes at `address`.
+    fn readable(&mut self, pid: Pid, address: u64, length: usize) -> Result<(), SysError> {
+        let end = address
+            .checked_add(length as u64)
+            .ok_or(SysError::BadAddress)?;
+        let mut page = address - address % PAGE_SIZE;
+        while page < end {
+            self.user_phys(pid, page, false)?;
+            page += PAGE_SIZE;
         }
         Ok(())
     }
