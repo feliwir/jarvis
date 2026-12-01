@@ -44,7 +44,7 @@ use crate::{
     pthread,
 };
 
-mod epoll;
+pub(crate) mod epoll;
 mod fd;
 mod fork;
 mod ids;

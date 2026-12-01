@@ -43,6 +43,35 @@ fn instance(epfd: c_int) -> Result<u64> {
     }
 }
 
+/// If `fd` is an epoll instance: whether any file it watches is ready
+/// (`READABLE`), with each asked to signal `bit` of the caller's
+/// notification once it is. `None` for other descriptors.
+pub fn readiness(fd: c_int, bit: u32) -> Option<Result<u64>> {
+    let handle = instance(fd).ok()?;
+    let interests: Vec<(c_int, u32)> = INSTANCES
+        .lock()
+        .iter()
+        .find(|(h, _)| *h == handle)
+        .map(|(_, list)| list.iter().map(|i| (i.fd, i.events)).collect())?;
+    for (target, wanted) in interests {
+        let mut asked = 0;
+        if wanted & (EPOLLIN | EPOLLRDNORM) != 0 {
+            asked |= proto::READABLE;
+        }
+        if wanted & (EPOLLOUT | EPOLLWRNORM) != 0 {
+            asked |= proto::WRITABLE;
+        }
+        if asked == 0 {
+            continue;
+        }
+        match poll::watch(target, asked | proto::HANGUP, bit) {
+            Ok(0) => {}
+            Ok(_) | Err(_) => return Some(Ok(proto::READABLE)),
+        }
+    }
+    Some(Ok(0))
+}
+
 impl PalEpoll for Sys {
     fn epoll_create1(flags: c_int) -> Result<c_int> {
         let cap = kernel::notification_create()?;

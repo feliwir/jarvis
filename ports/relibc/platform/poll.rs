@@ -39,6 +39,10 @@ fn notification() -> Result<CapId> {
 /// and so on). If nothing is, the server signals bit `bit` of this
 /// thread's notification once something is.
 pub fn watch(fd: core::ffi::c_int, events: u64, bit: u32) -> Result<u64> {
+    // An epoll instance is ready when a file it watches is.
+    if let Some(ready) = super::epoll::readiness(fd, bit) {
+        return ready.map(|ready| ready & events);
+    }
     let file = fd::cap(fd)?;
     let copy = kernel::cap_derive(notification()?, Rights::SEND | Rights::GRANT, 1 << (bit % 64))?;
     let reply = ipc::call_raw(file, proto::WATCH, [events, 0, 0], &[], Some(copy));

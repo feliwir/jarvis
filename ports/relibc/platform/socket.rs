@@ -20,11 +20,11 @@ use super::{
 use crate::{
     error::{Errno, Result},
     header::{
-        errno::{EAFNOSUPPORT, EINVAL, EMSGSIZE, ENETDOWN, ENOPROTOOPT, EOPNOTSUPP},
+        errno::{EAFNOSUPPORT, EAGAIN, EINVAL, EMSGSIZE, ENETDOWN, ENOPROTOOPT, EOPNOTSUPP},
         sys_socket::{
             cmsghdr,
             constants::{
-                AF_INET, AF_UNIX, MSG_CMSG_CLOEXEC, MSG_CTRUNC, MSG_PEEK, SCM_RIGHTS, SHUT_RD, SHUT_RDWR,
+                AF_INET, AF_UNIX, MSG_CMSG_CLOEXEC, MSG_CTRUNC, MSG_DONTWAIT, MSG_PEEK, SCM_RIGHTS, SHUT_RD, SHUT_RDWR,
                 SHUT_WR, SO_ERROR, SO_PEERCRED, SO_TYPE, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK,
                 SOCK_STREAM, SOL_SOCKET,
             },
@@ -192,6 +192,22 @@ unsafe fn passed_fds(msg: &msghdr) -> Vec<c_int> {
     fds
 }
 
+/// For a call with `MSG_DONTWAIT`: fails with `EAGAIN` unless `events`
+/// (`READABLE` or `WRITABLE`) are ready on `socket` now, so the call that
+/// follows does not wait. A socket that is non-blocking anyway needs no
+/// asking.
+fn ready_or_again(socket: c_int, flags: c_int, events: u64) -> Result<()> {
+    if flags & MSG_DONTWAIT == 0 {
+        return Ok(());
+    }
+    let ready = super::poll::watch(socket, events | proto::HANGUP, 63)?;
+    if ready & (events | proto::HANGUP) != 0 {
+        Ok(())
+    } else {
+        Err(Errno(EAGAIN))
+    }
+}
+
 /// Sends `fd` along the socket `socket` (a capability with its kind).
 fn pass(socket: CapId, fd: c_int) -> Result<()> {
     let entry = fd::entry(fd)?;
@@ -304,6 +320,7 @@ impl PalSocket for Sys {
         if flags & MSG_PEEK != 0 {
             return Err(Errno(EOPNOTSUPP));
         }
+        ready_or_again(socket, flags, proto::READABLE)?;
         let cap = fd::cap(socket)?;
         let want = buf.len().min(proto::IO_MAX);
         if let Some(out) = address_raw {
@@ -331,6 +348,7 @@ impl PalSocket for Sys {
         }
         // SAFETY: the caller passes a valid message header.
         let msg = unsafe { &mut *msg };
+        ready_or_again(socket, flags, proto::READABLE)?;
         let cap = fd::cap(socket)?;
         // SAFETY: as above.
         let buffers = unsafe { iovecs(msg) };
@@ -407,10 +425,11 @@ impl PalSocket for Sys {
         Ok(n)
     }
 
-    unsafe fn sendmsg(socket: c_int, msg: *const msghdr, _flags: c_int) -> Result<usize> {
+    unsafe fn sendmsg(socket: c_int, msg: *const msghdr, flags: c_int) -> Result<usize> {
         if msg.is_null() {
             return Err(Errno(EINVAL));
         }
+        ready_or_again(socket, flags, proto::WRITABLE)?;
         // SAFETY: the caller passes a valid message header.
         let msg = unsafe { &*msg };
         let cap = fd::cap(socket)?;
@@ -442,7 +461,8 @@ impl PalSocket for Sys {
         fd::write(cap, &data)
     }
 
-    fn sendto(socket: c_int, buf: &[u8], _flags: c_int, dest_addr: Option<&[u8]>) -> Result<usize> {
+    fn sendto(socket: c_int, buf: &[u8], flags: c_int, dest_addr: Option<&[u8]>) -> Result<usize> {
+        ready_or_again(socket, flags, proto::WRITABLE)?;
         let cap = fd::cap(socket)?;
         match dest_addr.map(parse_any).transpose()? {
             Some(Address::Inet(address, port)) => {
