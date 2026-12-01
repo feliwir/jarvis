@@ -37,10 +37,7 @@ fn parse(url: &str) -> Result<Url, String> {
         None => (rest, "/"),
     };
     let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) => (
-            host,
-            port.parse().map_err(|_| format!("{url}: bad port"))?,
-        ),
+        Some((host, port)) => (host, port.parse().map_err(|_| format!("{url}: bad port"))?),
         None => (authority, if https { 443 } else { 80 }),
     };
     if host.is_empty() {
@@ -171,7 +168,10 @@ fn get(url: &Url, tls: &Arc<rustls::ClientConfig>, verbose: bool) -> Result<Resp
             line.clear();
             let _ = reader.read_line(&mut line);
         }
-    } else if let Some(length) = response.header("Content-Length").and_then(|v| v.parse().ok()) {
+    } else if let Some(length) = response
+        .header("Content-Length")
+        .and_then(|v| v.parse().ok())
+    {
         response.body.resize(length, 0);
         reader
             .read_exact(&mut response.body)
@@ -246,7 +246,9 @@ fn run() -> Result<(), String> {
             continue;
         }
         match &output {
-            Some(path) => std::fs::write(path, &response.body).map_err(|e| format!("{path}: {e}"))?,
+            Some(path) => {
+                std::fs::write(path, &response.body).map_err(|e| format!("{path}: {e}"))?
+            }
             None => io::stdout()
                 .write_all(&response.body)
                 .map_err(|e| format!("writing: {e}"))?,
