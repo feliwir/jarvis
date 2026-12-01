@@ -6,7 +6,7 @@
 # (tools/build-relibc.sh).
 [workspace]
 resolver = "3"
-members = ["hello", "jsh", "infer", "llm", "native", "jarvisd", "jarvis", "skills"]
+members = ["hello", "jsh", "infer", "llm", "native", "jarvisd", "jarvis", "skills", "bench"]
 
 [workspace.package]
 version = "0.0.1"
