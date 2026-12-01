@@ -1,0 +1,31 @@
+[package]
+name = "jarvis-fuzz"
+description = "Fuzz targets for the kernel logic that runs on the host"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+jarvis-abi = { path = "../crates/abi" }
+jarvis-kcore = { path = "../crates/kcore" }
+
+# Not part of the main workspace: it needs a nightly toolchain.
+[workspace]
+
+[[bin]]
+name = "elf"
+path = "fuzz_targets/elf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cspace"
+path = "fuzz_targets/cspace.rs"
+test = false
+doc = false
+bench = false

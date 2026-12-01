@@ -127,6 +127,7 @@ shell prompt. There is no AI code yet.
 | `crates/demo` | Test program init starts in many roles |
 | `ports/relibc` | The Jarvis port of relibc: a patch and the platform layer |
 | `apps` | Unix programs in Rust: `jsh`, the shell; `jarvisd`, the AI daemon, and `jarvis`, its frontend; `skills`, the skill services; `infer`, one-off inference; `llm`, the model library with conversations; `native`, native calls for `std` programs; `hello`, a test of `std` |
+| `fuzz` | Fuzz targets for `kcore`: the capability store and the ELF parser |
 | `tools/run-x86.sh` | Builds everything and boots it in QEMU via Limine and UEFI |
 | `tools/build-relibc.sh` | Fetches relibc at a pinned commit and builds it for Jarvis |
 | `tools/build-coreutils.sh` | Builds the uutils programs listed in `tools/coreutils.txt` |
@@ -154,6 +155,7 @@ sudo apt install qemu-system-x86 ovmf
 | `cargo run-x86` | Boots them in QEMU and runs the boot checks; from a terminal, then opens a shell (Ctrl-D powers off) |
 | `cargo run-x86 -- checks` | Only the checks; exits 0 if every one passes |
 | `cargo run-x86 -- shell` | Always opens the shell after the checks |
+| `cd fuzz && cargo +nightly fuzz run cspace` | Fuzzes the capability store against a model; `elf` fuzzes the program loader's parser. Needs `cargo install cargo-fuzz` and a nightly toolchain |
 
 Where this user may use `/dev/kvm`, QEMU runs with hardware
 virtualisation and the host's CPU (set `JARVIS_KVM=0` to emulate instead),
