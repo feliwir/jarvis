@@ -223,7 +223,10 @@ fn inherited() -> (Vec<ChildFile>, String) {
         .enumerate()
         .filter_map(|(number, slot)| {
             let fd = slot.as_ref()?;
-            (!fd.cloexec).then_some(ChildFile {
+            // Memory files do not go to children yet: they would need their
+            // kind and rights passed along, which starting a process does
+            // not carry.
+            (!fd.cloexec && fd.memory.is_none()).then_some(ChildFile {
                 slot: number as u64,
                 cap: fd.cap,
                 owned: false,

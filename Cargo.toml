@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/lib/abi", "crates/kernel/kcore", "crates/lib/ipc", "crates/lib/tmpfs", "crates/lib/tty", "crates/lib/proto", "crates/drivers/pci", "crates/lib/ext2", "crates/kernel/kernel", "crates/lib/user", "crates/servers/init", "crates/servers/fs", "crates/servers/console", "crates/servers/pipe", "crates/servers/procmgr", "crates/drivers/virtio", "crates/drivers/virtio-blk", "crates/drivers/virtio-net", "crates/servers/net", "crates/servers/ext2fs", "crates/tests/demo"]
+members = ["crates/lib/abi", "crates/kernel/kcore", "crates/lib/ipc", "crates/lib/tmpfs", "crates/lib/tty", "crates/lib/proto", "crates/drivers/pci", "crates/lib/ext2", "crates/kernel/kernel", "crates/lib/user", "crates/servers/init", "crates/servers/fs", "crates/servers/console", "crates/servers/pipe", "crates/servers/procmgr", "crates/drivers/virtio", "crates/drivers/virtio-blk", "crates/drivers/virtio-net", "crates/servers/net", "crates/servers/local", "crates/servers/ext2fs", "crates/tests/demo"]
 # The kernel and userspace programs only build for bare-metal targets; plain `cargo test` covers the
 # portable crates on the host.
 default-members = ["crates/lib/abi", "crates/kernel/kcore", "crates/lib/ipc", "crates/lib/tmpfs", "crates/lib/tty", "crates/lib/proto", "crates/drivers/pci", "crates/lib/ext2"]

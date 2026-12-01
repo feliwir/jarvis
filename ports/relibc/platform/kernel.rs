@@ -172,7 +172,17 @@ pub fn call_endpoint(
     pass: Option<CapId>,
     length: usize,
 ) -> core::result::Result<([u64; 4], Option<CapId>, usize), SysError> {
-    let transfer = pass.map(|cap| (cap, Rights::SEND | Rights::GRANT));
+    call_endpoint_passing(endpoint, words, pass.map(|cap| (cap, Rights::SEND | Rights::GRANT)), length)
+}
+
+/// [`call_endpoint`], passing a capability with the given rights (a file's
+/// are send and grant; a memory object's read, write and grant).
+pub fn call_endpoint_passing(
+    endpoint: CapId,
+    words: [u64; 4],
+    transfer: Option<(CapId, Rights)>,
+    length: usize,
+) -> core::result::Result<([u64; 4], Option<CapId>, usize), SysError> {
     let info = sc::pack_message(transfer, length).ok_or(SysError::InvalidArgument)?;
     let [a, b, c, d] = words;
     let values = call(sc::CALL, [endpoint.to_raw(), a, b, c, d, info])?;

@@ -1,0 +1,15 @@
+[package]
+name = "jarvis-local"
+description = "The local socket server: Unix domain stream sockets, with capabilities passed along"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "jarvis-local"
+test = false
+bench = false
+
+[dependencies]
+jarvis-user = { path = "../../lib/user", features = ["heap"] }
+jarvis-proto = { path = "../../lib/proto" }

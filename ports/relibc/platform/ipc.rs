@@ -59,6 +59,14 @@ pub fn call_raw(cap: CapId, op: u64, args: [u64; 3], data: &[u8], pass: Option<C
     Ok(Reply { words, cap, length })
 }
 
+/// [`call_raw`], passing `pass` with exactly `rights`.
+pub fn call_passing(cap: CapId, op: u64, args: [u64; 3], pass: CapId, rights: jarvis_abi::Rights) -> Result<Reply> {
+    let (words, cap, length) =
+        kernel::call_endpoint_passing(cap, [op, args[0], args[1], args[2]], Some((pass, rights)), 0)
+            .map_err(kernel::errno)?;
+    Ok(Reply { words, cap, length })
+}
+
 /// The errno for a file server's refusal.
 pub fn file_errno(error: FileError) -> Errno {
     Errno(match error {

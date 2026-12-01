@@ -13,6 +13,75 @@ unsafe extern "C" {
     fn memfd_create(name: *const libc::c_char, flags: libc::c_uint) -> libc::c_int;
 }
 
+const SOCKET_NAME: &str = "/tmp/hello.sock";
+const FROM_THE_CHILD: &[u8] = b"written by the child";
+
+/// A control message carrying one descriptor (`SCM_RIGHTS`): header, then
+/// the descriptor, padded.
+#[repr(C)]
+struct OneFd {
+    length: usize,
+    level: libc::c_int,
+    kind: libc::c_int,
+    fd: libc::c_int,
+    pad: libc::c_int,
+}
+
+/// Run by `main` as a second process: connects to its socket and passes it
+/// a memory file with something in it, as a Wayland client passes buffers.
+fn unix_peer() -> i32 {
+    use std::os::unix::net::UnixStream;
+    let Ok(mut stream) = UnixStream::connect(SOCKET_NAME) else {
+        return 10;
+    };
+    unsafe {
+        let fd = memfd_create(c"peer".as_ptr(), 0);
+        if fd < 0 || libc::ftruncate(fd, 4096) != 0 {
+            return 11;
+        }
+        let map = libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        );
+        if map == libc::MAP_FAILED {
+            return 12;
+        }
+        std::ptr::copy_nonoverlapping(FROM_THE_CHILD.as_ptr(), map.cast(), FROM_THE_CHILD.len());
+        let mut byte = *b"x";
+        let mut iov = libc::iovec {
+            iov_base: byte.as_mut_ptr().cast(),
+            iov_len: 1,
+        };
+        let mut control = OneFd {
+            length: std::mem::size_of::<usize>() + 2 * std::mem::size_of::<libc::c_int>() + 4,
+            level: libc::SOL_SOCKET,
+            kind: libc::SCM_RIGHTS,
+            fd,
+            pad: 0,
+        };
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = (&raw mut control).cast();
+        msg.msg_controllen = std::mem::size_of::<OneFd>() as _;
+        use std::os::fd::AsRawFd;
+        if libc::sendmsg(stream.as_raw_fd(), &msg, 0) != 1 {
+            return 13;
+        }
+    }
+    // Waits for the parent's answer: the end of the stream would mean it
+    // failed.
+    let mut answer = [0u8; 2];
+    if stream.read_exact(&mut answer).is_err() || &answer != b"ok" {
+        return 14;
+    }
+    0
+}
+
 /// Only root may read it.
 const PRIVATE: &str = "/tmp/private/secret";
 
@@ -72,6 +141,7 @@ fn main() {
             std::process::exit(3);
         }
         Some("user") => std::process::exit(as_user()),
+        Some("unix-peer") => std::process::exit(unix_peer()),
         _ => {}
     }
     let mut failures = 0;
@@ -316,6 +386,83 @@ fn main() {
             "memfd: unmap",
         );
         libc::close(fd);
+    }
+
+    // Unix domain sockets, between two processes, with a memory file
+    // passed along: what Wayland does.
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::{UnixListener, UnixStream};
+        let listener = UnixListener::bind(SOCKET_NAME);
+        check(listener.is_ok(), "unix: bind and listen");
+        let peer = std::process::Command::new("/bin/hello").arg("unix-peer").spawn();
+        if let (Ok(listener), Ok(mut peer)) = (listener, peer) {
+            let accepted = listener.accept();
+            check(accepted.is_ok(), "unix: accept a connection from another process");
+            if let Ok((mut stream, _)) = accepted {
+                let (got, passed) = unsafe {
+                    let mut byte = [0u8; 1];
+                    let mut iov = libc::iovec {
+                        iov_base: byte.as_mut_ptr().cast(),
+                        iov_len: 1,
+                    };
+                    let mut control: OneFd = std::mem::zeroed();
+                    let mut msg: libc::msghdr = std::mem::zeroed();
+                    msg.msg_iov = &mut iov;
+                    msg.msg_iovlen = 1;
+                    msg.msg_control = (&raw mut control).cast();
+                    msg.msg_controllen = std::mem::size_of::<OneFd>() as _;
+                    let n = libc::recvmsg(stream.as_raw_fd(), &mut msg, 0);
+                    let passed = (msg.msg_controllen > 0 && control.kind == libc::SCM_RIGHTS)
+                        .then_some(control.fd);
+                    (n == 1 && byte == *b"x", passed)
+                };
+                check(got && passed.is_some(), "unix: a descriptor arrives with the data");
+                let shared = passed.is_some_and(|fd| unsafe {
+                    let map = libc::mmap(
+                        std::ptr::null_mut(),
+                        4096,
+                        libc::PROT_READ,
+                        libc::MAP_SHARED,
+                        fd,
+                        0,
+                    );
+                    map != libc::MAP_FAILED
+                        && std::slice::from_raw_parts(map.cast::<u8>(), FROM_THE_CHILD.len())
+                            == FROM_THE_CHILD
+                });
+                check(shared, "unix: the passed memory file holds what the other process wrote");
+                if let Some(fd) = passed {
+                    unsafe { libc::close(fd) };
+                }
+                let _ = stream.write_all(b"ok");
+            }
+            check(
+                peer.wait().is_ok_and(|status| status.code() == Some(0)),
+                "unix: the other process finished well",
+            );
+        }
+        let _ = std::fs::remove_file(SOCKET_NAME);
+        let pair = UnixStream::pair();
+        let paired = pair.is_ok_and(|(mut a, mut b)| {
+            let mut got = [0u8; 4];
+            a.write_all(b"pair").is_ok() && b.read_exact(&mut got).is_ok() && &got == b"pair"
+        });
+        check(paired, "unix: socketpair");
+        if let Ok((mut a, b)) = UnixStream::pair() {
+            unsafe {
+                let epoll = libc::epoll_create1(0);
+                let mut event: libc::epoll_event = std::mem::zeroed();
+                event.events = libc::EPOLLIN as u32;
+                libc::epoll_ctl(epoll, libc::EPOLL_CTL_ADD, b.as_raw_fd(), &mut event);
+                let mut events: [libc::epoll_event; 1] = std::mem::zeroed();
+                let quiet = libc::epoll_wait(epoll, events.as_mut_ptr(), 1, 0) == 0;
+                let _ = a.write_all(b"!");
+                let ready = libc::epoll_wait(epoll, events.as_mut_ptr(), 1, 1000) == 1;
+                check(quiet && ready, "unix: epoll sees data arrive");
+                libc::close(epoll);
+            }
+        }
     }
 
     // The network: TCP to the echo service the host provides for the

@@ -26,6 +26,7 @@ const FS: &str = "jarvis-fs";
 const CONSOLE_SERVER: &str = "jarvis-console";
 /// The pipe server.
 const PIPE_SERVER: &str = "jarvis-pipe";
+const LOCAL_SERVER: &str = "jarvis-local";
 /// The process manager.
 const PROCESS_MANAGER: &str = "jarvis-procmgr";
 /// The virtio block driver.
@@ -371,6 +372,7 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
         }
         None => checks.check(false, "find the network device's registers"),
     }
+    start_local(table);
     let terminal = check_terminal(table, &mut buffer, checks);
     let pipes = check_pipes(table, &mut buffer, image, image_size, checks);
     let manager = check_processes(table, &mut buffer, root, pipes, terminal, checks);
@@ -1847,7 +1849,36 @@ fn with_network(files: &[(u64, CapId)]) -> ([(u64, CapId); 8], usize) {
         all[count] = (jarvis_user::process::SLOT_NET, network);
         count += 1;
     }
+    if let Some(local) = CapId::from_raw(LOCAL.load(core::sync::atomic::Ordering::Relaxed)) {
+        all[count] = (jarvis_proto::process::SLOT_LOCAL, local);
+        count += 1;
+    }
     (all, count)
+}
+
+/// The local socket server's capability (Unix domain sockets); processes
+/// init starts get it in `SLOT_LOCAL`.
+static LOCAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Starts the local socket server.
+fn start_local(table: &BootTable) {
+    let (image, size) = initial(table, LOCAL_SERVER);
+    let endpoint = require(jarvis_user::endpoint_create_watching(), 250);
+    let local = require(
+        cap_derive(
+            endpoint,
+            Rights::SEND | Rights::GRANT,
+            jarvis_proto::local::LOCAL_BADGE,
+        ),
+        251,
+    );
+    let caps = [
+        Some((endpoint, Rights::SEND | Rights::RECV | Rights::GRANT)),
+        None,
+    ];
+    require(spawn(image, size, 1024, 0, caps), 252);
+    let _ = cap_delete(endpoint);
+    LOCAL.store(local.to_raw(), core::sync::atomic::Ordering::Relaxed);
 }
 
 /// Set when the kernel command line asks for a shell.

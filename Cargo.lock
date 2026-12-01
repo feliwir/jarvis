@@ -151,6 +151,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "jarvis-local"
+version = "0.0.1"
+dependencies = [
+ "jarvis-proto",
+ "jarvis-user",
+]
+
+[[package]]
 name = "jarvis-net"
 version = "0.0.1"
 dependencies = [

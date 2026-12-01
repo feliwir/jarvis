@@ -15,3 +15,5 @@ pub mod block;
 pub mod skill;
 
 pub mod net;
+
+pub mod local;
