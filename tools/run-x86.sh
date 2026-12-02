@@ -24,6 +24,8 @@
 #               disks, e.g. to run a second machine next to one in use
 #   JARVIS_DISPLAY  QEMU's display (default: none, or gtk for the desktop)
 #   JARVIS_IMAGE  the image to boot: images/<name>.toml (default: default)
+#   JARVIS_DIST  1 to build Jarvis's programs for distribution (link-time
+#               optimised: smaller, slower to build)
 #   JARVIS_EXTRA  more programs (paths, space-separated) to put on the boot
 #               image; init installs them in /bin like the boot modules
 set -euo pipefail

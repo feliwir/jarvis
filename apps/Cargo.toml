@@ -13,10 +13,32 @@ version = "0.0.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
+# Everyday builds (what cook builds unless JARVIS_DIST=1): our code
+# lightly optimised and incremental, so a change rebuilds in seconds; the
+# dependencies, where the numeric and drawing work happens (candle, gemm,
+# vello, parley), fully optimised once. cook strips the programs, so the
+# debug information stays out of the image.
 [profile.dev]
 panic = "abort"
 opt-level = 1
 
+[profile.dev.package."*"]
+opt-level = 3
+# Their debug information is not needed, and makes rustc much larger;
+# their debug assertions and overflow checks would slow their inner
+# loops (candle, gemm) and are not what release builds run.
+debug = false
+debug-assertions = false
+overflow-checks = false
+
+# The model's forward pass is ours.
+[profile.dev.package.llm]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+# For distribution (JARVIS_DIST=1): smaller and somewhat faster programs,
+# link-time optimised, at the cost of long builds.
 [profile.release]
 panic = "abort"
 lto = true

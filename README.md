@@ -222,6 +222,12 @@ cargo run --release -- build curl         # build it (and openssl, zlib, ...)
 cargo run --release -- image ../../images/default.toml ../../target/image/default
 ```
 
+Jarvis's own programs are built with cargo's dev profile: their own
+code lightly optimised and incremental, so a change rebuilds in
+seconds, their dependencies (candle, vello, ...) fully optimised.
+`JARVIS_DIST=1` builds them with the release profile, link-time
+optimised for distribution (smaller, minutes to build).
+
 Everything links statically for now. The format already separates what
 dynamic linking needs (`linking = "dynamic"`, the versioned `lib*.so.N`
 in a package's runtime part, the rest in its dev part), so shared

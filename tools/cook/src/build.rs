@@ -174,6 +174,7 @@ fn key(cook: &Cook, found: &Found, sysroot: &[String]) -> Result<String, String>
         hasher.update(format!("{dependency} {hash}\n"));
     }
     hasher.update(&cook.toolchain);
+    hasher.update(if cook.dist { "dist" } else { "dev" });
     if found
         .recipe
         .build
@@ -355,8 +356,12 @@ impl Context<'_> {
             .cargo
             .as_ref()
             .ok_or("no [build.cargo]")?;
+        // Foreign sources are built for release (they rarely change);
+        // this repository's programs for development unless for
+        // distribution; the servers like the kernel.
+        let foreign = source::identity(self.found).is_some();
         let release = match cargo.profile {
-            Profile::Release => true,
+            Profile::Default => foreign || self.cook.dist,
             Profile::Kernel => self.cook.kernel_profile == "release",
         };
         let target_dir = match (&cargo.target_dir, source::identity(self.found)) {
@@ -434,7 +439,40 @@ impl Context<'_> {
         if !cargo.features.is_empty() {
             command.args(["--features", &cargo.features.join(",")]);
         }
-        let output = files::output_of(&mut command, self.log)?;
+        // rustc crashes now and then on the development machine (a
+        // segfault, a panic, a broken LLVM module), each time somewhere
+        // else, once with a single bit flipped in its data: most likely
+        // the hardware. Once more, cargo redoes only what failed.
+        let mut tries = 0;
+        let output = loop {
+            match files::output_of(&mut command, self.log) {
+                Ok(output) => break output,
+                Err(error)
+                    if tries < 2
+                        && std::fs::read_to_string(self.log).is_ok_and(|log| {
+                            [
+                                "rustc interrupted by SIG",
+                                "compiler unexpectedly panicked",
+                                "LLVM ERROR",
+                            ]
+                            .iter()
+                            .any(|sign| log.contains(sign))
+                        }) =>
+                {
+                    tries += 1;
+                    eprintln!(
+                        "cook: {}: rustc crashed, building again ({error})",
+                        self.found.name
+                    );
+                    // The log keeps the crash; later tries look for a new one.
+                    let _ = std::fs::rename(
+                        self.log,
+                        self.log.with_extension(format!("crash{tries}.log")),
+                    );
+                }
+                Err(error) => return Err(error),
+            }
+        };
         let directory = if self.found.recipe.install.boot {
             "boot"
         } else {

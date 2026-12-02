@@ -130,7 +130,9 @@ pub struct Cargo {
     /// do not throw out each other's work.
     #[serde(rename = "target-dir")]
     pub target_dir: Option<String>,
-    /// `release`, or `kernel`: the kernel's profile (`JARVIS_PROFILE`).
+    /// `default`: cargo's dev profile while developing, release for
+    /// distribution (`JARVIS_DIST=1`), always release for foreign
+    /// sources; or `kernel`: the kernel's profile (`JARVIS_PROFILE`).
     #[serde(default)]
     pub profile: Profile,
     /// A rustup toolchain (`cargo +<toolchain>`), for sources that pin
@@ -142,7 +144,7 @@ pub struct Cargo {
 #[serde(rename_all = "lowercase")]
 pub enum Profile {
     #[default]
-    Release,
+    Default,
     Kernel,
 }
 
@@ -154,7 +156,7 @@ fn redox() -> String {
     crate::build::TARGET.to_string()
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Install {
     /// Binaries go to /boot: modules the kernel loads with itself (the
@@ -168,6 +170,17 @@ pub struct Install {
     /// cargo feature, to the binary (coreutils).
     #[serde(rename = "links-per-feature")]
     pub links_per_feature: Option<String>,
+}
+
+/// Without an `[install]` section: programs stripped, nothing else.
+impl Default for Install {
+    fn default() -> Self {
+        Install {
+            boot: false,
+            strip: true,
+            links_per_feature: None,
+        }
+    }
 }
 
 /// A recipe and where it is.
@@ -297,6 +310,14 @@ fn name_of(dir: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programs_are_stripped_unless_said_otherwise() {
+        let recipe = Recipe::parse("[package]\nversion = \"1\"").unwrap();
+        assert!(recipe.install.strip);
+        let recipe = Recipe::parse("[package]\nversion = \"1\"\n[install]\nboot = true").unwrap();
+        assert!(recipe.install.strip);
+    }
 
     #[test]
     fn a_recipe_is_read_and_checked() {

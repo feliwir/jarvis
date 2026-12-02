@@ -39,6 +39,10 @@ pub struct Cook {
     pub toolchain: String,
     /// The kernel's profile (`dev` or `release`) for the servers.
     pub kernel_profile: String,
+    /// Building for distribution (`JARVIS_DIST=1`): this repository's
+    /// programs with cargo's release profile (link-time optimised), not
+    /// its dev profile.
+    pub dist: bool,
     pub jobs: usize,
 }
 
@@ -87,6 +91,7 @@ fn cook(args: Vec<String>) -> Result<(), String> {
         work: root.join("target/cook"),
         toolchain: build::toolchain(&root)?,
         kernel_profile: std::env::var("JARVIS_PROFILE").unwrap_or_else(|_| "dev".into()),
+        dist: std::env::var("JARVIS_DIST").is_ok_and(|v| v == "1"),
         jobs: std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4),
