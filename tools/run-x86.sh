@@ -76,6 +76,10 @@ fi
     cargo build --quiet --release -p infer -p jarvisd --target-dir target/avx2)
 coreutils_dir=$root/target/ports/coreutils/target/x86_64-unknown-redox/release
 "$root/tools/build-coreutils.sh"
+# C programs, built unchanged with tools/jarvis-cc.sh: curl (with OpenSSL),
+# and the CA certificates it checks servers against.
+curl_dir=$root/target/ports/curl/out
+"$root/tools/build-curl.sh"
 
 # Limine binary release, pinned to a commit so a moved tag cannot swap the
 # bootloader underneath us.
@@ -150,6 +154,10 @@ cp "$kernel" "$esp/boot/jarvis-kernel"
         printf '    module_path: boot():/boot/%s\n' "$program"
     done
     printf '    module_path: boot():/boot/coreutils\n'
+    for file in curl cert.pem; do
+        cp "$curl_dir/$file" "$esp/boot/$file"
+        printf '    module_path: boot():/boot/%s\n' "$file"
+    done
     for extra in ${JARVIS_EXTRA:-}; do
         cp "$extra" "$esp/boot/$(basename "$extra")"
         printf '    module_path: boot():/boot/%s\n' "$(basename "$extra")"

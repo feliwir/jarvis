@@ -3154,8 +3154,8 @@ const PIPED: u64 = 300_000;
 const SCRATCH: u64 = 0x7000_0000;
 
 /// Copies every boot program into /bin, so programs can be started by
-/// path, and the programs' descriptions (`*.toml`, see the `appinfo`
-/// library) into /share/apps.
+/// path; the programs' descriptions (`*.toml`, see the `appinfo` library)
+/// into /share/apps, and CA certificates (`*.pem`) into /share/ssl.
 fn install_programs(
     table: &BootTable,
     buffer: &mut MessageBuffer,
@@ -3165,8 +3165,10 @@ fn install_programs(
     use jarvis_user::file::{CREATE, TRUNCATE_ON_OPEN, WRITE_ACCESS};
     checks.check(root.mkdir(buffer, "bin", 0o755).is_ok(), "make /bin");
     checks.check(
-        root.mkdir(buffer, "share", 0o755).is_ok() && root.mkdir(buffer, "share/apps", 0o755).is_ok(),
-        "make /share/apps",
+        root.mkdir(buffer, "share", 0o755).is_ok()
+            && root.mkdir(buffer, "share/apps", 0o755).is_ok()
+            && root.mkdir(buffer, "share/ssl", 0o755).is_ok(),
+        "make /share/apps and /share/ssl",
     );
     let mut installed = 0;
     let mut described = 0;
@@ -3177,8 +3179,17 @@ fn install_programs(
     {
         let Some(image) = entry.cap() else { continue };
         let name = entry.name().as_bytes();
+        // Data, not programs: descriptions and certificates.
         let description = name.ends_with(b".toml");
-        let directory: &[u8] = if description { b"share/apps/" } else { b"bin/" };
+        let certificates = name.ends_with(b".pem");
+        let directory: &[u8] = if description {
+            b"share/apps/"
+        } else if certificates {
+            b"share/ssl/"
+        } else {
+            b"bin/"
+        };
+        let data = description || certificates;
         let mut path = [0u8; 11 + boot::NAME_LEN];
         path[..directory.len()].copy_from_slice(directory);
         path[directory.len()..directory.len() + name.len()].copy_from_slice(name);
@@ -3196,7 +3207,7 @@ fn install_programs(
                     buffer,
                     path,
                     CREATE | TRUNCATE_ON_OPEN | WRITE_ACCESS,
-                    if description { 0o644 } else { 0o755 },
+                    if data { 0o644 } else { 0o755 },
                 )
                 .ok()?;
             let written = file.write(buffer, bytes);
@@ -3207,7 +3218,7 @@ fn install_programs(
         checks.check(copied.is_some(), "install a boot program or description");
         if description {
             described += 1;
-        } else {
+        } else if !certificates {
             installed += 1;
         }
     }
