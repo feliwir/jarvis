@@ -154,6 +154,7 @@ programs on top.
 | `crates/drivers/virtio-blk` | The virtio block driver: a disk as a file |
 | `crates/drivers/virtio-net` | The virtio network driver: Ethernet frames in and out (a library of the network server) |
 | `crates/drivers/virtio-input` | The virtio input driver: keyboards and pointers as files of evdev events |
+| `crates/drivers/virtio-gpu` | The virtio GPU driver: the screen as a frame of memory shared with the display server, and the pointer's picture (no 3D) |
 | **`crates/tests/`** | |
 | `crates/tests/demo` | Test program init starts in many roles |
 | `ports/relibc` | The Jarvis port of relibc: a patch and the platform layer |
@@ -342,10 +343,12 @@ capabilities it needs, and verifies the outcome:
 - **jsh** runs a script of coreutils commands with pipes, redirections,
   `/dev/null` and `$?`, and its output must match exactly.
 - **Desktop.** The framebuffer is drawn on, uncached and write-combining;
-  the keyboard and tablet answer through their drivers. The desktop runs
+  the keyboard and tablet answer through their drivers, and the screen's
+  driver (virtio GPU) says what size it would like. The desktop runs
   with the assistant's window (a Wayland client over a Unix socket, its
   pixels in a memory file) and writes its screen out: the window and the
-  top bar must be on it. `hello` checks poll and epoll, memory files and
+  top bar must be on it, and its frames must have gone to the screen
+  through the driver. `hello` checks poll and epoll, memory files and
   Unix sockets with a descriptor passed between two processes.
 - **Network.** The network server gets an address from QEMU by DHCP.
   **hello** connects over TCP to an echo service QEMU provides from the
@@ -382,8 +385,9 @@ editing itself is tested on the host.
 - System calls enter through `syscall` but return through `iretq`.
 - Page tables are not charged to a process's budget; the number of mappings
   per process is capped instead.
-- Drivers reach device registers only through I/O-port system calls; mapping
-  device memory and DMA are not possible yet.
+- A driver's memory for DMA is single pages wherever they lie: nothing
+  allocates pages that follow each other in physical memory, and there is
+  no IOMMU, so a driver with the device authority is trusted with memory.
 - The file system server keeps serving when a request needs more memory than
   it has left, but its tree itself can still run out of memory.
 - The disk driver polls for completions instead of taking interrupts. The
@@ -398,8 +402,13 @@ editing itself is tested on the host.
   SIGWINCH, so a program learns a terminal's size when it asks.
 - `fork` only supports fork-then-exec. While a child's branch runs, other
   threads of the parent see its file descriptor table.
-- Graphics run on the CPU, on the firmware's framebuffer at the size it
-  set (no mode changes, no GPU). The desktop copies whole frames, has no
+- Graphics are drawn on the CPU (the desktop's frames on up to 8 more
+  threads). With a virtio GPU the screen's driver shows them, at the size
+  the screen would like or `resolution=WIDTHxHEIGHT` on the kernel command
+  line asks for (`cargo run-x86 -- desktop resolution=1920x1080`), and the
+  host draws the pointer; the size does not follow the host's window, and
+  nothing is drawn by a GPU yet. Without one the desktop uses the
+  firmware's framebuffer at the size it set. The desktop has no
   popups or clipboard yet, and the keyboard is read with a US layout.
   Wayland clients get pointer and keyboard; there is no login screen yet
   (the desktop runs as root). A memory file cannot grow once shared, and
@@ -449,7 +458,7 @@ editing itself is tested on the host.
 | 7 | AI daemon with a text frontend: local model, conversations, skills as services with tool calls, Unix users and login (done so far); next: approvals for skills that act, long-term memory |
 | 7b | Networking: virtio network, TCP/IP with DHCP, TCP and UDP sockets, TLS with rustls (done so far); next: remote model providers, a WebAssembly runtime with WASI |
 | 8 | Just-in-time apps: generate, review, approve, launch |
-| 9 | Graphics: framebuffer, input, Unix sockets and memory files, a Wayland compositor, a UI toolkit, the assistant in a window, a terminal on pseudo-terminals (done so far); next: a login screen, virtio-gpu, PS/2 |
+| 9 | Graphics: framebuffer, input, Unix sockets and memory files, a Wayland compositor, a UI toolkit, the assistant in a window, a terminal on pseudo-terminals, the screen through virtio-gpu (2D) (done so far); next: a login screen, PS/2, drawing on the GPU (Vulkan through virtio-gpu, wgpu, vello's GPU renderer) |
 | 10 | aarch64 and riscv64, real hardware |
 
 Virtio block is in milestone 6, next to virtio networking, since both need
