@@ -17,10 +17,12 @@
 //! seconds: for testing on a development machine.
 //!
 //! Started programs: `DESKTOP_START` (a command line, run once the
-//! socket is up).
+//! socket is up), and those asked for on the `jarvis-desktop` socket
+//! (see `launch`).
 
 mod clients;
 mod input;
+mod launch;
 mod screen;
 
 use std::collections::HashMap;
@@ -626,19 +628,15 @@ fn main() {
     );
     if let Ok(command) = std::env::var("DESKTOP_START") {
         for program in command.split(';').filter(|c| !c.trim().is_empty()) {
-            let mut words = program.split_whitespace();
-            if let Some(name) = words.next() {
-                let started = std::process::Command::new(name)
-                    .args(words)
-                    .env("WAYLAND_DISPLAY", &socket_name)
-                    .env("XDG_RUNTIME_DIR", &runtime)
-                    .spawn();
-                if let Err(error) = started {
-                    eprintln!("desktop: cannot start {name}: {error}");
-                }
+            let words: Vec<&str> = program.split_whitespace().collect();
+            if let Some((name, args)) = words.split_first()
+                && let Err(error) = launch::start(name, args, &socket_name, &runtime)
+            {
+                eprintln!("desktop: cannot start {name}: {error}");
             }
         }
     }
+    let mut launcher = launch::Launcher::new(&runtime, &socket_name);
     let screenshot = std::env::var("DESKTOP_SCREENSHOT").ok();
     let screenshot_after = std::env::var("DESKTOP_SCREENSHOT_AFTER")
         .ok()
@@ -691,9 +689,14 @@ fn main() {
             for fd in &input_fds {
                 fds.push(rustix::event::PollFd::new(fd, rustix::event::PollFlags::IN));
             }
+            let input_count = input_fds.len();
+            let launch_fds = launcher.fds();
+            for fd in &launch_fds {
+                fds.push(rustix::event::PollFd::new(fd, rustix::event::PollFlags::IN));
+            }
             let timeout = rustix::event::Timespec::try_from(wait).ok();
             let _ = rustix::event::poll(&mut fds, timeout.as_ref());
-            if fds[2..].iter().any(|fd| !fd.revents().is_empty()) {
+            if fds[2..2 + input_count].iter().any(|fd| !fd.revents().is_empty()) {
                 desktop.stats.input_wakes += 1;
             }
         }
@@ -709,6 +712,7 @@ fn main() {
                 );
             }
         }
+        launcher.serve();
         for event in desktop.input.read() {
             if debug && let input::Happened::Key(code, pressed) = event {
                 eprintln!(

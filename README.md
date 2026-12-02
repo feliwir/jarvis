@@ -106,7 +106,10 @@ shell prompt. There is no AI code yet.
   registers with the daemon through a capability only init holds.
   `skill-system` lists programs and reports memory and uptime;
   `skill-files` lists and reads files on the data disk, which is all it
-  can reach. The daemon itself offers a summary of the audit stream it
+  can reach; `skill-programs` finds the installed programs and opens
+  them in windows. Nothing lists the programs: each says what it is in
+  its own file (an ELF section written by `appinfo::app!`), and the
+  desktop opens only programs that say they open a window. The daemon itself offers a summary of the audit stream it
   follows. Conversations stay in memory; nothing is stored, and nothing
   leaves the machine.
 - **Graphics are optional.** The display server is an ordinary userspace
@@ -154,7 +157,7 @@ programs on top.
 | **`apps/`** | **Unix programs in Rust, built with `std` against relibc (a workspace of their own)** |
 | `apps/ai` | The assistant: `jarvisd`, the AI daemon; `jarvis`, its frontend; `skills`, the skill services; `llm`, the model library with conversations; `infer`, one-off inference |
 | `apps/system` | `jsh`, the shell; `accounts` (`login`, `passwd`, `useradd`, `userdel`, `su`, `id`); `fetch`, HTTP and HTTPS (rustls); `native`, native calls for `std` programs |
-| `apps/desktop` | Graphics: `gfx`, drawing on the CPU (vello_cpu, parley, bundled fonts); `ui`, the toolkit (declarative views, Wayland client); `desktop`, the Wayland compositor and shell; `assistant`, the assistant in a window |
+| `apps/desktop` | Graphics: `gfx`, drawing on the CPU (vello_cpu, parley, bundled fonts); `ui`, the toolkit (declarative views, Wayland client); `desktop`, the Wayland compositor and shell; `assistant`, the assistant in a window; `appinfo`, what a program says it is, in its own file |
 | `apps/tests` | `hello`, a test of `std`; `bench`, benchmarks |
 | `fuzz` | Fuzz targets: the capability store (`kcore`) and the ELF parser (`abi`) |
 | `tools/run-x86.sh` | Builds everything and boots it in QEMU via Limine and UEFI |

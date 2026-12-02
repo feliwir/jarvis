@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 gfx = { path = "../gfx" }
 ui = { path = "../ui" }
+appinfo = { path = "../appinfo" }
 wayland-server = "0.31"
 wayland-protocols = { version = "0.32", features = ["server"] }
 rustix = { version = "1", features = ["fs", "mm", "event", "net"] }

@@ -2312,22 +2312,36 @@ fn start_assistant(
     // The skills: each a process with only what its tools need, and an
     // endpoint the assistant calls it on.
     let mut registered = 0;
-    for name in ["skill-system", "skill-files"] {
+    // The programs skill also reaches the desktop, over a local socket, to
+    // open programs in windows.
+    const SKILLS: [&str; 3] = ["skill-system", "skill-files", "skill-programs"];
+    for name in SKILLS {
         let Ok(program) = root.open(buffer, &bin_path(name), READ_ACCESS, 0) else {
             continue;
         };
         let serve = require(jarvis_user::endpoint_create(), 216);
         // Rust's std wants the standard streams open, or opens /dev/null
         // from the pipe server.
-        let files = [
+        let mut files = [(0, terminal.cap()); 6];
+        files[..5].copy_from_slice(&[
             (0, terminal.cap()),
             (1, terminal.cap()),
             (2, terminal.cap()),
             (SLOT_ROOT, view.cap()),
             (SLOT_PIPES, pipes.cap()),
-        ];
+        ]);
+        let mut count = 5;
+        let mut env: &[&str] = &[];
+        if name == "skill-programs" {
+            if let Some(local) = CapId::from_raw(LOCAL.load(core::sync::atomic::Ordering::Relaxed)) {
+                files[count] = (jarvis_proto::process::SLOT_LOCAL, local);
+                count += 1;
+            }
+            env = &["PATH=/bin", "XDG_RUNTIME_DIR=/run/user/0"];
+        }
         let special = [(SLOT_SERVE, serve, Rights::RECV)];
-        let started = manager.spawn_with(buffer, program, &[name], &[], "/", &files, &special);
+        let started =
+            manager.spawn_with(buffer, program, &[name], env, "/", &files[..count], &special);
         program.close();
         let registered_now = started.is_ok()
             && jarvis_user::call_endpoint(
@@ -2344,7 +2358,7 @@ fn start_assistant(
     let _ = cap_delete(registry);
     // The processes hold copies of it.
     view.close();
-    checks.check(registered == 2, "start and register the two skills");
+    checks.check(registered == SKILLS.len(), "start and register the skills");
 
     // Ask through the frontend, as a user would.
     let status = run_jarvis(buffer, manager, root, pipes, ask, &["jarvis", "--status"]);
@@ -2352,7 +2366,10 @@ fn start_assistant(
         let _ = println!(checks.console, "assistant: {line}");
     }
     checks.check(
-        status.0 && status.1.contains("list_programs") && status.1.contains("read_file"),
+        status.0
+            && status.1.contains("list_programs")
+            && status.1.contains("read_file")
+            && status.1.contains("open_program"),
         "the assistant offers the skills' tools",
     );
     // A question waits for the model to load and takes a while to answer.

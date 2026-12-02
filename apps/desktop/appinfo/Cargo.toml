@@ -1,0 +1,8 @@
+[package]
+name = "appinfo"
+description = "Programs say what they are (name, what they do, whether they open a window) in their own file, and others read it there"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
