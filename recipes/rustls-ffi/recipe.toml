@@ -1,0 +1,37 @@
+# rustls-ffi: rustls, the TLS library in Rust, with a C interface; curl's
+# TLS. ring does the cryptography (as for Jarvis's Rust programs).
+[package]
+version = "0.15.7"
+description = "TLS library in Rust (rustls) for C programs"
+license = "Apache-2.0 OR MIT OR ISC"
+
+[source]
+tar = "https://github.com/rustls/rustls-ffi/archive/refs/tags/v0.15.7.tar.gz"
+sha256 = "7dc4335663bc904a5eae4d2a1099dff476873152b1859da16570e766a701a3bb"
+
+[build]
+# The static library and the header it comes with (cargo-c's layout,
+# without cargo-c). -Cmetadata keeps its logger apart from other copies
+# of the log crate, as its own builds do.
+template = "script"
+script = """
+cd "$SOURCE"
+RUSTFLAGS="-C relocation-model=static -C target-feature=+crt-static -C metadata=rustls-ffi" \
+CARGO_TARGET_X86_64_UNKNOWN_REDOX_LINKER="$ROOT/tools/jarvis-ld.sh" \
+    cargo +stable build --quiet --locked --release --lib -p rustls-ffi \
+    --no-default-features --features ring --target "$TARGET" --target-dir "$BUILD/cargo"
+install -D -m 644 "$BUILD/cargo/$TARGET/release/librustls_ffi.a" "$STAGE/lib/librustls.a"
+install -D -m 644 librustls/src/rustls.h "$STAGE/include/rustls.h"
+mkdir -p "$STAGE/lib/pkgconfig"
+cat > "$STAGE/lib/pkgconfig/rustls.pc" <<PC
+prefix=/
+libdir=\\${prefix}lib
+includedir=\\${prefix}include
+
+Name: rustls
+Description: TLS library in Rust (rustls) for C programs
+Version: 0.15.7
+Libs: -L\\${libdir} -lrustls
+Cflags: -I\\${includedir}
+PC
+"""

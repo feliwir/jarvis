@@ -2789,8 +2789,9 @@ const LOGIN_END_OF_INPUT: u64 = 2;
 /// the checks (see tools/run-x86.sh and tools/test-tls).
 const TEST_CA: &str = include_str!("../../../../tools/test-tls/ca.pem");
 
-/// HTTPS with rustls: `fetch` gets a page from the host's test server,
-/// trusting the test CA, and must refuse it without that CA.
+/// HTTPS with rustls: curl gets a page from the host's test server,
+/// trusting the test CA, and must refuse it without that CA (it trusts
+/// only the usual authorities then, /share/ssl/cert.pem).
 fn check_tls(
     buffer: &mut MessageBuffer,
     manager: jarvis_user::process::Manager,
@@ -2813,8 +2814,8 @@ fn check_tls(
         });
     checks.check(written, "write the test CA");
     let mut output = [0u8; 512];
-    let script = "fetch --ca /tmp/test-ca.pem https://10.0.2.100/ && \
-                  fetch https://10.0.2.100/ 2>/dev/null || echo refused without the CA";
+    let script = "curl -sS --cacert /tmp/test-ca.pem https://10.0.2.100/ && \
+                  curl -s https://10.0.2.100/ || echo refused without the CA";
     let (n, status) = run_program(
         buffer,
         manager,
@@ -2827,7 +2828,7 @@ fn check_tls(
     let printed = core::str::from_utf8(&output[..n]).unwrap_or("(not text)");
     let expected = "hello over TLS from the host\nrefused without the CA\n";
     if printed != expected {
-        let _ = println!(checks.console, "fetch printed ({status:?}):");
+        let _ = println!(checks.console, "curl printed ({status:?}):");
         for line in printed.lines() {
             let _ = println!(checks.console, "  {line}");
         }
@@ -2839,7 +2840,7 @@ fn check_tls(
     let _ = root.unlink(buffer, "tmp/test-ca.pem", false);
     let _ = println!(
         checks.console,
-        "network: TLS 1.3 with rustls to the host's test server"
+        "network: TLS 1.3 with curl and rustls to the host's test server"
     );
 }
 

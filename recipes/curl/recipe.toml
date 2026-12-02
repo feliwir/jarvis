@@ -12,9 +12,10 @@ sha256 = "8dadd7d2536a314f982ad05a651b713f426bf7d02cc2c76cffb9796f2218e6c5"
 
 [build]
 template = "configure"
-dependencies = ["openssl", "zlib"]
+dependencies = ["rustls-ffi", "zlib"]
 args = [
-    "--with-openssl=${SYSROOT}",
+    # TLS through rustls (rustls-ffi), in Rust.
+    "--with-rustls=${SYSROOT}",
     "--with-zlib=${SYSROOT}",
     "--with-ca-bundle=/share/ssl/cert.pem",
     "--without-ca-path",

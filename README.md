@@ -159,11 +159,11 @@ programs on top.
 | `ports/relibc` | The Jarvis port of relibc: a patch and the platform layer |
 | **`apps/`** | **Unix programs in Rust, built with `std` against relibc (a workspace of their own)** |
 | `apps/ai` | The assistant: `jarvisd`, the AI daemon; `jarvis`, its frontend; `skills`, the skill services; `llm`, the model library with conversations; `infer`, one-off inference |
-| `apps/system` | `jsh`, the shell; `accounts` (`login`, `passwd`, `useradd`, `userdel`, `su`, `id`); `fetch`, HTTP and HTTPS (rustls); `native`, native calls for `std` programs |
+| `apps/system` | `jsh`, the shell; `accounts` (`login`, `passwd`, `useradd`, `userdel`, `su`, `id`); `native`, native calls for `std` programs |
 | `apps/desktop` | Graphics: `gfx`, drawing on the CPU (vello_cpu, parley, bundled fonts); `ui`, the toolkit (declarative views, Wayland client); `desktop`, the Wayland compositor and shell; `assistant`, the assistant in a window; `appinfo`, the programs' descriptions (from their recipes' `[app]`) |
 | `apps/tests` | `hello`, a test of `std`; `bench`, benchmarks |
 | `fuzz` | Fuzz targets: the capability store (`kcore`) and the ELF parser (`abi`) |
-| `recipes/` | One directory per package, with its `recipe.toml`: Jarvis's own programs and servers (pointing at their sources), programs and libraries from elsewhere (curl, OpenSSL, zlib, coreutils, CA certificates), and the meta packages `base` and `desktop-session` |
+| `recipes/` | One directory per package, with its `recipe.toml`: Jarvis's own programs and servers (pointing at their sources), programs and libraries from elsewhere (curl, rustls-ffi, zlib, coreutils, CA certificates), and the meta packages `base` and `desktop-session` |
 | `images/` | Images: which packages a system boots with (`default`, `minimal`) |
 | `tools/cook` | Builds packages from recipes and images from packages (see below) |
 | `tools/run-x86.sh` | Has cook build the image, then boots it with the kernel in QEMU via Limine and UEFI |
@@ -218,7 +218,7 @@ its own format):
 cd tools/cook
 cargo run --release -- list               # the recipes
 cargo run --release -- tree curl          # what curl needs
-cargo run --release -- build curl         # build it (and openssl, zlib, ...)
+cargo run --release -- build curl         # build it (and rustls-ffi, zlib, ...)
 cargo run --release -- image ../../images/default.toml ../../target/image/default
 ```
 
@@ -347,7 +347,7 @@ capabilities it needs, and verifies the outcome:
 - **Network.** The network server gets an address from QEMU by DHCP.
   **hello** connects over TCP to an echo service QEMU provides from the
   host at 10.0.2.100 and gets its bytes back, and a refused connection
-  fails. `fetch` gets a page over HTTPS (TLS 1.3, rustls) from a test
+  fails. curl gets a page over HTTPS (TLS 1.3, rustls) from a test
   server on the host, trusting its test CA, and must refuse the server
   without it. None of this needs a network beyond the machine.
 - **Users.** The file servers check owners and permission bits for two

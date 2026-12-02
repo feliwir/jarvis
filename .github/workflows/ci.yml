@@ -85,7 +85,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends qemu-system-x86 ovmf
       - name: Install what C builds need
-        # cook's templates build C programs (curl, OpenSSL, zlib) with
+        # cook's templates build C programs (curl, zlib, mandoc) with
         # clang, CMake and perl.
         run: sudo apt-get install --yes --no-install-recommends clang cmake perl
       - name: Let the runner use KVM

@@ -572,6 +572,20 @@ fn finish(found: &Found, dirs: &Dirs) -> Result<(), String> {
         for directory in ["bin", "boot"] {
             for file in files::regular_files(&dirs.stage.join(directory))? {
                 if files::is_elf(&file) {
+                    // Some builds install programs read-only (mandoc's
+                    // 0555); strip rewrites the file.
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::metadata(&file)
+                        .map_err(|e| format!("{}: {e}", file.display()))?
+                        .permissions()
+                        .mode();
+                    if mode & 0o200 == 0 {
+                        std::fs::set_permissions(
+                            &file,
+                            std::fs::Permissions::from_mode(mode | 0o200),
+                        )
+                        .map_err(|e| format!("{}: {e}", file.display()))?;
+                    }
                     run(
                         Command::new("strip").arg("--strip-unneeded").arg(&file),
                         None,
