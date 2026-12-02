@@ -89,12 +89,26 @@ pub fn assemble(cook: &Cook, image: &Path, out: &Path) -> Result<(), String> {
         }
         Ok(())
     };
+    // A file staged under several names (hard links, as mandoc installs
+    // man and apropos) is stored once, the other names as links to it.
+    let mut first_of: BTreeMap<(u64, u64), PathBuf> = BTreeMap::new();
     for (relative, (_, source)) in &placed {
         if source.as_os_str().is_empty() {
             continue; // a link, below
         }
         add_directories(&mut tar, relative)?;
         let meta = source.metadata().map_err(|e| e.to_string())?;
+        let inode = (
+            std::os::unix::fs::MetadataExt::dev(&meta),
+            std::os::unix::fs::MetadataExt::ino(&meta),
+        );
+        if let Some(first) = first_of.get(&inode) {
+            let mut header = header(tar::EntryType::Link, 0o755, 0);
+            tar.append_link(&mut header, relative, first)
+                .map_err(|e| e.to_string())?;
+            continue;
+        }
+        first_of.insert(inode, relative.clone());
         let mode = if meta.permissions().mode() & 0o111 != 0 {
             0o755
         } else {

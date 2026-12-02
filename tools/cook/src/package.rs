@@ -9,7 +9,8 @@ use crate::{Cook, files};
 
 /// Whether a staged file (relative path) is for builds only: headers,
 /// static libraries, pkg-config and libtool files, `*-config` scripts,
-/// manuals and documentation, autoconf macros.
+/// library manuals (section 3; the others go onto the system), other
+/// documentation, autoconf macros.
 pub fn is_dev(relative: &Path) -> bool {
     let text = relative.to_string_lossy();
     let name = relative
@@ -19,7 +20,7 @@ pub fn is_dev(relative: &Path) -> bool {
     text.starts_with("include/")
         || text.starts_with("lib/pkgconfig/")
         || text.starts_with("share/pkgconfig/")
-        || text.starts_with("share/man/")
+        || text.starts_with("share/man/man3")
         || text.starts_with("share/doc/")
         || text.starts_with("share/aclocal/")
         || text.starts_with("lib/cmake/")
@@ -91,7 +92,7 @@ mod tests {
             "lib/libz.so",
             "lib/pkgconfig/libcurl.pc",
             "bin/curl-config",
-            "share/man/man1/curl.1",
+            "share/man/man3/zlib.3",
         ] {
             assert!(is_dev(Path::new(dev)), "{dev}");
         }
@@ -100,6 +101,7 @@ mod tests {
             "lib/libz.so.1.3",
             "share/ssl/cert.pem",
             "share/apps/assistant.toml",
+            "share/man/man1/curl.1",
             "boot/jarvis-fs",
         ] {
             assert!(!is_dev(Path::new(runtime)), "{runtime}");

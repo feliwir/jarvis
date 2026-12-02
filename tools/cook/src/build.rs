@@ -113,7 +113,15 @@ pub fn build(cook: &Cook, name: &str) -> Result<(), String> {
         Template::Make => context.make(),
         Template::Script => context.script(),
         Template::Cargo => context.cargo(toolchain_changed),
-    };
+    }
+    .and_then(|()| match &found.recipe.build.post {
+        Some(post) => context.run(
+            context
+                .command("bash")
+                .args(["-euo", "pipefail", "-c", post]),
+        ),
+        None => Ok(()),
+    });
     if let Err(error) = built {
         let tail = std::fs::read_to_string(&log)
             .map(|text| {
@@ -241,6 +249,9 @@ impl Context<'_> {
             )
             .env("PKG_CONFIG_SYSROOT_DIR", sysroot)
             .env("PKG_CONFIG_PATH", "");
+        if let Some(cargo) = &self.found.recipe.build.cargo {
+            command.env("CARGO_FEATURES", cargo.features.join(","));
+        }
         for (name, value) in &self.found.recipe.build.env {
             command.env(name, self.expand(value));
         }
@@ -434,6 +445,14 @@ impl Context<'_> {
             let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
                 continue;
             };
+            // Manual pages the package's build script wrote to
+            // $OUT_DIR/man (with clap_mangen, say).
+            if message["reason"] == "build-script-executed"
+                && is_package(&message, &package)
+                && let Some(out_dir) = message["out_dir"].as_str()
+            {
+                install_manuals(&Path::new(out_dir).join("man"), &self.dirs.stage)?;
+            }
             let is_bin = message["target"]["kind"]
                 .as_array()
                 .is_some_and(|kinds| kinds.iter().any(|k| k == "bin"));
@@ -457,6 +476,39 @@ impl Context<'_> {
         }
         Ok(())
     }
+}
+
+/// Whether a cargo message is about `package`. Package ids end in
+/// `#name@version`, or `#version` when the directory is named after it.
+fn is_package(message: &serde_json::Value, package: &str) -> bool {
+    let id = message["package_id"].as_str().unwrap_or_default();
+    let (path, after) = id.rsplit_once('#').unwrap_or((id, ""));
+    match after.split_once('@') {
+        Some((name, _)) => name == package,
+        None => path.ends_with(&format!("/{package}")),
+    }
+}
+
+/// Copies manual pages (`name.N`) from `dir` to `share/man/manN` in
+/// the stage.
+fn install_manuals(dir: &Path, stage: &Path) -> Result<(), String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let section = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| e.len() == 1 && e.chars().all(|c| c.is_ascii_digit()));
+        let Some(section) = section else { continue };
+        let to = stage
+            .join(format!("share/man/man{section}"))
+            .join(entry.file_name());
+        std::fs::create_dir_all(to.parent().unwrap()).map_err(|e| e.to_string())?;
+        std::fs::copy(&path, &to).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// What every package gets after its build: programs stripped, links for
@@ -531,7 +583,7 @@ fn finish(found: &Found, dirs: &Dirs) -> Result<(), String> {
 
 /// The version of the templates, part of every key: raising it builds
 /// every recipe again.
-const TEMPLATES: u32 = 1;
+const TEMPLATES: u32 = 2;
 
 /// The top directories a package may install into.
 const LAYOUT: [&str; 7] = ["bin", "boot", "etc", "include", "lib", "libexec", "share"];

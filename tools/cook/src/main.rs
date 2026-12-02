@@ -68,6 +68,15 @@ fn cook(args: Vec<String>) -> Result<(), String> {
         print!("{}", graph::tree(&recipes, name)?);
         return Ok(());
     }
+    // One cook at a time builds: two would write the same directories.
+    let work = root.join("target/cook");
+    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let lock = std::fs::File::create(work.join("lock")).map_err(|e| e.to_string())?;
+    if lock.try_lock().is_err() {
+        eprintln!("cook: waiting for another cook to finish");
+        lock.lock()
+            .map_err(|e| format!("locking {}: {e}", work.display()))?;
+    }
     // Building needs the C library (and its headers) up to date.
     run(
         std::process::Command::new(root.join("tools/build-relibc.sh"))

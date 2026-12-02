@@ -68,6 +68,11 @@ pub struct Build {
     pub args: Vec<String>,
     /// The `script` template's bash script.
     pub script: Option<String>,
+    /// A bash script run after the template, in the same environment
+    /// (`$SOURCE`, `$STAGE`, ..., and `$CARGO_FEATURES` for cargo
+    /// recipes): for what the template does not do, such as generating
+    /// manual pages.
+    pub post: Option<String>,
     #[serde(default)]
     pub linking: Linking,
     /// Extra environment for the build.
