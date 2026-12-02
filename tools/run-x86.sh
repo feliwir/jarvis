@@ -146,6 +146,9 @@ else
         "$(tool e2fsck)" -fy "$disk" >/dev/null 2>&1 || true
         "$(tool resize2fs)" "$disk" >/dev/null 2>&1
     fi
+    # Repaired first: debugfs writing into an inconsistent file system
+    # once left a directory entry without its file.
+    "$(tool e2fsck)" -fp "$disk" >/dev/null 2>&1 || "$(tool e2fsck)" -fy "$disk" >/dev/null 2>&1 || true
     debugfs=$(tool debugfs)
     (cd "$root/disk" && find . -mindepth 1 | sort) | while read -r entry; do
         path=${entry#./}
@@ -153,10 +156,18 @@ else
             continue
         fi
         if [ -d "$root/disk/$path" ]; then
-            "$debugfs" -w -R "mkdir \"/$path\"" "$disk" >/dev/null 2>&1
+            "$debugfs" -w -R "mkdir \"/$path\"" "$disk" 2>&1 | grep -v '^debugfs ' >&2 || true
         else
             echo "run-x86: copying $path onto the data disk" >&2
-            "$debugfs" -w -R "write \"$root/disk/$path\" \"/$path\"" "$disk" >/dev/null 2>&1
+            "$debugfs" -w -R "write \"$root/disk/$path\" \"/$path\"" "$disk" 2>&1 \
+                | grep -vE '^(debugfs |Allocated inode)' >&2 || true
+            want_size=$(stat -c %s "$root/disk/$path")
+            got_size=$("$debugfs" -R "stat \"/$path\"" "$disk" 2>/dev/null \
+                | sed -n 's/.*Size: \([0-9]*\).*/\1/p' | head -1)
+            if [ "$got_size" != "$want_size" ]; then
+                echo "run-x86: copying $path failed ($got_size of $want_size bytes)" >&2
+                exit 1
+            fi
         fi
     done
 fi
