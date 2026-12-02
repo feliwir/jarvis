@@ -107,7 +107,7 @@ fn map_new(memory: CapId, pages: u64, fixed: Option<u64>) -> Result<u64> {
     with_space(|space| {
         let start = match fixed {
             Some(address) => {
-                unmap_range(space, address, pages * PAGE as u64);
+                unmap_range(space, address, pages * PAGE as u64, false);
                 address
             }
             None => space.reserve(pages).ok_or(Errno(ENOMEM))?,
@@ -204,13 +204,20 @@ pub fn with_budget(mut map: impl FnMut() -> Result<u64>) -> Result<u64> {
 
 /// Removes the mappings that lie wholly within the range. Parts of a
 /// mapping stay; the memory is released with the whole mapping only.
-/// Returns whether any mapping overlaps the range only in part.
-fn unmap_range(space: &mut Space, address: u64, len: u64) -> bool {
+/// Returns whether any mapping overlaps the range only in part; then, if
+/// `all_or_nothing`, nothing is removed.
+fn unmap_range(space: &mut Space, address: u64, len: u64, all_or_nothing: bool) -> bool {
     let end = address.saturating_add(len);
     let partial = space.mappings.iter().flatten().any(|m| {
         let m_end = m.start + m.pages * PAGE as u64;
         m.start < end && address < m_end && !(m.start >= address && m_end <= end)
     });
+    // All or nothing: a caller told the range could not be given back
+    // goes on using all of it (the allocator does), so none of it may be
+    // gone.
+    if partial && all_or_nothing {
+        return true;
+    }
     for index in 0..SLOTS {
         let Some(mapping) = space.mappings[index] else {
             continue;
@@ -232,6 +239,6 @@ fn unmap_range(space: &mut Space, address: u64, len: u64) -> bool {
 /// keeps using it, instead of losing it.
 pub fn unmap(address: u64, len: usize) -> Result<()> {
     let partial =
-        with_space(|space| unmap_range(space, address, len.div_ceil(PAGE) as u64 * PAGE as u64));
+        with_space(|space| unmap_range(space, address, len.div_ceil(PAGE) as u64 * PAGE as u64, true));
     if partial { Err(Errno(EINVAL)) } else { Ok(()) }
 }
