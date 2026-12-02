@@ -6,4 +6,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
 llm = { path = "../llm" }
+
+[build-dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+clap_mangen = "0.3.4"

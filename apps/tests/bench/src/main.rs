@@ -25,6 +25,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+mod cli;
+
 /// Memory the memory test reads, split among its threads: far more than
 /// any cache.
 const MEMORY_BYTES: usize = 1 << 30;
@@ -208,12 +210,9 @@ fn line(test: &str, threads: usize, value: String, scaling: Option<f64>) {
 }
 
 fn main() {
-    let seconds: f64 = std::env::args()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1.0);
-    let run = Duration::from_secs_f64(seconds);
-    let only = std::env::args().nth(2);
+    let cli = <cli::Cli as clap::Parser>::parse();
+    let run = Duration::from_secs_f64(cli.seconds);
+    let only = cli.test;
     if only.as_deref() == Some("parts") {
         parts(run);
         return;

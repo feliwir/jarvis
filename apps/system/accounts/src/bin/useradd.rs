@@ -18,36 +18,20 @@ fn fail(code: i32, message: &str) -> ! {
 }
 
 fn main() {
-    let mut args = std::env::args().skip(1);
-    let (mut uid, mut group, mut extra, mut home, mut shell, mut comment) =
-        (None, None, Vec::new(), None, None, String::new());
-    let mut make_home = true;
-    let mut name = None;
-    while let Some(arg) = args.next() {
-        let mut value = || {
-            args.next()
-                .unwrap_or_else(|| fail(2, &format!("{arg} needs a value")))
-        };
-        match arg.as_str() {
-            "-u" => {
-                uid = Some(
-                    value()
-                        .parse::<u32>()
-                        .unwrap_or_else(|_| fail(3, "bad user id")),
-                )
-            }
-            "-g" => group = Some(value()),
-            "-G" => extra = value().split(',').map(String::from).collect(),
-            "-d" => home = Some(value()),
-            "-s" => shell = Some(value()),
-            "-c" => comment = value(),
-            "-M" => make_home = false,
-            _ if arg.starts_with('-') => fail(2, &format!("unknown option {arg}")),
-            _ if name.is_none() => name = Some(arg),
-            _ => fail(2, "only one name"),
-        }
-    }
-    let name = name.unwrap_or_else(|| fail(2, "usage: useradd [options] name"));
+    // Usage errors end with 2, as clap ends.
+    let cli = <accounts::cli::Useradd as clap::Parser>::parse();
+    let uid = cli.uid.map(|uid| {
+        uid.parse::<u32>()
+            .unwrap_or_else(|_| fail(3, "bad user id"))
+    });
+    let extra: Vec<String> = cli
+        .groups
+        .map(|list| list.split(',').map(String::from).collect())
+        .unwrap_or_default();
+    let (group, home, shell) = (cli.group, cli.home, cli.shell);
+    let comment = cli.comment.unwrap_or_default();
+    let make_home = !cli.no_home;
+    let name = cli.user;
     if effective_uid() != 0 {
         fail(1, "only root can add users");
     }

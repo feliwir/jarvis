@@ -8,6 +8,9 @@
 //! `*` means the account is locked.
 
 #[cfg(target_os = "redox")]
+/// The programs' command lines (clap), also for their manual pages.
+pub mod cli;
+
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::io::{self, Write};

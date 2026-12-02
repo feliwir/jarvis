@@ -15,15 +15,11 @@ fn fail(message: &str) -> ! {
 }
 
 fn main() {
-    let mut action = None;
-    let mut name = None;
-    for arg in std::env::args().skip(1) {
-        match arg.as_str() {
-            "-d" | "-l" | "-u" => action = Some(arg),
-            _ if arg.starts_with('-') => fail("usage: passwd [-d|-l|-u] [user]"),
-            _ => name = Some(arg),
-        }
-    }
+    let cli = <accounts::cli::Passwd as clap::Parser>::parse();
+    let action = [(cli.delete, "-d"), (cli.lock, "-l"), (cli.unlock, "-u")]
+        .into_iter()
+        .find_map(|(set, flag)| set.then(|| flag.to_string()));
+    let name = cli.user;
     let user = match &name {
         Some(name) => {
             user_named(name).unwrap_or_else(|| fail(&format!("user '{name}' does not exist")))

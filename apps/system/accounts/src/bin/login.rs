@@ -17,6 +17,8 @@ const ATTEMPTS: usize = 3;
 const END_OF_INPUT: i32 = 2;
 
 fn main() {
+    // No arguments; --help and --version.
+    let _ = <accounts::cli::Login as clap::Parser>::parse();
     if accounts::effective_uid() != 0 {
         eprintln!("login: must be started as root");
         std::process::exit(1);

@@ -14,8 +14,11 @@
 
 use std::io::{BufRead, IsTerminal, Write};
 
+use clap::Parser;
 use jarvis_native::SLOT_ASSISTANT;
 use jarvis_proto::assistant;
+
+mod cli;
 
 fn call(daemon: jarvis_native::CapId, op: u64, text: &str) -> Result<(String, String), String> {
     let conversation = std::os::unix::process::parent_id() as u64;
@@ -156,6 +159,7 @@ impl Printer {
 }
 
 fn main() {
+    let cli = cli::Cli::parse();
     let Some(daemon) = jarvis_native::slot(SLOT_ASSISTANT) else {
         eprintln!(
             "jarvis: no assistant is available to this program. init starts it only \
@@ -164,41 +168,39 @@ fn main() {
         );
         std::process::exit(1);
     };
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let result = match args.first().map(String::as_str) {
-        Some("--status") => call(daemon, assistant::STATUS, ""),
-        Some("--new") => call(daemon, assistant::RESET, "")
-            .map(|_| (String::new(), "Starting a new conversation.".into())),
-        Some(_) => {
-            note_loading(daemon);
-            if let Err(message) = ask_streaming(daemon, &args.join(" ")) {
-                eprintln!("jarvis: {message}");
-                std::process::exit(1);
-            }
-            std::process::exit(0)
+    let result = if cli.status {
+        call(daemon, assistant::STATUS, "")
+    } else if cli.new {
+        call(daemon, assistant::RESET, "")
+            .map(|_| (String::new(), "Starting a new conversation.".into()))
+    } else if !cli.question.is_empty() {
+        note_loading(daemon);
+        if let Err(message) = ask_streaming(daemon, &cli.question.join(" ")) {
+            eprintln!("jarvis: {message}");
+            std::process::exit(1);
         }
-        None => {
-            let interactive = std::io::stdin().is_terminal();
-            let mut line = String::new();
-            loop {
-                if interactive {
-                    print!("jarvis> ");
-                    let _ = std::io::stdout().flush();
-                }
-                line.clear();
-                match std::io::stdin().lock().read_line(&mut line) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) if line.trim().is_empty() => continue,
-                    Ok(_) => {
-                        note_loading(daemon);
-                        if let Err(message) = ask_streaming(daemon, line.trim()) {
-                            eprintln!("jarvis: {message}");
-                        }
+        std::process::exit(0)
+    } else {
+        let interactive = std::io::stdin().is_terminal();
+        let mut line = String::new();
+        loop {
+            if interactive {
+                print!("jarvis> ");
+                let _ = std::io::stdout().flush();
+            }
+            line.clear();
+            match std::io::stdin().lock().read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) if line.trim().is_empty() => continue,
+                Ok(_) => {
+                    note_loading(daemon);
+                    if let Err(message) = ask_streaming(daemon, line.trim()) {
+                        eprintln!("jarvis: {message}");
                     }
                 }
             }
-            std::process::exit(0)
         }
+        std::process::exit(0)
     };
     match result {
         Ok((trace, answer)) => show(&trace, &answer),

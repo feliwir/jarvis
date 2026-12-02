@@ -16,6 +16,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, Write};
 use std::process::{Child, Command, Stdio};
 
+mod cli;
+
 /// One word of a command line, before and after expansion.
 #[derive(Debug, Clone, PartialEq)]
 enum Token {
@@ -642,25 +644,22 @@ unsafe extern "C" {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let script = match args.get(1).map(String::as_str) {
-        Some("-c") => {
-            let Some(commands) = args.get(2) else {
-                eprintln!("jsh: -c needs commands");
-                std::process::exit(2);
-            };
-            let mut positional = vec!["jsh".to_string()];
-            positional.extend(args.iter().skip(3).cloned());
-            let mut shell = Shell::new(positional);
-            for line in commands.lines() {
-                if !shell.run_line(line) {
-                    break;
-                }
+    use clap::Parser;
+    let cli = cli::Cli::parse();
+    if let Some(commands) = cli.commands {
+        let mut positional = vec!["jsh".to_string()];
+        positional.extend(cli.args);
+        let mut shell = Shell::new(positional);
+        for line in commands.lines() {
+            if !shell.run_line(line) {
+                break;
             }
-            std::process::exit(shell.status);
         }
+        std::process::exit(shell.status);
+    }
+    let script = match cli.args.first() {
         Some(path) => match std::fs::read_to_string(path) {
-            Ok(text) => Some((text, args[1..].to_vec())),
+            Ok(text) => Some((text, cli.args.clone())),
             Err(e) => {
                 eprintln!("jsh: {path}: {e}");
                 std::process::exit(127);

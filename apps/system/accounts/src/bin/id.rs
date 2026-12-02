@@ -9,23 +9,11 @@ fn fail(message: &str) -> ! {
 }
 
 fn main() {
-    let (mut only, mut names, mut real) = (None, false, false);
-    let mut who = None;
-    for arg in std::env::args().skip(1) {
-        let Some(flags) = arg.strip_prefix('-') else {
-            who = Some(arg);
-            continue;
-        };
-        // Flags may come together, as in `-un`.
-        for flag in flags.chars() {
-            match flag {
-                'u' | 'g' | 'G' => only = Some(flag),
-                'n' => names = true,
-                'r' => real = true,
-                _ => fail("usage: id [-u|-g|-G] [-n] [-r] [user]"),
-            }
-        }
-    }
+    let cli = <accounts::cli::Id as clap::Parser>::parse();
+    let only = [(cli.user_id, 'u'), (cli.group_id, 'g'), (cli.groups, 'G')]
+        .into_iter()
+        .find_map(|(set, flag)| set.then_some(flag));
+    let (names, real, who) = (cli.name, cli.real, cli.user);
     // (real, effective) user and group ids, and all groups.
     let (uid, euid, gid, egid, groups) = match &who {
         Some(name) => {

@@ -13,18 +13,10 @@ fn fail(message: &str) -> ! {
 }
 
 fn main() {
-    let mut args = std::env::args().skip(1);
-    let mut login = false;
-    let mut command = None;
-    let mut name = None;
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "-" | "-l" | "--login" => login = true,
-            "-c" => command = Some(args.next().unwrap_or_else(|| fail("-c needs a command"))),
-            _ if arg.starts_with('-') => fail("usage: su [-] [user] [-c command]"),
-            _ => name = Some(arg),
-        }
-    }
+    // `-` alone means --login, which clap cannot name a flag.
+    let args = std::env::args().map(|arg| if arg == "-" { "--login".into() } else { arg });
+    let cli = <accounts::cli::Su as clap::Parser>::parse_from(args);
+    let (login, command, name) = (cli.login, cli.command, cli.user);
     if effective_uid() != 0 {
         fail("only root can use su (Jarvis has no set-user-id programs yet)");
     }

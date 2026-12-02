@@ -14,6 +14,8 @@ use std::time::Duration;
 
 use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
 
+mod cli;
+
 const REDIRECTS: usize = 5;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -216,20 +218,8 @@ fn tls_config(extra_roots: Option<&str>) -> Result<Arc<rustls::ClientConfig>, St
 }
 
 fn run() -> Result<(), String> {
-    let mut args = std::env::args().skip(1);
-    let (mut verbose, mut output, mut ca, mut url) = (false, None, None, None);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "-v" => verbose = true,
-            "-o" => output = Some(args.next().ok_or("-o needs a file")?),
-            "--ca" => ca = Some(args.next().ok_or("--ca needs a file")?),
-            _ if arg.starts_with('-') => {
-                return Err("usage: fetch [-v] [-o FILE] [--ca FILE] URL".into());
-            }
-            _ => url = Some(arg),
-        }
-    }
-    let mut url = url.ok_or("usage: fetch [-v] [-o FILE] [--ca FILE] URL")?;
+    let cli = <cli::Cli as clap::Parser>::parse();
+    let (verbose, output, ca, mut url) = (cli.verbose, cli.output, cli.ca, cli.url);
     let tls = tls_config(ca.as_deref())?;
     for _ in 0..=REDIRECTS {
         let parsed = parse(&url)?;

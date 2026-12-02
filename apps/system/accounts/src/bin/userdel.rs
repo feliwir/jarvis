@@ -10,16 +10,9 @@ fn fail(code: i32, message: &str) -> ! {
 }
 
 fn main() {
-    let mut remove_home = false;
-    let mut name = None;
-    for arg in std::env::args().skip(1) {
-        match arg.as_str() {
-            "-r" => remove_home = true,
-            _ if arg.starts_with('-') => fail(2, "usage: userdel [-r] name"),
-            _ => name = Some(arg),
-        }
-    }
-    let name = name.unwrap_or_else(|| fail(2, "usage: userdel [-r] name"));
+    // Usage errors end with 2, as clap ends.
+    let cli = <accounts::cli::Userdel as clap::Parser>::parse();
+    let (remove_home, name) = (cli.remove_home, cli.user);
     if effective_uid() != 0 {
         fail(1, "only root can remove users");
     }
