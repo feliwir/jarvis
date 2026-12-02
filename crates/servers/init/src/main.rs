@@ -407,6 +407,7 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
         checks.check(wait(quick) == Ok(Exit::Code(0)), "the quick process exited");
     }
 
+    index_manuals(&mut buffer, manager, root, pipes, checks);
     // The assistant reads the audit stream from now on, so it starts
     // after the checks that read it themselves.
     let assistant = start_assistant(&mut buffer, manager, root, pipes, terminal, audit, checks);
@@ -2313,8 +2314,14 @@ fn start_assistant(
     // endpoint the assistant calls it on.
     let mut registered = 0;
     // The programs skill also reaches the desktop, over a local socket, to
-    // open programs in windows.
-    const SKILLS: [&str; 3] = ["skill-system", "skill-files", "skill-programs"];
+    // open programs in windows, and the network, for the programs it runs.
+    // The manuals skill runs mandoc.
+    const SKILLS: [&str; 4] = [
+        "skill-system",
+        "skill-files",
+        "skill-programs",
+        "skill-manuals",
+    ];
     for name in SKILLS {
         let Ok(program) = root.open(buffer, &bin_path(name), READ_ACCESS, 0) else {
             continue;
@@ -2322,7 +2329,7 @@ fn start_assistant(
         let serve = require(jarvis_user::endpoint_create(), 216);
         // Rust's std wants the standard streams open, or opens /dev/null
         // from the pipe server.
-        let mut files = [(0, terminal.cap()); 6];
+        let mut files = [(0, terminal.cap()); 7];
         files[..5].copy_from_slice(&[
             (0, terminal.cap()),
             (1, terminal.cap()),
@@ -2338,7 +2345,16 @@ fn start_assistant(
                 files[count] = (jarvis_proto::process::SLOT_LOCAL, local);
                 count += 1;
             }
+            if let Some(network) =
+                CapId::from_raw(NETWORK.load(core::sync::atomic::Ordering::Relaxed))
+            {
+                files[count] = (jarvis_user::process::SLOT_NET, network);
+                count += 1;
+            }
             env = &["PATH=/bin", "XDG_RUNTIME_DIR=/run/user/0"];
+        }
+        if name == "skill-manuals" {
+            env = &["PATH=/bin"];
         }
         let special = [(SLOT_SERVE, serve, Rights::RECV)];
         let started = manager.spawn_with(
@@ -2377,7 +2393,9 @@ fn start_assistant(
         status.0
             && status.1.contains("list_programs")
             && status.1.contains("read_file")
-            && status.1.contains("open_program"),
+            && status.1.contains("open_program")
+            && status.1.contains("run_program")
+            && status.1.contains("read_manual"),
         "the assistant offers the skills' tools",
     );
     // A question waits for the model to load and takes a while to answer.
@@ -2583,6 +2601,37 @@ fn setup_accounts(buffer: &mut MessageBuffer, root: File, checks: &mut Checks) {
         "in memory"
     };
     let _ = println!(checks.console, "accounts: /etc, /home and /root {where_}");
+}
+
+/// Builds the index of the manual pages (`mandoc.db`), as a package
+/// manager's hook would after installing them: `man` finds pages through
+/// it, and `apropos` searches it. Only if mandoc is installed.
+fn index_manuals(
+    buffer: &mut MessageBuffer,
+    manager: jarvis_user::process::Manager,
+    root: File,
+    pipes: File,
+    checks: &mut Checks,
+) {
+    if root.stat_path(buffer, "bin/makewhatis").is_err() {
+        return;
+    }
+    let mut output = [0u8; 512];
+    let (n, status) = run_program(
+        buffer,
+        manager,
+        root,
+        pipes,
+        &["makewhatis", "/share/man"],
+        b"",
+        &mut output,
+    );
+    let indexed = status.is_ok_and(|s| s.how == jarvis_proto::process::EXITED && s.value == 0);
+    if !indexed {
+        let said = core::str::from_utf8(&output[..n]).unwrap_or("").trim();
+        let _ = println!(checks.console, "makewhatis: {said}");
+    }
+    checks.check(indexed, "index the manual pages");
 }
 
 /// Runs `args` (a program in /bin and its arguments) as root with `input`

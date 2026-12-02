@@ -1,0 +1,55 @@
+# mandoc: formats and shows manual pages (man, apropos, whatis,
+# makewhatis), as on OpenBSD and Alpine. It also renders pages as
+# Markdown (-T markdown), which the manuals skill gives the assistant.
+[package]
+version = "1.14.6"
+description = "Manual pages: man, apropos, whatis, and the mandoc formatter"
+license = "ISC"
+
+[source]
+tar = "https://mandoc.bsd.lv/snapshots/mandoc-1.14.6.tar.gz"
+sha256 = "8bf0d570f01e70a6e124884088870cbed7537f36328d512909eb10cd53179d9c"
+# On Jarvis, fork works like vfork: the pager must not wait for its
+# parent to hand it the terminal (the parent cannot run until it execs).
+patches = ["pager-without-waiting.patch"]
+
+[build]
+template = "script"
+dependencies = ["zlib"]
+# mandoc's configure compiles a test program per feature and runs it.
+# Programs for Jarvis cannot run here, so a feature counts as there when
+# its test compiles and links against relibc: the probe compiler leaves
+# a stand-in that succeeds in place of the test program.
+script = """
+cp -a "$SOURCE/." .
+cat > probe-cc <<PROBE
+#!/bin/sh
+case " \\$* " in
+*" -o test-"*)
+    out=\\$(echo " \\$* " | sed 's/.* -o \\\\(test-[^ ]*\\\\) .*/\\\\1/')
+    "$CC" \\$CPPFLAGS \\$LDFLAGS "\\$@" -lz -o "\\$out.jarvis" && printf '#!/bin/sh\\\\nexit 0\\\\n' > "\\$out" && chmod +x "\\$out"
+    ;;
+*) exec "$CC" "\\$@" ;;
+esac
+PROBE
+chmod +x probe-cc
+cat > configure.local <<LOCAL
+PREFIX=/
+BINDIR=/bin
+SBINDIR=/bin
+MANDIR=/share/man
+LIBDIR=/lib
+INCLUDEDIR=/include
+MANPATH_DEFAULT=/share/man
+OSNAME=Jarvis
+BINM_PAGER=cat
+UTF8_LOCALE=C.UTF-8
+CC="$BUILD/probe-cc"
+CFLAGS="-O2 $CPPFLAGS"
+LDADD="$LDFLAGS"
+STATIC=-static
+LOCAL
+./configure
+make -j"$JOBS" CC="$CC" mandoc demandoc soelim
+make CC="$CC" DESTDIR="$STAGE" base-install
+"""

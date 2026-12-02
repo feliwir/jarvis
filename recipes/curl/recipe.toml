@@ -28,6 +28,7 @@ args = [
     "--disable-ldap",
     "--disable-shared",
     "--enable-static",
-    "--disable-docs",
+    # Its manual pages (curl(1), and libcurl's in section 3), made from
+    # its Markdown sources with perl; not the copy built into the program.
     "--disable-manual",
 ]

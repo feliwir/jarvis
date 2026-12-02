@@ -1,0 +1,19 @@
+--- a/main.c	2021-09-23 20:03:23.000000000 +0200
++++ b/main.c	2026-12-02 13:33:49.322664378 +0100
+@@ -1363,12 +1363,12 @@
+ 
+ 	/*
+ 	 * The child process becomes the pager.
+-	 * Do not start it before controlling the terminal.
++	 * On Jarvis, fork(2) works like vfork(2): the parent, which gives
++	 * the child the terminal, runs only once the child has called
++	 * execvp(3). Waiting for the terminal here would wait forever.
+ 	 */
+ 
+-	while (tcgetpgrp(STDOUT_FILENO) != getpid())
+-		nanosleep(&timeout, NULL);
+-
++	(void)timeout;
+ 	execvp(argv[0], argv);
+ 	mandoc_msg(MANDOCERR_EXEC, 0, 0, "%s: %s", argv[0], strerror(errno));
+ 	_exit(mandoc_msg_getrc());

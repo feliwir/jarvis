@@ -1,6 +1,8 @@
 //! What every skill service shares: serving the skill protocol
 //! (`jarvis_proto::skill`) with a list of tools and a function per tool.
 
+pub mod run;
+
 use jarvis_proto::process::SLOT_SERVE;
 use jarvis_proto::skill;
 use serde_json::{Value, json};
