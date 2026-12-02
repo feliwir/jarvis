@@ -247,8 +247,20 @@ pub struct Canvas {
 
 impl Canvas {
     pub fn new(width: u16, height: u16) -> Self {
+        Self::threaded(width, height, 0)
+    }
+
+    /// A canvas that renders with `workers` more threads beside the
+    /// caller's (none: all on the caller's). They stay for the canvas's
+    /// life, so this is for the one canvas a program draws large frames
+    /// with.
+    pub fn threaded(width: u16, height: u16, workers: u16) -> Self {
+        let settings = vello_cpu::RenderSettings {
+            num_threads: workers,
+            ..Default::default()
+        };
         Self {
-            context: RenderContext::new(width, height),
+            context: RenderContext::new_with(width, height, settings),
             resources: Resources::new(),
             pixmap: Pixmap::new(width, height),
         }

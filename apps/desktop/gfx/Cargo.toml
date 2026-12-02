@@ -6,7 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-vello_cpu = { version = "0.3", default-features = false, features = ["std", "text", "u8_pipeline"] }
+vello_cpu = { version = "0.3", default-features = false, features = ["std", "text", "u8_pipeline", "multithreading"] }
 parley = { version = "0.12", default-features = false, features = ["std"] }
 
 [dev-dependencies]

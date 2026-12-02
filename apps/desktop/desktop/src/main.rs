@@ -566,6 +566,20 @@ fn make_keymap() -> Option<(OwnedFd, u32)> {
     Some((OwnedFd::from(file), text.len() as u32 + 1))
 }
 
+/// How many threads render frames beside the desktop's own: one less than
+/// there are processors, at most 8, or what `DESKTOP_THREADS` says. One
+/// alone is not worth waking.
+fn render_workers() -> u16 {
+    let workers = std::env::var("DESKTOP_THREADS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| {
+            let processors = std::thread::available_parallelism().map_or(1, |n| n.get());
+            (processors - 1).min(8) as u16
+        });
+    if workers < 2 { 0 } else { workers }
+}
+
 fn main() {
     let screen = match Screen::open() {
         Ok(screen) => screen,
@@ -596,7 +610,7 @@ fn main() {
     clients::create_globals(&display.handle(), &screen);
     let (width, height) = (screen.width, screen.height);
     let mut desktop = Desktop {
-        canvas: Canvas::new(width as u16, height as u16),
+        canvas: Canvas::threaded(width as u16, height as u16, render_workers()),
         screen,
         fonts: Fonts::new(),
         windows: Vec::new(),

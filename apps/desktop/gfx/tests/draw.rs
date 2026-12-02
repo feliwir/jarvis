@@ -119,6 +119,13 @@ fn a_region_matches_the_whole() {
         full == partial,
         "the region's pixels differ from the whole frame's"
     );
+    // More threads draw the same pixels.
+    let mut threaded = Canvas::threaded(width, height, 3);
+    threaded.begin(width, height);
+    draw(&mut threaded);
+    let mut shared = vec![0u8; width as usize * height as usize * 4];
+    threaded.finish_bgra(&mut shared, stride);
+    assert!(full == shared, "threads change the pixels");
 }
 
 #[test]
