@@ -27,6 +27,97 @@ struct OneFd {
     pad: libc::c_int,
 }
 
+/// Pseudo-terminals, as a terminal emulator uses them: typing reaches
+/// the program with echo, its output comes back with `\r\n`, the window
+/// size and the foreground group are kept, and the output ends when no
+/// program holds the terminal any more.
+fn pseudo_terminal(check: &mut dyn FnMut(bool, &str)) {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let (mut controller, mut terminal) = (-1, -1);
+    let opened = unsafe {
+        libc::openpty(
+            &mut controller,
+            &mut terminal,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    } == 0;
+    check(opened, "pty: open a pair");
+    if !opened {
+        return;
+    }
+    let read = |fd: i32| {
+        let mut buffer = [0u8; 256];
+        let n = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+        buffer[..n.max(0) as usize].to_vec()
+    };
+    let write =
+        |fd: i32, bytes: &[u8]| unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+    unsafe {
+        check(
+            libc::isatty(terminal) == 1,
+            "pty: the terminal end is a terminal",
+        );
+        let size = libc::winsize {
+            ws_row: 30,
+            ws_col: 100,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let mut seen: libc::winsize = std::mem::zeroed();
+        let sized = libc::ioctl(controller, libc::TIOCSWINSZ, &size) == 0
+            && libc::ioctl(terminal, libc::TIOCGWINSZ, &mut seen) == 0;
+        check(
+            sized && seen.ws_row == 30 && seen.ws_col == 100,
+            "pty: the program sees the window's size",
+        );
+        let group = libc::getpgrp();
+        check(
+            libc::tcsetpgrp(terminal, group) == 0 && libc::tcgetpgrp(terminal) == group,
+            "pty: the foreground process group",
+        );
+    }
+    write(controller, b"hi\r");
+    check(read(controller) == b"hi\r\n", "pty: typing is echoed");
+    check(read(terminal) == b"hi\n", "pty: the program reads the line");
+    write(terminal, b"out\n");
+    check(
+        read(controller) == b"out\r\n",
+        "pty: output gets carriage returns",
+    );
+
+    // A child with the terminal as its standard output; then nobody holds
+    // the terminal end, and the output ends.
+    let terminal = unsafe { OwnedFd::from_raw_fd(terminal) };
+    let child = terminal.try_clone().and_then(|out| {
+        std::process::Command::new("/bin/hello")
+            .arg("child")
+            .stdout(std::process::Stdio::from(out))
+            .spawn()
+    });
+    drop(terminal);
+    match child {
+        Ok(mut child) => {
+            let mut output = Vec::new();
+            loop {
+                let chunk = read(controller);
+                if chunk.is_empty() {
+                    break;
+                }
+                output.extend(chunk);
+            }
+            let _ = child.wait();
+            check(
+                output == b"child here\r\n",
+                "pty: a child's output, then the end when it is gone",
+            );
+        }
+        Err(error) => check(false, &format!("pty: start a child: {error}")),
+    }
+    unsafe { libc::close(controller) };
+}
+
 /// Run by `main` as a second process: connects to its socket and passes it
 /// a memory file with something in it, as a Wayland client passes buffers.
 fn unix_peer() -> i32 {
@@ -352,6 +443,8 @@ fn main() {
         libc::close(epoll);
         libc::close(reader);
     }
+
+    pseudo_terminal(&mut check);
 
     // Memory files: what Wayland passes window contents in.
     unsafe {

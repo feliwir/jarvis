@@ -1155,6 +1155,71 @@ pub fn terminal_size(fildes: c_int) -> Result<(u16, u16)> {
     Ok((reply.words[2] as u16, reply.words[3] as u16))
 }
 
+/// Tells the pseudo-terminal behind `fd` its new size.
+pub fn set_terminal_size(fildes: c_int, rows: u16, columns: u16) -> Result<()> {
+    let words = [rows as u64, columns as u64, 0];
+    ipc::file_call(fd::cap(fildes)?, proto::TTY_RESIZE, words, &[]).map(drop)
+}
+
+/// The terminal's foreground process group, where the terminal keeps one
+/// (pseudo-terminals); `None` where it does not (the console).
+pub fn terminal_group(fildes: c_int) -> Result<Option<pid_t>> {
+    match ipc::file_call(fd::cap(fildes)?, proto::TTY_GET_GROUP, [0; 3], &[]) {
+        Ok(reply) => Ok(Some(reply.words[1] as pid_t)),
+        // Servers answer what they do not support with NotSupported,
+        // which reads as ENOTTY.
+        Err(Errno(ENOTTY)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn set_terminal_group(fildes: c_int, group: pid_t) -> Result<()> {
+    let words = [group.max(0) as u64, 0, 0];
+    ipc::file_call(fd::cap(fildes)?, proto::TTY_SET_GROUP, words, &[]).map(drop)
+}
+
+/// A new pseudo-terminal from the pipe server: its controlling end and
+/// its terminal end, as file descriptors (see `openpty`).
+pub fn open_pty() -> Result<(c_int, c_int)> {
+    let pipes = fd::STATE.lock().pipes.ok_or(Errno(ENFILE))?;
+    let controller = ipc::file_call(pipes, proto::PTY_CREATE, [0; 3], &[])?
+        .cap
+        .ok_or(Errno(ENFILE))?;
+    let terminal = match ipc::file_call(controller, proto::PTY_TERMINAL, [0; 3], &[]) {
+        Ok(reply) => reply.cap.ok_or(Errno(ENFILE)),
+        Err(error) => Err(error),
+    };
+    let terminal = match terminal {
+        Ok(terminal) => terminal,
+        Err(error) => {
+            kernel::cap_delete(controller);
+            return Err(error);
+        }
+    };
+    let entry = |cap| fd::Fd {
+        cap,
+        cloexec: false,
+        path: None,
+        memory: None,
+    };
+    let controller_fd = match fd::insert(entry(controller), 0) {
+        Ok(fd) => fd,
+        Err(error) => {
+            kernel::cap_delete(controller);
+            kernel::cap_delete(terminal);
+            return Err(error);
+        }
+    };
+    match fd::insert(entry(terminal), 0) {
+        Ok(terminal_fd) => Ok((controller_fd, terminal_fd)),
+        Err(error) => {
+            let _ = fd::close(controller_fd);
+            kernel::cap_delete(terminal);
+            Err(error)
+        }
+    }
+}
+
 pub fn write_bytes(fildes: c_int, bytes: &[u8]) -> Result<usize> {
     fd::write(fd::cap(fildes)?, bytes)
 }

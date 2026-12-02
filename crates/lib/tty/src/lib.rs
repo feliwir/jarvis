@@ -1,7 +1,7 @@
 //! The terminal line discipline.
 //!
 //! Turns the bytes typed on a terminal into what programs read, and says
-//! what to echo back. In canonical mode, input is collected into lines
+//! what to echo back; [`Pty`] is a pseudo-terminal built on it. In canonical mode, input is collected into lines
 //! that can be edited before Enter hands them over; in raw mode every byte
 //! is passed through at once. Plain data structure, no I/O.
 #![no_std]
@@ -10,6 +10,9 @@ extern crate alloc;
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+
+pub mod pty;
+pub use pty::Pty;
 
 /// Longest line being edited; further typing is ignored until Enter.
 pub const LINE_MAX: usize = 4096;
@@ -71,6 +74,11 @@ impl LineDiscipline {
             self.hand_over(&line);
         }
         self.mode = mode;
+    }
+
+    /// Drops the line being edited (Ctrl-C).
+    pub fn discard_line(&mut self) {
+        self.line.clear();
     }
 
     /// Whether a read would return something now (data or end of input).

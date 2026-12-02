@@ -298,6 +298,38 @@ index f559e442..ed047457 100644
  pub use self::host::*;
  pub mod host;
  
+diff --git a/src/header/pty/mod.rs b/src/header/pty/mod.rs
+index 1e3d1de0..d8cb82ac 100644
+--- a/src/header/pty/mod.rs
++++ b/src/header/pty/mod.rs
+@@ -7,7 +7,6 @@ use core::{mem, ptr, slice};
+ use crate::{
+     header::{
+         bits_sigset_t, fcntl, limits, pthread, signal,
+-        stdlib::{grantpt, posix_openpt, ptsname_r, unlockpt},
+         sys_ioctl, sys_wait, termios, unistd, utmp,
+     },
+     platform::{
+@@ -16,7 +15,19 @@ use crate::{
+     },
+ };
+ 
++/// Jarvis has no /dev/pts: the pipe server makes the pair, and the name
++/// is left empty.
++#[cfg(target_os = "jarvis")]
+ unsafe fn openpty_inner(name: &mut [u8]) -> Result<(c_int, c_int), ()> {
++    if let Some(first) = name.first_mut() {
++        *first = 0;
++    }
++    platform::sys::open_pty().map_err(|error| platform::ERRNO.set(error.0))
++}
++
++#[cfg(not(target_os = "jarvis"))]
++unsafe fn openpty_inner(name: &mut [u8]) -> Result<(c_int, c_int), ()> {
++    use crate::header::stdlib::{grantpt, posix_openpt, ptsname_r, unlockpt};
+     // TODO: wrap in auto-close struct
+     let master = unsafe { posix_openpt(fcntl::O_RDWR | fcntl::O_NOCTTY) };
+     if master < 0 {
 diff --git a/src/header/pwd/mod.rs b/src/header/pwd/mod.rs
 index a4e7091f..5f84eaeb 100644
 --- a/src/header/pwd/mod.rs
@@ -593,7 +625,7 @@ index fd3db59f..34821f12 100755
  
      if unsafe { readlink(localtime.as_ptr().cast(), buffer.as_mut_ptr().cast(), BSIZE) } == -1 {
 diff --git a/src/header/unistd/mod.rs b/src/header/unistd/mod.rs
-index 6ac91232..6b86829b 100644
+index 6ac91232..018f75de 100644
 --- a/src/header/unistd/mod.rs
 +++ b/src/header/unistd/mod.rs
 @@ -386,7 +386,7 @@ pub unsafe extern "C" fn execvp(file: *const c_char, argv: *const *mut c_char) -
@@ -650,6 +682,15 @@ index 6ac91232..6b86829b 100644
  }
  
  /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/sleep.html>.
+@@ -1286,7 +1296,7 @@ pub extern "C" fn tcsetpgrp(fildes: c_int, pgid_id: pid_t) -> c_int {
+     if unsafe { sys_ioctl::ioctl(fildes, sys_ioctl::TIOCSPGRP, &raw const pgid_id as _) } < 0 {
+         return -1;
+     }
+-    pgid_id
++    0
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/truncate.html>.
 diff --git a/src/header/unistd/sysconf.rs b/src/header/unistd/sysconf.rs
 index 50a40fe6..5dde0492 100644
 --- a/src/header/unistd/sysconf.rs

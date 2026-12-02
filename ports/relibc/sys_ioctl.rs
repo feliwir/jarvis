@@ -59,12 +59,16 @@ pub unsafe fn ioctl_inner(fd: c_int, request: c_ulong, out: *mut c_void) -> Resu
                 .unwrap_or_else(default_settings);
             let canonical = tty::ICANON as tcflag_t;
             let echo = tty::ECHO as tcflag_t;
-            value.c_lflag &= !(canonical | echo);
+            let signals = tty::ISIG as tcflag_t;
+            value.c_lflag &= !(canonical | echo | signals);
             if mode & jarvis_proto::file::TTY_CANONICAL != 0 {
                 value.c_lflag |= canonical;
             }
             if mode & jarvis_proto::file::TTY_ECHO != 0 {
                 value.c_lflag |= echo;
+            }
+            if mode & jarvis_proto::file::TTY_SIGNALS != 0 {
+                value.c_lflag |= signals;
             }
             unsafe { out.cast::<Termios>().write(value) };
         }
@@ -77,6 +81,9 @@ pub unsafe fn ioctl_inner(fd: c_int, request: c_ulong, out: *mut c_void) -> Resu
             if value.c_lflag & tty::ECHO as tcflag_t != 0 {
                 mode |= jarvis_proto::file::TTY_ECHO;
             }
+            if value.c_lflag & tty::ISIG as tcflag_t != 0 {
+                mode |= jarvis_proto::file::TTY_SIGNALS;
+            }
             sys::set_terminal_mode(fd, mode)?;
             *SETTINGS.lock() = Some(value);
         }
@@ -86,12 +93,26 @@ pub unsafe fn ioctl_inner(fd: c_int, request: c_ulong, out: *mut c_void) -> Resu
             const _: () = assert!(core::mem::size_of::<winsize>() == 8);
             unsafe { out.cast::<[u16; 4]>().write([rows, columns, 0, 0]) };
         }
+        TIOCSWINSZ => {
+            let [rows, columns, _, _] = unsafe { out.cast::<[u16; 4]>().read() };
+            sys::set_terminal_size(fd, rows, columns)?;
+        }
+        // Pseudo-terminals keep the foreground group (Ctrl-C ends it); the
+        // console keeps none, and the caller's own group stands in.
         TIOCGPGRP => {
-            sys::terminal_mode(fd)?;
-            let group = Sys::getpgid(0)?;
+            let group = match sys::terminal_group(fd)? {
+                Some(group) if group > 0 => group,
+                _ => Sys::getpgid(0)?,
+            };
             unsafe { out.cast::<pid_t>().write(group) };
         }
-        TCFLSH | TCSBRK | TCXONC | TIOCSCTTY | TIOCSPGRP | TIOCSWINSZ => {
+        TIOCSPGRP => {
+            let group = unsafe { out.cast::<pid_t>().read() };
+            sys::set_terminal_group(fd, group)?;
+        }
+        // Every process may use the terminal it was given: there are no
+        // sessions to attach it to.
+        TCFLSH | TCSBRK | TCXONC | TIOCSCTTY => {
             sys::terminal_mode(fd)?;
         }
         _ => return Err(Errno(ENOTTY)),

@@ -10,11 +10,16 @@
 //! Reads that find no data and writes that find no room are saved and
 //! answered once the other side moves.
 //!
+//! The factory also makes pseudo-terminals (see [`pty`]), the null
+//! device and a source of random bytes.
+//!
 //! Started by init with its endpoint (all rights).
 #![no_std]
 #![no_main]
 
 extern crate alloc;
+
+mod pty;
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
@@ -31,9 +36,9 @@ const CAPACITY: usize = 64 * 1024;
 /// Pipe ends at once, to bound the server's memory.
 const MAX_ENDS: usize = 4096;
 
-struct WaitingRead {
-    reply: CapId,
-    max: usize,
+pub(crate) struct WaitingRead {
+    pub(crate) reply: CapId,
+    pub(crate) max: usize,
 }
 
 struct WaitingWrite {
@@ -98,11 +103,12 @@ struct Server {
     ends: BTreeMap<u64, End>,
     /// Badges of devices, and whether each is the random one.
     nulls: BTreeMap<u64, bool>,
+    ptys: pty::Ptys,
     next_badge: u64,
     next_pipe: u64,
 }
 
-fn status(error: Error) -> [u64; 4] {
+pub(crate) fn status(error: Error) -> [u64; 4] {
     [error as u64, 0, 0, 0]
 }
 
@@ -110,6 +116,7 @@ impl Server {
     fn handle(&mut self, buffer: &mut MessageBuffer, request: Received) -> Answer {
         if request.closed {
             self.nulls.remove(&request.badge);
+            self.ptys.closed(buffer, request.badge);
             self.end_closed(buffer, request.badge);
             return Answer::Later;
         }
@@ -118,10 +125,14 @@ impl Server {
                 proto::PIPE_CREATE => self.create(),
                 proto::NULL_OPEN => self.device(false),
                 proto::RANDOM_OPEN => self.device(true),
+                proto::PTY_CREATE => self.ptys.create(self.endpoint, &mut self.next_badge),
                 _ => Err(Error::NotSupported),
             }
         } else if let Some(&random) = self.nulls.get(&request.badge) {
             self.null_request(buffer, &request, random)
+        } else if self.ptys.owns(request.badge) {
+            self.ptys
+                .request(buffer, &request, self.endpoint, &mut self.next_badge)
         } else {
             let pipe = self.ends.get(&request.badge).map(|end| end.pipe);
             let result = self.request(buffer, &request);
@@ -479,6 +490,7 @@ extern "C" fn _start(_arg: u64, endpoint: u64) -> ! {
         pipes: BTreeMap::new(),
         ends: BTreeMap::new(),
         nulls: BTreeMap::new(),
+        ptys: pty::Ptys::default(),
         next_badge: FACTORY_BADGE + 1,
         next_pipe: 1,
     };

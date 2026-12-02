@@ -143,6 +143,12 @@ pub const TTY_GET: u64 = 40;
 pub const TTY_SET: u64 = 41;
 /// `[process group]`: the group that Ctrl-C ends.
 pub const TTY_SET_GROUP: u64 = 42;
+/// → `[process group]` set with [`TTY_SET_GROUP`] (0 for none),
+/// `[mode bits]`. Pseudo-terminals only.
+pub const TTY_GET_GROUP: u64 = 43;
+/// `[rows]`, `[columns]`: the window behind a pseudo-terminal changed
+/// size. On either end.
+pub const TTY_RESIZE: u64 = 44;
 
 // ---- operations on pipes ----
 
@@ -157,6 +163,18 @@ pub const NULL_OPEN: u64 = 62;
 /// On the pipe server's factory capability: → capability: a source of
 /// random bytes.
 pub const RANDOM_OPEN: u64 = 63;
+
+// ---- operations on pseudo-terminals ----
+
+/// On the pipe server's factory capability: → capability: the
+/// controlling end of a new pseudo-terminal (what a terminal emulator
+/// holds). Writing to it types; reading from it gives what the programs
+/// wrote, and the echo.
+pub const PTY_CREATE: u64 = 64;
+/// On a controlling end: → capability: the terminal end, which programs
+/// get as their terminal (a terminal like the console: line editing,
+/// echo, [`TTY_GET`]).
+pub const PTY_TERMINAL: u64 = 65;
 
 // ---- open flags ----
 
