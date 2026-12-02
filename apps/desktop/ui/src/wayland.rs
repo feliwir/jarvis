@@ -314,7 +314,7 @@ pub fn run<A: App + 'static>(app: A) -> Result<(), Error> {
     let mut queue: EventQueue<Window<A>> = connection.new_event_queue();
     let qh = queue.handle();
     connection.display().get_registry(&qh, ());
-    let title = app.title();
+    let mut title = app.title();
     let mut window = Window {
         app,
         compositor: None,
@@ -365,7 +365,7 @@ pub fn run<A: App + 'static>(app: A) -> Result<(), Error> {
     let surface = compositor.create_surface(&qh, ());
     let xdg = wm_base.get_xdg_surface(&surface, &qh, ());
     let toplevel = xdg.get_toplevel(&qh, ());
-    toplevel.set_title(title);
+    toplevel.set_title(title.clone());
     toplevel.set_app_id("jarvis".into());
     surface.commit();
     window.surface = Some(surface);
@@ -385,23 +385,49 @@ pub fn run<A: App + 'static>(app: A) -> Result<(), Error> {
             );
         }
         queue.flush().map_err(|e| Error::Protocol(e.to_string()))?;
-        // Wait for events, at most until the next tick.
+        // Wait for events, at most until the next tick, and for the
+        // application's own files.
+        let mut woken = false;
         if let Some(guard) = queue.prepare_read() {
             let wait = TICK.saturating_sub(last_tick.elapsed());
             let fd = guard.connection_fd();
-            let mut fds = [rustix::event::PollFd::new(
+            let extra = window.app.wake_fds();
+            // SAFETY: the application keeps its files open while it runs.
+            let extra: Vec<_> = extra
+                .iter()
+                .map(|&raw| unsafe { std::os::fd::BorrowedFd::borrow_raw(raw) })
+                .collect();
+            let mut fds = vec![rustix::event::PollFd::new(
                 &fd,
                 rustix::event::PollFlags::IN,
             )];
+            fds.extend(
+                extra
+                    .iter()
+                    .map(|fd| rustix::event::PollFd::new(fd, rustix::event::PollFlags::IN)),
+            );
             let timeout = rustix::event::Timespec::try_from(wait).ok();
             let ready = rustix::event::poll(&mut fds, timeout.as_ref()).unwrap_or(0);
-            if ready > 0 {
+            woken = fds[1..].iter().any(|fd| !fd.revents().is_empty());
+            let window_ready = !fds[0].revents().is_empty();
+            drop(fds);
+            if ready > 0 && window_ready {
                 guard.read().map_err(|e| Error::Protocol(e.to_string()))?;
             }
         }
         queue
             .dispatch_pending(&mut window)
             .map_err(|e| Error::Protocol(e.to_string()))?;
+        if woken && window.app.tick() {
+            window.dirty = true;
+        }
+        let now_title = window.app.title();
+        if now_title != title {
+            if let Some(toplevel) = &window.toplevel {
+                toplevel.set_title(now_title.clone());
+            }
+            title = now_title;
+        }
         if last_tick.elapsed() >= TICK {
             last_tick = Instant::now();
             if window.app.tick() {
@@ -633,6 +659,11 @@ impl<A: App + 'static> Dispatch<wl_keyboard::WlKeyboard, ()> for Window<A> {
                     Event::Key(special)
                 } else if let Some(character) = keys::text(key, window.modifiers) {
                     Event::Text(character.to_string())
+                } else if let Some(character) = keys::chord(key, window.modifiers) {
+                    Event::Chord {
+                        modifiers: window.modifiers,
+                        character,
+                    }
                 } else {
                     return;
                 };

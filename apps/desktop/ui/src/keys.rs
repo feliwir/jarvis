@@ -52,68 +52,88 @@ pub fn key(code: u32) -> Option<Key> {
         107 => Key::End,
         108 => Key::Down,
         109 => Key::PageDown,
+        110 => Key::Insert,
         111 => Key::Delete,
+        59..=68 => Key::Function((code - 58) as u8),
+        87 => Key::Function(11),
+        88 => Key::Function(12),
         _ => return None,
     })
 }
 
+/// Keys that type a character, and what they type with Shift.
+const PLAIN: &[(u32, char, char)] = &[
+    (2, '1', '!'),
+    (3, '2', '@'),
+    (4, '3', '#'),
+    (5, '4', '$'),
+    (6, '5', '%'),
+    (7, '6', '^'),
+    (8, '7', '&'),
+    (9, '8', '*'),
+    (10, '9', '('),
+    (11, '0', ')'),
+    (12, '-', '_'),
+    (13, '=', '+'),
+    (26, '[', '{'),
+    (27, ']', '}'),
+    (39, ';', ':'),
+    (40, '\'', '"'),
+    (41, '`', '~'),
+    (43, '\\', '|'),
+    (51, ',', '<'),
+    (52, '.', '>'),
+    (53, '/', '?'),
+    (57, ' ', ' '),
+];
+/// Letter keys: Shift and Caps Lock make them capitals.
+const LETTERS: &[(u32, char)] = &[
+    (16, 'q'),
+    (17, 'w'),
+    (18, 'e'),
+    (19, 'r'),
+    (20, 't'),
+    (21, 'y'),
+    (22, 'u'),
+    (23, 'i'),
+    (24, 'o'),
+    (25, 'p'),
+    (30, 'a'),
+    (31, 's'),
+    (32, 'd'),
+    (33, 'f'),
+    (34, 'g'),
+    (35, 'h'),
+    (36, 'j'),
+    (37, 'k'),
+    (38, 'l'),
+    (44, 'z'),
+    (45, 'x'),
+    (46, 'c'),
+    (47, 'v'),
+    (48, 'b'),
+    (49, 'n'),
+    (50, 'm'),
+];
+
 /// The character `code` types with `modifiers`, if any.
 pub fn text(code: u32, modifiers: Modifiers) -> Option<char> {
-    const PLAIN: &[(u32, char, char)] = &[
-        (2, '1', '!'),
-        (3, '2', '@'),
-        (4, '3', '#'),
-        (5, '4', '$'),
-        (6, '5', '%'),
-        (7, '6', '^'),
-        (8, '7', '&'),
-        (9, '8', '*'),
-        (10, '9', '('),
-        (11, '0', ')'),
-        (12, '-', '_'),
-        (13, '=', '+'),
-        (26, '[', '{'),
-        (27, ']', '}'),
-        (39, ';', ':'),
-        (40, '\'', '"'),
-        (41, '`', '~'),
-        (43, '\\', '|'),
-        (51, ',', '<'),
-        (52, '.', '>'),
-        (53, '/', '?'),
-        (57, ' ', ' '),
-    ];
-    const LETTERS: &[(u32, char)] = &[
-        (16, 'q'),
-        (17, 'w'),
-        (18, 'e'),
-        (19, 'r'),
-        (20, 't'),
-        (21, 'y'),
-        (22, 'u'),
-        (23, 'i'),
-        (24, 'o'),
-        (25, 'p'),
-        (30, 'a'),
-        (31, 's'),
-        (32, 'd'),
-        (33, 'f'),
-        (34, 'g'),
-        (35, 'h'),
-        (36, 'j'),
-        (37, 'k'),
-        (38, 'l'),
-        (44, 'z'),
-        (45, 'x'),
-        (46, 'c'),
-        (47, 'v'),
-        (48, 'b'),
-        (49, 'n'),
-        (50, 'm'),
-    ];
     if modifiers.control || modifiers.alt || modifiers.logo {
         return None;
     }
+    typed(code, modifiers)
+}
+
+/// The character `code` types with Control, Alt or the logo key held (for
+/// shortcuts and terminals), as if they were not; `None` without them.
+pub fn chord(code: u32, modifiers: Modifiers) -> Option<char> {
+    if !(modifiers.control || modifiers.alt || modifiers.logo) {
+        return None;
+    }
+    typed(code, modifiers)
+}
+
+fn typed(code: u32, modifiers: Modifiers) -> Option<char> {
     if let Some(&(_, letter)) = LETTERS.iter().find(|(c, _)| *c == code) {
         let upper = modifiers.shift != modifiers.caps_lock;
         return Some(if upper {
@@ -148,5 +168,16 @@ mod tests {
         assert_eq!(text(30, modifiers), Some('A'));
         assert_eq!(key(28), Some(Key::Enter));
         assert_eq!(text(28, modifiers), None);
+    }
+
+    #[test]
+    fn chords_and_function_keys() {
+        let mut modifiers = Modifiers::default();
+        assert_eq!(chord(46, modifiers), None);
+        modifiers.update(29, true);
+        assert_eq!(text(46, modifiers), None);
+        assert_eq!(chord(46, modifiers), Some('c'));
+        assert_eq!(key(59), Some(Key::Function(1)));
+        assert_eq!(key(88), Some(Key::Function(12)));
     }
 }

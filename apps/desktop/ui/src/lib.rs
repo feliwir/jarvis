@@ -50,6 +50,12 @@ pub enum Event {
     Key(Key),
     /// Text typed (one or more characters), for the focused widget.
     Text(String),
+    /// A character key pressed with Control, Alt or the logo key held:
+    /// the character it types (with Shift), and the modifiers.
+    Chord {
+        modifiers: keys::Modifiers,
+        character: char,
+    },
 }
 
 /// Keys that are not text.
@@ -68,6 +74,9 @@ pub enum Key {
     Escape,
     PageUp,
     PageDown,
+    Insert,
+    /// F1 to F12.
+    Function(u8),
 }
 
 /// A widget's place in the tree: the child indices from the root.
@@ -129,6 +138,7 @@ pub enum Request {
 pub trait App {
     type Message: 'static;
 
+    /// The window's title; asked again after every change.
     fn title(&self) -> String;
 
     fn update(&mut self, message: Self::Message);
@@ -140,6 +150,12 @@ pub trait App {
     /// whether the view changed.
     fn tick(&mut self) -> bool {
         false
+    }
+
+    /// Files to wait on besides the window: when one is readable,
+    /// `tick` is called at once rather than at the next tick.
+    fn wake_fds(&self) -> Vec<std::os::fd::RawFd> {
+        Vec::new()
     }
 }
 
