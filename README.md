@@ -161,9 +161,10 @@ programs on top.
 | `apps/tests` | `hello`, a test of `std`; `bench`, benchmarks |
 | `fuzz` | Fuzz targets: the capability store (`kcore`) and the ELF parser (`abi`) |
 | `tools/run-x86.sh` | Builds everything and boots it in QEMU via Limine and UEFI |
-| `tools/build-relibc.sh` | Fetches relibc at a pinned commit and builds it for Jarvis |
+| `tools/build-relibc.sh` | Fetches relibc at a pinned commit and builds it for Jarvis, with its C headers (needs `cbindgen`) |
 | `tools/build-coreutils.sh` | Builds the uutils programs listed in `tools/coreutils.txt` |
 | `tools/jarvis-ld.sh` | Links a program against relibc for Jarvis |
+| `tools/jarvis-cc.sh` | A C compiler for Jarvis (clang with relibc's headers, linking statically), to use as `CC` for unmodified C programs: curl and OpenSSL build with it (`--host=x86_64-unknown-redox`, OpenSSL's `linux-x86_64 no-asm`) |
 | `tools/test-tls` | The host side of the TLS check: a test-only certificate and a server QEMU starts per connection |
 | `tools/fetch-model.sh` | Downloads the pinned language models into `disk/models`: Qwen2.5-1.5B-Instruct for the assistant, SmolLM2-135M for quick tests |
 

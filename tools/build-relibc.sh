@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds relibc, the C library, for Jarvis and installs it with the start
-# files into target/sysroot, where the Jarvis linker wrapper finds them.
+# files and C headers into target/sysroot, where the Jarvis linker wrapper
+# and C compiler wrapper (tools/jarvis-cc.sh) find them.
 #
 # relibc is fetched at a pinned commit into target/ports/relibc. The
 # Jarvis port lives in ports/relibc: jarvis.patch changes upstream files,
@@ -24,7 +25,7 @@ spec="$port/x86_64-unknown-jarvis.json"
 
 # Nothing to do if the installed library is newer than everything it is
 # built from: the port, and the Jarvis crates it uses.
-if [ -f "$lib/libc.a" ] && [ -z "$(find "$port" "$root/crates/lib/abi" "$root/crates/lib/proto" \
+if [ -f "$lib/libc.a" ] && [ -f "$sysroot/include/stdio.h" ] && [ -z "$(find "$port" "$root/crates/lib/abi" "$root/crates/lib/proto" \
         "$0" -newer "$lib/libc.a" -type f -print -quit)" ]; then
     exit 0
 fi
@@ -103,4 +104,26 @@ for empty in gcc m pthread dl rt; do
     rm -f "$lib/lib$empty.a"
     ar rcs "$lib/lib$empty.a"
 done
+# The C headers, for C programs (tools/jarvis-cc.sh), made as relibc's
+# Makefile makes them: its fixed headers, openlibm's math headers, and
+# the rest generated from the Rust sources with cbindgen.
+if ! command -v cbindgen >/dev/null; then
+    echo "build-relibc: cbindgen is needed for the C headers: cargo install cbindgen" >&2
+    exit 1
+fi
+include="$sysroot/include"
+rm -rf "$include"
+mkdir -p "$include"
+cp -r include/* "$include"
+cp openlibm/include/*.h openlibm/src/*.h "$include"
+for header in $(find src/header -mindepth 1 -maxdepth 1 -type d -not -name "_*" -not -name math -printf "%f\n"); do
+    [ -f "src/header/$header/cbindgen.toml" ] || continue
+    out="$include/$(echo "$header" | sed 's/_/\//g').h"
+    mkdir -p "$(dirname "$out")"
+    cat "src/header/$header/cbindgen.toml" cbindgen.globdefs.toml |
+        cbindgen "src/header/$header/mod.rs" --config=/dev/stdin --output "$out" 2>/dev/null
+done
+# The compiler brings its own, which work with _Atomic types; relibc's
+# does not.
+rm -f "$include/stdatomic.h"
 echo "relibc for Jarvis installed in $sysroot"
