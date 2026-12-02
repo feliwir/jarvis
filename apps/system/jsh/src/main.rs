@@ -62,6 +62,10 @@ struct Shell {
     exported: std::collections::BTreeSet<String>,
     status: i32,
     positional: Vec<String>,
+    /// Interactive on a terminal: each pipeline runs in a process group
+    /// of its own, in the terminal's foreground, so Ctrl-C ends it and
+    /// not the shell.
+    job_control: bool,
 }
 
 #[derive(Debug)]
@@ -369,6 +373,7 @@ impl Shell {
             exported: Default::default(),
             status: 0,
             positional,
+            job_control: false,
         };
         for (name, value) in std::env::vars() {
             shell.exported.insert(name.clone());
@@ -466,6 +471,15 @@ impl Shell {
             }
         }
         drop(previous);
+        if self.job_control
+            && let Some(first) = children.first()
+        {
+            let group = first.id();
+            for child in &children {
+                job::join(child.id(), group);
+            }
+            job::foreground(group);
+        }
         let mut last_status = status;
         for mut child in children {
             last_status = match child.wait() {
@@ -475,6 +489,10 @@ impl Shell {
                 }),
                 Err(_) => 1,
             };
+        }
+        if self.job_control {
+            // Back at the prompt: Ctrl-C ends nothing.
+            job::foreground(0);
         }
         Some(last_status)
     }
@@ -643,6 +661,44 @@ unsafe extern "C" {
     fn geteuid() -> u32;
 }
 
+/// Process groups and the terminal's foreground, for job control.
+///
+/// On Jarvis a signal from another process always ends its target, so
+/// the shell must never be in the group Ctrl-C ends: the pipeline gets a
+/// group of its own, and at the prompt the terminal has none. Elsewhere
+/// the shell leaves job control alone (it would have to handle SIGTTOU
+/// and the like).
+mod job {
+    #[cfg(target_os = "redox")]
+    unsafe extern "C" {
+        fn setpgid(pid: i32, group: i32) -> i32;
+        fn tcsetpgrp(fd: i32, group: i32) -> i32;
+    }
+
+    /// Moves the child `pid` into process group `group` (its own when the
+    /// two are the same). It may have ended already; that is fine.
+    pub fn join(pid: u32, group: u32) {
+        #[cfg(target_os = "redox")]
+        // SAFETY: plain calls; a child that ended makes them fail.
+        unsafe {
+            setpgid(pid as i32, group as i32);
+        }
+        #[cfg(not(target_os = "redox"))]
+        let _ = (pid, group);
+    }
+
+    /// Makes `group` the terminal's foreground (0: none).
+    pub fn foreground(group: u32) {
+        #[cfg(target_os = "redox")]
+        // SAFETY: a plain call on standard input.
+        unsafe {
+            tcsetpgrp(0, group as i32);
+        }
+        #[cfg(not(target_os = "redox"))]
+        let _ = group;
+    }
+}
+
 fn main() {
     use clap::Parser;
     let cli = cli::Cli::parse();
@@ -679,6 +735,11 @@ fn main() {
 
     let interactive = is_terminal();
     let mut shell = Shell::new(vec!["jsh".into()]);
+    if interactive {
+        shell.job_control = true;
+        // Whoever started the shell may have made it the foreground.
+        job::foreground(0);
+    }
     let stdin = io::stdin();
     let mut line = String::new();
     loop {
