@@ -357,7 +357,7 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
     if checking() {
         check_messages(&mut buffer, image, image_size, checks);
     }
-    let (block_layout, network_device, input_devices) = check_devices(table, checks);
+    let (block_layout, network_device, input_devices, gpu_device) = check_devices(table, checks);
     if checking() {
         check_framebuffer(table, checks);
     }
@@ -380,6 +380,7 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
     }
     start_local(table);
     start_input(table, &mut buffer, &input_devices, checks);
+    start_gpu(table, &mut buffer, gpu_device, checks);
     let terminal = check_terminal(table, &mut buffer, checks);
     let pipes = check_pipes(table, &mut buffer, image, image_size, checks);
     let manager = check_processes(table, &mut buffer, root, pipes, terminal, checks);
@@ -659,7 +660,12 @@ type InputDevices = [Option<VirtioDevice>; 4];
 fn check_devices(
     table: &BootTable,
     checks: &mut Checks,
-) -> (Disks, Option<VirtioDevice>, InputDevices) {
+) -> (
+    Disks,
+    Option<VirtioDevice>,
+    InputDevices,
+    Option<VirtioDevice>,
+) {
     use jarvis_pci::ConfigSpace as _;
     let (devices, _) = initial(table, boot::DEVICES);
     let (io_ports, _) = initial(table, boot::IO_PORTS);
@@ -783,8 +789,20 @@ fn check_devices(
             })
         })();
     }
+    // The screen, where the machine has a virtio GPU.
+    let gpu = virtio
+        .iter()
+        .flatten()
+        .find(|f| f.device == 0x1050)
+        .and_then(|function| {
+            Some(VirtioDevice {
+                layout: virtio_layout(&mut config, function.address)?,
+                isr: virtio_isr(&mut config, function.address)?,
+                line: config.read8(function.address, 0x3c),
+            })
+        });
     let _ = cap_delete(ports);
-    (disks, network, inputs)
+    (disks, network, inputs, gpu)
 }
 
 /// The input device files, once their drivers run, for the display server:
@@ -939,6 +957,55 @@ fn start_input(
             "find a keyboard and a tablet, and start their drivers",
         );
     }
+}
+
+/// The screen's driver, once it runs, for the display server: a
+/// capability handle, `u64::MAX` for none.
+static GPU: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+const GPU_DRIVER: &str = "jarvis-gpu";
+/// Pages the screen's driver may use: the largest frame takes 8100.
+const GPU_BUDGET: u64 = 10240;
+
+/// Starts the screen's driver on the virtio GPU, if the machine has one,
+/// and keeps its capability for the display server. Until that asks for
+/// a frame, the firmware's framebuffer stays on the screen.
+fn start_gpu(
+    table: &BootTable,
+    buffer: &mut MessageBuffer,
+    device: Option<VirtioDevice>,
+    checks: &mut Checks,
+) {
+    let Some(device) = device else {
+        return;
+    };
+    let Some((file, words)) = start_virtio_driver(table, buffer, GPU_DRIVER, GPU_BUDGET, device)
+    else {
+        checks.check(false, "start the screen's driver");
+        return;
+    };
+    let _ = println!(
+        checks.console,
+        "screen: virtio GPU (line {}), would like {}x{}", device.line, words[1], words[2]
+    );
+    GPU.store(file.cap().to_raw(), core::sync::atomic::Ordering::Relaxed);
+    if checking() {
+        let info = buffer.call(file.cap(), [jarvis_proto::gpu::INFO, 0, 0, 0], None, 0);
+        checks.check(
+            info.is_ok_and(|reply| {
+                reply.words[0] == jarvis_proto::gpu::OK && reply.words[1] > 0 && reply.words[2] > 0
+            }),
+            "the screen's driver says what size it would like",
+        );
+    }
+}
+
+/// How many parts of a frame the screen's driver has shown, if it runs.
+fn frames_shown(buffer: &mut MessageBuffer) -> Option<u64> {
+    let gpu = CapId::from_raw(GPU.load(core::sync::atomic::Ordering::Relaxed))?;
+    let reply = buffer
+        .call(gpu, [jarvis_proto::gpu::INFO, 0, 0, 0], None, 0)
+        .ok()?;
+    (reply.words[0] == jarvis_proto::gpu::OK).then_some(reply.words[3])
 }
 
 /// Starts the network server on the network device and waits a little
@@ -2959,6 +3026,16 @@ fn start_desktop(
             .command_line()
             .split(' ')
             .any(|word| word == "desktop-debug");
+    // `resolution=WIDTHxHEIGHT` on the command line: the screen's size,
+    // where its driver can set one.
+    let mut resolution = alloc_path::Long::new("JARVIS_RESOLUTION=");
+    let wanted_resolution = table
+        .command_line()
+        .split(' ')
+        .find_map(|word| word.strip_prefix("resolution="));
+    if let Some(size) = wanted_resolution {
+        resolution.push(size);
+    }
     let mut env: [&str; 14] = [""; 14];
     let mut env_count = 0;
     let wanted = [
@@ -2970,6 +3047,7 @@ fn start_desktop(
         (true, "JARVIS_MEMORY_MB=256"),
         (true, &geometry),
         (true, &input),
+        (wanted_resolution.is_some(), &resolution),
         (screenshot.is_some(), &screenshot_env),
         (screenshot.is_some(), "DESKTOP_SCREENSHOT_AFTER=8"),
         (debug, "DESKTOP_DEBUG=1"),
@@ -2984,6 +3062,18 @@ fn start_desktop(
     let program = root
         .open(buffer, "bin/desktop", READ_ACCESS, 0)
         .map_err(|_| not_found)?;
+    // The framebuffer, and the screen's driver if there is one: the
+    // desktop then uses that.
+    let mut special = [(
+        jarvis_proto::process::SLOT_FRAMEBUFFER,
+        framebuffer,
+        Rights::READ | Rights::WRITE,
+    ); 2];
+    let mut special_count = 1;
+    if let Some(gpu) = CapId::from_raw(GPU.load(core::sync::atomic::Ordering::Relaxed)) {
+        special[1] = (jarvis_proto::process::SLOT_GPU, gpu, Rights::SEND);
+        special_count = 2;
+    }
     let started = manager.spawn_with(
         buffer,
         program,
@@ -2991,11 +3081,7 @@ fn start_desktop(
         &env[..env_count],
         "/",
         &with_net[..with_count],
-        &[(
-            jarvis_proto::process::SLOT_FRAMEBUFFER,
-            framebuffer,
-            Rights::READ | Rights::WRITE,
-        )],
+        &special[..special_count],
     );
     program.close();
     let _ = cap_delete(framebuffer);
@@ -3022,6 +3108,7 @@ fn check_desktop(
         return;
     };
     const SHOT: &str = "/tmp/desktop-check.rgba";
+    let shown_before = frames_shown(buffer);
     let started = start_desktop(
         table,
         buffer,
@@ -3037,6 +3124,18 @@ fn check_desktop(
         ended.is_ok_and(|s| s.how == EXITED && s.value == 0),
         "the desktop ran with a window and ended",
     );
+    // With a virtio GPU, its frames went to the screen through the driver.
+    if let Some(before) = shown_before {
+        let shown = frames_shown(buffer).unwrap_or(0).saturating_sub(before);
+        let _ = println!(
+            checks.console,
+            "desktop: the screen's driver showed {shown} frames"
+        );
+        checks.check(
+            shown > 0,
+            "the desktop showed frames through the screen's driver",
+        );
+    }
     // Count the screenshot's accent-blue pixels and its top bar's black ones.
     let Ok(file) = root.open(buffer, &SHOT[1..], READ_ACCESS, 0) else {
         checks.check(false, "the desktop wrote a screenshot");
