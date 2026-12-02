@@ -176,11 +176,18 @@ pub const PORT_IN: u64 = 24;
 /// width, value.
 pub const PORT_OUT: u64 = 25;
 /// Create the interrupt capability for one line. Arguments: interrupt
-/// control ([`Rights::READ`] and [`Rights::GRANT`]), line. Value: handle with read and grant
+/// control ([`Rights::READ`] and [`Rights::GRANT`]), line, flags
+/// ([`IRQ_LEVEL`]). Value: handle with read and grant
 /// rights. A line may have several interrupt objects (shared PCI lines):
 /// each sees every interrupt on it, and each driver checks whether its
 /// device raised it. They are revoked with the control capability.
 pub const IRQ_CREATE: u64 = 27;
+/// [`IRQ_CREATE`] flag: the line is level-triggered, as PCI devices' are;
+/// without it, edge-triggered, as the legacy ISA devices' (serial, clock).
+/// A level-triggered line shared by several devices stays raised while
+/// any of them wants attention; as an edge-triggered line it would then
+/// never fire again.
+pub const IRQ_LEVEL: u64 = 1;
 /// Create a capability for part of a port range. Arguments: port range
 /// ([`Rights::GRANT`]), first port, number of ports. Value: handle with the
 /// source's rights, revoked with it.

@@ -14,6 +14,10 @@ const SECONDARY_COMMAND: u16 = 0xa0;
 const SECONDARY_DATA: u16 = 0xa1;
 const END_OF_INTERRUPT: u8 = 0x20;
 const READ_IN_SERVICE: u8 = 0x0b;
+/// Edge/level control: a bit per line, set for level-triggered; lines 0-7
+/// at the first port, 8-15 at the second. Firmware may leave PCI lines
+/// edge-triggered.
+const TRIGGER_MODE: u16 = 0x4d0;
 
 const TIMER_COMMAND: u16 = 0x43;
 const TIMER_CHANNEL0: u16 = 0x40;
@@ -69,6 +73,22 @@ pub fn unmask(line: u8) {
         mask &= !(1 << CASCADE_LINE);
     }
     write_mask(mask);
+}
+
+/// Makes `line` level-triggered, as PCI interrupts are: it interrupts for
+/// as long as a device holds it raised (and is unmasked), so a device that
+/// raises it while another sharing it already does is not missed.
+pub fn set_level(line: u8) {
+    // The timer, keyboard, cascade and clock lines must stay edge-triggered.
+    if [0, 1, 2, 8, 13].contains(&line) {
+        return;
+    }
+    let port = TRIGGER_MODE + (line / 8) as u16;
+    // SAFETY: the trigger-mode ports are reserved to this module.
+    unsafe {
+        let mode = inb(port) | 1 << (line % 8);
+        outb(port, mode);
+    }
 }
 
 /// Programs the interval timer to interrupt `hz` times a second and unmasks

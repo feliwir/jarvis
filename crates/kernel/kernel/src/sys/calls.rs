@@ -101,7 +101,7 @@ impl System {
             sc::WAIT => self.wait(tid, pid, args[0], args[1] != 0),
             sc::SET_NAME => self.set_name(pid, args[0], args[1]),
             sc::AUDIT_READ => self.audit_read(tid, pid, args[0], args[1] != 0),
-            sc::IRQ_CREATE => self.irq_create(pid, args[0], args[1]),
+            sc::IRQ_CREATE => self.irq_create(pid, args[0], args[1], args[2]),
             sc::NOTIFICATION_CREATE => self.notification_create(pid),
             sc::SIGNAL => self.signal(pid, args[0]),
             sc::NOTIFICATION_WAIT => self.notification_wait(tid, pid, args[0], args[1]),
@@ -850,12 +850,18 @@ impl System {
 
     // ---- devices ----
 
-    fn irq_create(&mut self, pid: Pid, control: u64, line: u64) -> Result<Flow, SysError> {
+    fn irq_create(&mut self, pid: Pid, control: u64, line: u64, flags: u64) -> Result<Flow, SysError> {
         let cap = self.lookup(pid, control, ObjectKind::IrqControl, Rights::GRANT)?;
         let line = u8::try_from(line)
             .ok()
             .filter(|&line| arch::irq_line_assignable(line))
             .ok_or(SysError::InvalidArgument)?;
+        if flags & !sc::IRQ_LEVEL != 0 {
+            return Err(SysError::InvalidArgument);
+        }
+        if flags & sc::IRQ_LEVEL != 0 {
+            arch::irq_set_level(line);
+        }
         // A line may be shared (PCI devices often are): each of its
         // interrupt objects sees every interrupt on it, and each driver
         // checks whether it was its device's.

@@ -615,10 +615,11 @@ pub fn audit_read(stream: CapId, wait: bool) -> Result<AuditEvent, SysError> {
 // ---- devices ----
 
 /// Creates the capability for one interrupt line.
-pub fn irq_create(control: CapId, line: u8) -> Result<CapId, SysError> {
+pub fn irq_create(control: CapId, line: u8, level: bool) -> Result<CapId, SysError> {
+    let flags = if level { syscall::IRQ_LEVEL } else { 0 };
     call(
         syscall::IRQ_CREATE,
-        [control.to_raw(), line as u64, 0, 0, 0, 0],
+        [control.to_raw(), line as u64, flags, 0, 0, 0],
     )
     .map(|v| handle(v[0]))
 }

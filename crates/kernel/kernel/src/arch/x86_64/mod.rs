@@ -106,6 +106,11 @@ pub fn irq_unmask(line: u8) {
     pic::unmask(line);
 }
 
+/// Makes `line` level-triggered (it starts edge-triggered).
+pub fn irq_set_level(line: u8) {
+    pic::set_level(line);
+}
+
 /// Number of I/O ports.
 pub const PORT_COUNT: u32 = 0x1_0000;
 

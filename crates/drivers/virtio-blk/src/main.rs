@@ -10,8 +10,8 @@
 //! authority. Init then sends one [`CONFIGURE`] call saying where the
 //! device's registers are; only then does the driver serve.
 //!
-//! Requests complete by polling the used ring; the device's interrupt is
-//! not used yet.
+//! Requests complete by polling the used ring; the device is asked not
+//! to interrupt.
 #![no_std]
 #![no_main]
 
@@ -61,6 +61,8 @@ impl Device {
         if queue.size() < 3 {
             return None;
         }
+        // Polled: no interrupts, which would hold a shared line raised.
+        queue.quiet();
         let request_phys = dma_page(authority, REQUEST_PAGE)?;
         let data_phys = dma_page(authority, DATA_PAGE)?;
         transport.ready();

@@ -199,7 +199,7 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
             cap_derive(endpoint, Rights::SEND | Rights::GRANT, CLIENT_BADGE),
             102,
         );
-        let rtc_irq = require(irq_create(irq_control, RTC_LINE), 103);
+        let rtc_irq = require(irq_create(irq_control, RTC_LINE, false), 103);
         let rtc_ports = require(ports_create(io_ports, RTC_PORTS.0, RTC_PORTS.1), 104);
         // Ports the kernel keeps are out of reach even of the full range.
         checks.check(
@@ -802,7 +802,8 @@ fn start_virtio_driver(
     let _ = cap_delete(endpoint);
     started.ok()?;
     let irq = (device.line != 0 && device.line != 0xff)
-        .then(|| irq_create(irq_control, device.line).ok())
+        // PCI interrupts are level-triggered.
+        .then(|| irq_create(irq_control, device.line, true).ok())
         .flatten();
     let (bar, bar_size, layout) = device.layout;
     let length = buffer.put(&device.isr.to_le_bytes()).unwrap_or(0);
@@ -953,7 +954,8 @@ fn start_network(
     require(spawn(image, size, 4096, 0, caps), 242);
     let _ = cap_delete(endpoint);
     let irq = (device.line != 0 && device.line != 0xff)
-        .then(|| jarvis_user::irq_create(irq_control, device.line).ok())
+        // PCI interrupts are level-triggered.
+        .then(|| jarvis_user::irq_create(irq_control, device.line, true).ok())
         .flatten();
     let (bar, bar_size, layout) = device.layout;
     let data = [
@@ -1847,7 +1849,7 @@ fn check_terminal(table: &BootTable, buffer: &mut MessageBuffer, checks: &mut Ch
     let (io_ports, _) = initial(table, boot::IO_PORTS);
     let (irq_control, _) = initial(table, boot::IRQ_CONTROL);
     let ports = require(ports_create(io_ports, SERIAL_PORTS.0, SERIAL_PORTS.1), 143);
-    let irq = require(irq_create(irq_control, SERIAL_LINE), 144);
+    let irq = require(irq_create(irq_control, SERIAL_LINE, false), 144);
     let caps = [
         Some((endpoint, Rights::SEND | Rights::RECV | Rights::GRANT)),
         Some((ports, Rights::READ | Rights::WRITE)),

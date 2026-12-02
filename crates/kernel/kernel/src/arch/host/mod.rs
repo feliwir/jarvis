@@ -128,6 +128,8 @@ pub fn irq_mask(_line: u8) {}
 
 pub fn irq_unmask(_line: u8) {}
 
+pub fn irq_set_level(_line: u8) {}
+
 pub fn port_reserved(port: u16, _width: u8) -> bool {
     port < 0x100
 }

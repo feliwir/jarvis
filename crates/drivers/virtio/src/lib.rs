@@ -34,6 +34,8 @@ const QUEUE_DESC: u64 = 0x20;
 const QUEUE_DRIVER: u64 = 0x28;
 const QUEUE_DEVICE: u64 = 0x30;
 
+/// Available ring flag: do not interrupt when using buffers.
+const AVAIL_NO_INTERRUPT: u16 = 1;
 // Descriptor flags.
 const NEXT: u16 = 1;
 const WRITE: u16 = 2;
@@ -269,6 +271,15 @@ impl Queue {
 
     pub fn size(&self) -> u16 {
         self.size
+    }
+
+    /// Asks the device not to interrupt when it uses buffers, for a driver
+    /// that polls the used ring. Its interrupt line is often shared: a
+    /// raised interrupt nobody clears (by reading the status) would keep
+    /// the line raised for every device on it.
+    pub fn quiet(&self) {
+        // SAFETY: the available ring is mapped; its first field is flags.
+        unsafe { write::<u16>(self.available, AVAIL_NO_INTERRUPT) };
     }
 
     /// Free descriptors.
