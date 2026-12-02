@@ -200,6 +200,18 @@ impl LineDiscipline {
         }
         (count, false)
     }
+
+    /// Puts back what [`read`](Self::read) gave (`bytes`, or the end of
+    /// input with `end`), as if it had not been read: for a reader that
+    /// went away before it got it.
+    pub fn unread(&mut self, bytes: &[u8], end: bool) {
+        if end {
+            self.ready.push_front(Ready::End);
+        }
+        for &byte in bytes.iter().rev() {
+            self.ready.push_front(Ready::Byte(byte));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -309,5 +321,19 @@ mod tests {
         });
         feed(&mut tty, &alloc::vec![b'y'; BACKLOG_MAX + 100]);
         assert!(tty.ready.len() <= BACKLOG_MAX);
+    }
+
+    #[test]
+    fn what_was_read_can_be_put_back() {
+        let mut tty = LineDiscipline::new();
+        feed(&mut tty, b"one\ntwo\n");
+        let mut buffer = [0u8; 16];
+        let (n, end) = tty.read(&mut buffer);
+        assert_eq!(&buffer[..n], b"one\n");
+        tty.unread(&buffer[..n], end);
+        assert_eq!(tty.read(&mut buffer), (4, false));
+        assert_eq!(&buffer[..4], b"one\n");
+        assert_eq!(tty.read(&mut buffer), (4, false));
+        assert_eq!(&buffer[..4], b"two\n");
     }
 }

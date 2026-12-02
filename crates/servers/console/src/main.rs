@@ -183,9 +183,16 @@ impl Terminal {
             let Some(waiting) = self.waiting.pop_front() else {
                 break;
             };
-            let (n, _) = self.tty.read(&mut buffer.data_mut()[..waiting.max]);
-            // The reader may be gone; its input is lost with it.
-            let _ = buffer.reply_to(waiting.reply, [proto::OK, n as u64, 0, 0], None, n);
+            let (n, end) = self.tty.read(&mut buffer.data_mut()[..waiting.max]);
+            if buffer
+                .reply_to(waiting.reply, [proto::OK, n as u64, 0, 0], None, n)
+                .is_err()
+            {
+                // The reader is gone (ended while it waited): what it
+                // would have got goes to the next one.
+                let taken = buffer.data()[..n].to_vec();
+                self.tty.unread(&taken, end);
+            }
         }
         self.watchers.ready(readiness(&self.tty));
     }

@@ -408,8 +408,16 @@ impl Ptys {
             let Some(read) = terminal.waiting_input.pop_front() else {
                 break;
             };
-            let (n, _) = terminal.pty.read_input(&mut buffer.data_mut()[..read.max]);
-            let _ = buffer.reply_to(read.reply, [proto::OK, n as u64, 0, 0], None, n);
+            let (n, end) = terminal.pty.read_input(&mut buffer.data_mut()[..read.max]);
+            if buffer
+                .reply_to(read.reply, [proto::OK, n as u64, 0, 0], None, n)
+                .is_err()
+            {
+                // The reader is gone (Ctrl-C ended it while it waited):
+                // what it would have got goes to the next one.
+                let taken = buffer.data()[..n].to_vec();
+                terminal.pty.unread_input(&taken, end);
+            }
         }
         // Reading made room for more writes.
         if !terminal.waiting_writes.is_empty() && terminal.pty.output_room() > 0 {

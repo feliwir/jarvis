@@ -85,6 +85,12 @@ impl Pty {
         self.discipline.read(buffer)
     }
 
+    /// Puts back what [`read_input`](Self::read_input) gave, for a
+    /// program that went away before it got it.
+    pub fn unread_input(&mut self, bytes: &[u8], end: bool) {
+        self.discipline.unread(bytes, end);
+    }
+
     /// Room for the programs' output.
     pub fn output_room(&self) -> usize {
         OUTPUT_MAX.saturating_sub(self.output.len())
