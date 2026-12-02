@@ -152,14 +152,20 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for Desktop {
                     .extend(callbacks);
                 let damage = pending.damage.take();
                 if let Some(buffer) = pending.buffer.take() {
-                    let image = buffer.as_ref().and_then(read_buffer);
-                    if let Some(buffer) = &buffer {
-                        buffer.release();
-                    }
                     let before = desktop
                         .window_mut(&surface.id())
                         .filter(|w| w.mapped)
                         .map(|w| w.rect());
+                    // The picture the window has, to change only where
+                    // the client says it did.
+                    let kept = desktop
+                        .window_mut(&surface.id())
+                        .and_then(|w| w.image.take())
+                        .zip(damage);
+                    let image = buffer.as_ref().and_then(|b| read_buffer(b, kept));
+                    if let Some(buffer) = &buffer {
+                        buffer.release();
+                    }
                     if let Some(window) = desktop.window_mut(&surface.id()) {
                         window.mapped = image.is_some();
                         window.image = image;
@@ -263,8 +269,10 @@ pub struct BufferData {
     opaque: bool,
 }
 
-/// A buffer's pixels as a picture, if they are where it says.
-fn read_buffer(buffer: &wl_buffer::WlBuffer) -> Option<Image> {
+/// A buffer's pixels as a picture, if they are where it says. With the
+/// picture of the buffer before it (`kept`) and what changed since, only
+/// that part is read, if the two are alike.
+fn read_buffer(buffer: &wl_buffer::WlBuffer, kept: Option<(Image, Rect)>) -> Option<Image> {
     let data = buffer.data::<BufferData>()?;
     let (address, length) = *data.pool.map.lock().unwrap();
     let needed = data.offset + data.stride * data.height as usize;
@@ -275,9 +283,18 @@ fn read_buffer(buffer: &wl_buffer::WlBuffer) -> Option<Image> {
     // they are read, which only spoils the picture.
     let bytes =
         unsafe { std::slice::from_raw_parts(address.add(data.offset), needed - data.offset) };
+    let width = data.width.min(u16::MAX as u32) as u16;
+    let height = data.height.min(u16::MAX as u32) as u16;
+    if let Some((mut image, changed)) = kept
+        && image.size() == gfx::Size::new(width as f64, height as f64)
+        && image.opaque() == data.opaque
+    {
+        image.update_bgra(data.stride, bytes, changed);
+        return Some(image);
+    }
     Some(Image::from_bgra(
-        data.width.min(u16::MAX as u32) as u16,
-        data.height.min(u16::MAX as u32) as u16,
+        width,
+        height,
         data.stride,
         bytes,
         data.opaque,

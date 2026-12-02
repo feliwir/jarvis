@@ -208,6 +208,42 @@ impl Image {
     pub fn size(&self) -> Size {
         Size::new(self.pixmap.width() as f64, self.pixmap.height() as f64)
     }
+
+    /// Whether every pixel is opaque, as [`Self::from_bgra`] was told.
+    pub fn opaque(&self) -> bool {
+        !self.pixmap.may_have_transparency()
+    }
+
+    /// Takes the pixels inside `area` again from `bgra`, a buffer like the
+    /// one the picture was made from (its size, `stride` bytes per line,
+    /// as opaque or not). The rest stays.
+    ///
+    /// In place if nothing else holds the picture; a canvas does from
+    /// drawing it until [`Canvas::forget`] or its next frame.
+    pub fn update_bgra(&mut self, stride: usize, bgra: &[u8], area: Rect) {
+        let (width, height) = (self.pixmap.width() as usize, self.pixmap.height() as usize);
+        let x0 = (area.x0.floor().max(0.0) as usize).min(width);
+        let y0 = (area.y0.floor().max(0.0) as usize).min(height);
+        let x1 = (area.x1.ceil().max(0.0) as usize).min(width);
+        let y1 = (area.y1.ceil().max(0.0) as usize).min(height);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let opaque = self.opaque();
+        let pixels = Arc::make_mut(&mut self.pixmap).data_as_u8_slice_mut();
+        for y in y0..y1 {
+            let Some(from) = bgra.get(y * stride + x0 * 4..y * stride + x1 * 4) else {
+                break;
+            };
+            let to = &mut pixels[(y * width + x0) * 4..(y * width + x1) * 4];
+            to.copy_from_slice(from);
+            if opaque {
+                for pixel in to.as_chunks_mut::<4>().0 {
+                    pixel[3] = 255;
+                }
+            }
+        }
+    }
 }
 
 /// Text laid out, ready to draw.
@@ -283,6 +319,12 @@ impl Canvas {
         } else {
             self.context.reset();
         }
+    }
+
+    /// Drops the frame's drawing, once it is rendered: the canvas no
+    /// longer holds the pictures drawn (see [`Image::update_bgra`]).
+    pub fn forget(&mut self) {
+        self.context.reset();
     }
 
     /// Starts a frame of only `region` of a larger picture: drawing uses
@@ -446,5 +488,26 @@ impl Canvas {
         let target = PixmapMut::new(width, height, self.pixmap.data_as_u8_slice_mut())
             .expect("the pixmap is the frame's size");
         self.context.render(target, &mut self.resources);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A canvas holds a picture from drawing it until told to forget the
+    /// frame, with or without more threads: then it changes in place.
+    #[test]
+    fn a_canvas_lets_go_of_pictures() {
+        for workers in [0, 2] {
+            let picture = Image::from_bgra(2, 2, 8, &[0; 16], true);
+            let mut canvas = Canvas::threaded(2, 2, workers);
+            canvas.begin(2, 2);
+            canvas.image(&picture, Point::ORIGIN);
+            canvas.finish_bgra(&mut [0; 16], 8);
+            assert!(Arc::strong_count(&picture.pixmap) > 1);
+            canvas.forget();
+            assert_eq!(Arc::strong_count(&picture.pixmap), 1, "{workers} workers");
+        }
     }
 }

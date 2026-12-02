@@ -163,3 +163,30 @@ fn frames_go_out_as_bgra() {
     canvas.finish_bgra(&mut wide, 16);
     assert_eq!(wide[..12], expected);
 }
+
+/// Part of a picture is taken again from its buffer; the rest stays.
+#[test]
+fn a_picture_updates_in_part() {
+    let mut buffer = vec![10u8; 4 * 4 * 4];
+    let mut picture = gfx::Image::from_bgra(4, 4, 16, &buffer, false);
+    buffer.fill(200);
+    picture.update_bgra(16, &buffer, Rect::new(1.0, 2.0, 3.0, 3.0));
+    let mut canvas = Canvas::new(4, 4);
+    canvas.begin(4, 4);
+    canvas.image(&picture, Point::ORIGIN);
+    let mut out = vec![0u8; 4 * 4 * 4];
+    canvas.finish_bgra(&mut out, 16);
+    for y in 0..4 {
+        for x in 0..4 {
+            let new = (1..3).contains(&x) && y == 2;
+            assert_eq!(
+                out[(y * 4 + x) * 4],
+                if new { 200 } else { 10 },
+                "at {x},{y}"
+            );
+        }
+    }
+    // Outside the picture: nothing, and no panic.
+    picture.update_bgra(16, &buffer, Rect::new(-5.0, 3.0, 9.0, 40.0));
+    picture.update_bgra(16, &buffer[..8], Rect::new(0.0, 0.0, 4.0, 4.0));
+}
