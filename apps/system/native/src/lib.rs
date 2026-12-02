@@ -8,7 +8,10 @@
 
 pub use jarvis_abi::syscall::{self, MESSAGE_DATA_MAX, SysError};
 pub use jarvis_abi::{AuditEvent, AuditKind, CapId, ObjectId, Rights, TaskId};
-pub use jarvis_proto::process::{SLOT_ASSISTANT, SLOT_AUDIT, SLOT_FRAMEBUFFER, SLOT_SERVE};
+pub use jarvis_proto::gpu;
+pub use jarvis_proto::process::{
+    SLOT_ASSISTANT, SLOT_AUDIT, SLOT_FRAMEBUFFER, SLOT_GPU, SLOT_SERVE,
+};
 
 unsafe extern "C" {
     fn jarvis_slot(slot: u64) -> u64;

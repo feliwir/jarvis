@@ -1,6 +1,6 @@
 [alias]
-build-x86 = "build -p jarvis-kernel -p jarvis-init -p jarvis-fs -p jarvis-console -p jarvis-pipe -p jarvis-procmgr -p jarvis-blk -p jarvis-net -p jarvis-input -p jarvis-local -p jarvis-ext2fs -p jarvis-demo --target x86_64-unknown-none"
-lint-x86  = "clippy -p jarvis-kernel -p jarvis-user -p jarvis-init -p jarvis-fs -p jarvis-console -p jarvis-pipe -p jarvis-procmgr -p jarvis-blk -p jarvis-net -p jarvis-input -p jarvis-local -p jarvis-ext2fs -p jarvis-demo --target x86_64-unknown-none"
+build-x86 = "build -p jarvis-kernel -p jarvis-init -p jarvis-fs -p jarvis-console -p jarvis-pipe -p jarvis-procmgr -p jarvis-blk -p jarvis-net -p jarvis-input -p jarvis-gpu -p jarvis-local -p jarvis-ext2fs -p jarvis-demo --target x86_64-unknown-none"
+lint-x86  = "clippy -p jarvis-kernel -p jarvis-user -p jarvis-init -p jarvis-fs -p jarvis-console -p jarvis-pipe -p jarvis-procmgr -p jarvis-blk -p jarvis-net -p jarvis-input -p jarvis-gpu -p jarvis-local -p jarvis-ext2fs -p jarvis-demo --target x86_64-unknown-none"
 run-x86   = "run -p jarvis-kernel --target x86_64-unknown-none"
 
 [target.x86_64-unknown-none]

@@ -123,6 +123,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "jarvis-gpu"
+version = "0.0.1"
+dependencies = [
+ "jarvis-proto",
+ "jarvis-user",
+ "jarvis-virtio",
+]
+
+[[package]]
 name = "jarvis-init"
 version = "0.0.1"
 dependencies = [

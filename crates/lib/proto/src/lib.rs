@@ -19,3 +19,5 @@ pub mod net;
 pub mod local;
 
 pub mod input;
+
+pub mod gpu;

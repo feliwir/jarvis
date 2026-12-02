@@ -6,7 +6,7 @@ version = "0.0.1"
 description = "The base system"
 dependencies = [
     "init", "fs", "console", "pipe", "procmgr", "net", "local", "ext2fs",
-    "virtio-blk", "virtio-input",
+    "virtio-blk", "virtio-input", "virtio-gpu",
     "jsh", "coreutils", "accounts", "curl",
     "jarvisd", "infer", "jarvis", "skills",
     "demo", "hello", "bench",

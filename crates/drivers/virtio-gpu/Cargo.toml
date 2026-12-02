@@ -1,0 +1,16 @@
+[package]
+name = "jarvis-gpu"
+description = "The virtio GPU driver: the screen as a frame of shared memory, and the pointer's picture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "jarvis-gpu"
+test = false
+bench = false
+
+[dependencies]
+jarvis-user = { path = "../../lib/user", features = ["heap"] }
+jarvis-proto = { path = "../../lib/proto" }
+jarvis-virtio = { path = "../virtio" }
