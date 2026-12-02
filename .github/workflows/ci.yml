@@ -1,10 +1,12 @@
 # Everything the project can check about itself, on every push to main and
 # every pull request:
 #
-#   host  formatting, the host tests of the portable crates and of the
-#         apps, and clippy on the kernel and the system programs
-#   boot  builds the whole system and boots it in QEMU, where init runs
-#         the boot checks (the same as `cargo run-x86 -- checks`)
+#   host  formatting, the host tests of the portable crates, of the apps
+#         and of cook, and clippy on the kernel, the system programs and
+#         cook
+#   boot  builds the whole system (cook builds the image from the
+#         recipes) and boots it in QEMU, where init runs the boot checks
+#         (the same as `cargo run-x86 -- checks`)
 #   fuzz  a short run of each fuzz target
 #   miri  the tests of the kernel's portable logic under Miri, which
 #         checks the unsafe code in them against Rust's aliasing rules
@@ -47,13 +49,15 @@ jobs:
             ~/.cargo/git
             target
             apps/target
-          key: host-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'apps/Cargo.lock') }}
+            tools/cook/target
+          key: host-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'apps/Cargo.lock', 'tools/cook/Cargo.lock') }}
           restore-keys: host-${{ runner.os }}-
       - name: Formatting
         run: |
           cargo fmt --all --check
           (cd apps && cargo fmt --all --check)
           (cd fuzz && cargo fmt --check)
+          (cd tools/cook && cargo fmt --check)
       - name: Host tests of the portable crates
         run: cargo test
       - name: The kernel under random system calls, on the host
@@ -62,17 +66,28 @@ jobs:
         run: cd apps && cargo test --target x86_64-unknown-linux-gnu
       - name: Clippy on the kernel and the system programs
         run: cargo lint-x86 -- -D warnings
+      - name: Tests and clippy of cook
+        run: |
+          cd tools/cook
+          cargo test
+          cargo clippy --all-targets -- -D warnings
 
   boot:
     name: Boot checks in QEMU
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    env:
+      CBINDGEN_VERSION: 0.29.4
     steps:
       - uses: actions/checkout@v7
       - name: Install QEMU and the UEFI firmware
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends qemu-system-x86 ovmf
+      - name: Install what C builds need
+        # cook's templates build C programs (curl, OpenSSL, zlib) with
+        # clang, CMake and perl.
+        run: sudo apt-get install --yes --no-install-recommends clang cmake perl
       - name: Let the runner use KVM
         # Without it QEMU emulates the CPU, which works but takes far
         # longer.
@@ -91,17 +106,26 @@ jobs:
       - name: Fetch the language models
         # Checked against their SHA-256; a no-op when the cache had them.
         run: tools/fetch-model.sh
-      - name: Cache dependencies and the ports
-        # relibc and coreutils are cloned and built inside target/ports.
+      - name: Cache dependencies, the ports and cook's builds
+        # relibc is built in target/ports; cook keeps its downloads and
+        # builds in target/cook.
         uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
+            ~/.cargo/bin/cbindgen
             target
             apps/target
-          key: boot-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'apps/Cargo.lock', 'tools/**', 'ports/**') }}
+            tools/cook/target
+          key: boot-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'apps/Cargo.lock', 'tools/**', 'ports/**', 'recipes/**', 'images/**') }}
           restore-keys: boot-${{ runner.os }}-
+      - name: Install cbindgen
+        # relibc's C headers are generated with it.
+        run: |
+          if ! cbindgen --version 2>/dev/null | grep -qF "$CBINDGEN_VERSION"; then
+            cargo install cbindgen --locked --version "$CBINDGEN_VERSION"
+          fi
       - name: Build everything and run the boot checks
         # The disks are kept out of target/, which is cached.
         run: |
