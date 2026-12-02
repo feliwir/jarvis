@@ -16,7 +16,8 @@
 #   OVMF_CODE   UEFI firmware image
 #   QEMU_ARGS   extra arguments appended to the QEMU command line
 #   JARVIS_KVM  0 to emulate the CPU even where KVM is available
-#   JARVIS_MEMORY  guest memory (default 8G)
+#   JARVIS_MEMORY  guest memory (default 12G: the assistant with Qwen3-4B
+#               needs about 6)
 #   JARVIS_CPUS  processors (default: the host's, at most 16, the kernel's
 #               limit; 2 without KVM)
 #   JARVIS_DISK_SIZE  size of a newly made data disk (default 8G, sparse)
@@ -206,7 +207,7 @@ if [ -n "${JARVIS_DISPLAY:-}" ]; then display=(-display "$JARVIS_DISPLAY"); fi
 
 echo "run-x86: booting; the checks take a little while before the shell appears" >&2
 "$qemu" \
-    -machine q35 "${accel[@]}" -smp "$cpus" -m "${JARVIS_MEMORY:-8G}" \
+    -machine q35 "${accel[@]}" -smp "$cpus" -m "${JARVIS_MEMORY:-12G}" \
     -drive if=pflash,format=raw,readonly=on,file="$ovmf" \
     -drive format=raw,file=fat:rw:"$esp" \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \

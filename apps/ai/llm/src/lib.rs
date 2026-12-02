@@ -1,6 +1,6 @@
 //! Local language models: a quantised GGUF model of the Llama family
-//! (SmolLM2, Llama, Mistral, ...) or of Qwen2 (Qwen2, Qwen2.5), loaded
-//! with candle, talked to in the ChatML format.
+//! (SmolLM2, Llama, Mistral, ...), of Qwen2 (Qwen2, Qwen2.5) or of Qwen3,
+//! loaded with candle, talked to in the ChatML format.
 //!
 //! A [`Conversation`] keeps its own copy of the model's cache of processed
 //! tokens (the weights themselves are shared), so continuing it only costs
@@ -13,12 +13,68 @@ use candle_core::{Device, Tensor};
 use candle_transformers::generation::LogitsProcessor;
 use candle_transformers::models::quantized_llama;
 
+mod embedding;
 mod qwen2;
+mod qwen3;
 use qwen2 as quantized_qwen2;
+use qwen3 as quantized_qwen3;
 use tokenizers::Tokenizer;
 
-pub const DEFAULT_MODEL: &str = "/mnt/data/models/qwen2.5-1.5b-instruct-q4_k_m.gguf";
-pub const DEFAULT_TOKENIZER: &str = "/mnt/data/models/qwen2.5-1.5b-instruct-tokenizer.json";
+/// Where the models are: on the data disk (tools/fetch-model.sh).
+pub const MODELS: &str = "/mnt/data/models";
+
+/// A model the assistant knows by name, and its files in [`MODELS`].
+pub struct Known {
+    pub name: &'static str,
+    pub model: &'static str,
+    pub tokenizer: &'static str,
+}
+
+/// The assistant's models, the one it prefers first.
+pub const KNOWN: &[Known] = &[
+    // Qwen3-4B-Instruct-2507: answers without thinking first; follows
+    // instructions and calls tools more reliably. About 2.5 GB.
+    Known {
+        name: "qwen3-4b",
+        model: "qwen3-4b-instruct-2507-q4_k_m.gguf",
+        tokenizer: "qwen3-4b-instruct-2507-tokenizer.json",
+    },
+    // Qwen2.5-1.5B-Instruct: about twice as fast, 1.1 GB.
+    Known {
+        name: "qwen2.5-1.5b",
+        model: "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+        tokenizer: "qwen2.5-1.5b-instruct-tokenizer.json",
+    },
+];
+
+impl Known {
+    /// The paths of its model and tokenizer in `dir`.
+    pub fn paths(&self, dir: &str) -> (String, String) {
+        (
+            format!("{dir}/{}", self.model),
+            format!("{dir}/{}", self.tokenizer),
+        )
+    }
+
+    /// The model called `name`, or else the first whose files are in
+    /// `dir`.
+    pub fn choose(dir: &str, name: Option<&str>) -> Result<&'static Known, String> {
+        match name {
+            Some(name) => KNOWN.iter().find(|k| k.name == name).ok_or_else(|| {
+                let names: Vec<_> = KNOWN.iter().map(|k| k.name).collect();
+                format!("no model called {name} (known: {})", names.join(", "))
+            }),
+            None => KNOWN
+                .iter()
+                .find(|k| {
+                    let (model, tokenizer) = k.paths(dir);
+                    std::path::Path::new(&model).exists()
+                        && std::path::Path::new(&tokenizer).exists()
+                })
+                .ok_or_else(|| format!("no model in {dir}; tools/fetch-model.sh fetches them")),
+        }
+    }
+}
 /// The end of a turn in ChatML.
 const END_OF_TURN: &str = "<|im_end|>";
 /// Threads the numeric kernels use at most, unless `RAYON_NUM_THREADS`
@@ -51,6 +107,7 @@ pub fn configure_threads() {
 enum Weights {
     Llama(quantized_llama::ModelWeights),
     Qwen2(quantized_qwen2::ModelWeights),
+    Qwen3(quantized_qwen3::ModelWeights),
 }
 
 impl Weights {
@@ -58,6 +115,7 @@ impl Weights {
         match self {
             Self::Llama(weights) => weights.forward(input, position),
             Self::Qwen2(weights) => weights.forward(input, position),
+            Self::Qwen3(weights) => weights.forward(input, position),
         }
     }
 }
@@ -146,6 +204,8 @@ impl Model {
         let weights = match architecture.as_str() {
             "qwen2" => quantized_qwen2::ModelWeights::from_gguf(content, &mut file, &device)
                 .map(Weights::Qwen2),
+            "qwen3" => quantized_qwen3::ModelWeights::from_gguf(content, &mut file, &device)
+                .map(Weights::Qwen3),
             "llama" => quantized_llama::ModelWeights::from_gguf(content, &mut file, &device)
                 .map(Weights::Llama),
             other => {
@@ -229,15 +289,16 @@ impl Model {
     /// returns the logits after the last one. All at once, which is many
     /// times faster than one by one; for Llama models only into an empty
     /// cache, as candle's handles several new tokens only when nothing
-    /// came before (our copy of the Qwen2 model does).
+    /// came before (our copies of the Qwen models do).
     fn process(&self, conversation: &mut Conversation) -> Result<Tensor, String> {
         let start = conversation.processed;
         let new = &conversation.tokens[start..];
         if new.is_empty() {
             return Err("nothing to process".into());
         }
-        let qwen2 = self.batch && matches!(conversation.weights, Weights::Qwen2(_));
-        let logits = if qwen2 {
+        let qwen =
+            self.batch && matches!(conversation.weights, Weights::Qwen2(_) | Weights::Qwen3(_));
+        let logits = if qwen {
             // In chunks: attention takes memory for every new token times
             // every token so far, so a long tool answer at once would need
             // too much (a gigabyte for a few thousand tokens).
@@ -357,12 +418,18 @@ mod tests {
     #[test]
     #[ignore]
     fn batched_follow_up_matches_one_by_one() {
-        let models = concat!(env!("CARGO_MANIFEST_DIR"), "/../../disk/models");
-        let mut model = Model::load(
-            &format!("{models}/qwen2.5-1.5b-instruct-q4_k_m.gguf"),
-            &format!("{models}/qwen2.5-1.5b-instruct-tokenizer.json"),
-        )
-        .expect("model");
+        let models = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../disk/models");
+        for known in KNOWN {
+            let (model, tokenizer) = known.paths(models);
+            if !std::path::Path::new(&model).exists() {
+                eprintln!("{}: not in {models}, skipped", known.name);
+                continue;
+            }
+            batched_follow_up(Model::load(&model, &tokenizer).expect("model"));
+        }
+    }
+
+    fn batched_follow_up(mut model: Model) {
         let sampling = Sampling {
             max_tokens: 40,
             ..Sampling::default()

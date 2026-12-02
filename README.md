@@ -171,7 +171,7 @@ programs on top.
 | `tools/jarvis-ld.sh` | Links a program against relibc for Jarvis |
 | `tools/jarvis-cc.sh` | A C compiler for Jarvis (clang with relibc's headers, linking statically): cook's C templates use it, and it works as `CC` for any C program (`--host=x86_64-unknown-redox`) |
 | `tools/test-tls` | The host side of the TLS check: a test-only certificate and a server QEMU starts per connection |
-| `tools/fetch-model.sh` | Downloads the pinned language models into `disk/models`: Qwen2.5-1.5B-Instruct for the assistant, SmolLM2-135M for quick tests |
+| `tools/fetch-model.sh` | Downloads the pinned language models into `disk/models`: Qwen3-4B-Instruct-2507 and Qwen2.5-1.5B-Instruct for the assistant, SmolLM2-135M for quick tests |
 
 The libraries without hardware or system-call dependencies (`abi`, `kcore`,
 `ipc`, `tmpfs`, `tty`, `proto`) are tested on the host, and so is the
@@ -260,7 +260,7 @@ sudo apt install qemu-system-x86 ovmf
 Where this user may use `/dev/kvm`, QEMU runs with hardware
 virtualisation and the host's CPU (set `JARVIS_KVM=0` to emulate instead),
 with as many processors as the host has, up to 16 (`JARVIS_CPUS`; 2 when
-emulating); the machine gets 8 GiB (`JARVIS_MEMORY`).
+emulating); the machine gets 12 GiB (`JARVIS_MEMORY`).
 
 The machine has two virtio disks in `target/`. `disk-x86.img` holds an
 ext2 file system labelled `data`, 8 GiB and sparse, made once from the
@@ -332,10 +332,13 @@ capabilities it needs, and verifies the outcome:
   other checks, starts and registers the two skills, and checks that the
   daemon offers their tools and answers a question (which it does by
   calling `list_programs`). The interactive shell can then ask it.
-- If the model is on the data disk (`tools/fetch-model.sh`, then delete
-  `target/disk-x86.img` so it is made again), **infer** answers a short
-  prompt with SmolLM2-135M, a small quantised model, on the CPU through
-  candle; the assistant uses Qwen2.5-1.5B-Instruct.
+- If the model is on the data disk (`tools/fetch-model.sh`; the next run
+  copies it there), **infer** answers a short prompt with SmolLM2-135M, a
+  small quantised model, on the CPU through candle. The assistant uses
+  Qwen3-4B-Instruct-2507, or Qwen2.5-1.5B-Instruct (about twice as fast)
+  if it is the only one there or `model=qwen2.5-1.5b` is on the kernel
+  command line (`cargo run-x86 -- shell model=qwen2.5-1.5b`); `infer
+  --model NAME` takes the same names.
 - **jsh** runs a script of coreutils commands with pipes, redirections,
   `/dev/null` and `$?`, and its output must match exactly.
 - **Desktop.** The framebuffer is drawn on, uncached and write-combining;
@@ -410,7 +413,7 @@ editing itself is tested on the host.
   every exec reads the whole program file into memory first.
 - No C headers yet: C programs cannot be compiled for Jarvis until relibc's
   headers are generated (they need `cbindgen`).
-- The assistant's answers are only as good as the model. Qwen2.5-1.5B
+- The assistant's answers are only as good as the model. Qwen3-4B
   answers from the facts it is given; it still decodes greedily, without a
   penalty for repeating itself.
 - Users work as on Unix, with limits. Files have owners and permission

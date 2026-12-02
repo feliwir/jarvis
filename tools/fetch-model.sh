@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Downloads the language models into disk/models, where the data disk is
-# made from: Qwen2.5-1.5B-Instruct, quantised to 4 bits (about 1.1 GB),
-# the assistant's model, and SmolLM2-135M-Instruct (about 145 MB), a small
-# one for quick tests; each with its tokenizer. All are pinned to a
-# revision and checked against a SHA-256.
+# made from, each quantised to 4 bits and with its tokenizer: the
+# assistant's, Qwen3-4B-Instruct-2507 (about 2.5 GB; unsloth's GGUF, as
+# Qwen publishes none of this version) and Qwen2.5-1.5B-Instruct (about
+# 1.1 GB, faster; `model=qwen2.5-1.5b` on the kernel command line picks
+# it), and SmolLM2-135M-Instruct (8 bits, about 145 MB), a small one for
+# quick tests. All are pinned to a revision and checked against a SHA-256.
 #
-# The data disk is made from disk/ only when it does not exist yet; after
-# fetching, delete target/disk-x86.img to have the model on it.
+# The next `cargo run-x86` copies new files from disk/ onto the data disk
+# (when no other machine has it open).
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -24,6 +26,12 @@ fetch() {
     mv "$models/$file.partial" "$models/$file"
 }
 
+fetch https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/a06e946bb6b655725eafa393f4a9745d460374c9/Qwen3-4B-Instruct-2507-Q4_K_M.gguf \
+    qwen3-4b-instruct-2507-q4_k_m.gguf \
+    3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597
+fetch https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507/resolve/cdbee75f17c01a7cc42f958dc650907174af0554/tokenizer.json \
+    qwen3-4b-instruct-2507-tokenizer.json \
+    aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4
 fetch https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/91cad51170dc346986eccefdc2dd33a9da36ead9/qwen2.5-1.5b-instruct-q4_k_m.gguf \
     qwen2.5-1.5b-instruct-q4_k_m.gguf \
     6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e

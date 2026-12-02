@@ -410,7 +410,21 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
     index_manuals(&mut buffer, manager, root, pipes, checks);
     // The assistant reads the audit stream from now on, so it starts
     // after the checks that read it themselves.
-    let assistant = start_assistant(&mut buffer, manager, root, pipes, terminal, audit, checks);
+    // `model=NAME` on the command line picks the assistant's model.
+    let model = table
+        .command_line()
+        .split(' ')
+        .find_map(|word| word.strip_prefix("model="));
+    let assistant = start_assistant(
+        &mut buffer,
+        manager,
+        root,
+        pipes,
+        terminal,
+        audit,
+        model,
+        checks,
+    );
     if checking() {
         check_desktop(
             table,
@@ -2195,10 +2209,14 @@ fn checking() -> bool {
 /// tokenizer.
 const SMALL_MODEL: &str = "mnt/data/models/smollm2-135m-instruct-q8_0.gguf";
 const SMALL_TOKENIZER: &str = "/mnt/data/models/smollm2-135m-instruct-tokenizer.json";
-/// The assistant's model (the `llm` library's default).
 /// [`SMALL_MODEL`] as an absolute path, for programs.
 const SMALL_MODEL_PATH: &str = "/mnt/data/models/smollm2-135m-instruct-q8_0.gguf";
-const ASSISTANT_MODEL: &str = "mnt/data/models/qwen2.5-1.5b-instruct-q4_k_m.gguf";
+/// The assistant's models (the `llm` library's `KNOWN`): it is started
+/// if one of them is on the data disk.
+const ASSISTANT_MODELS: [&str; 2] = [
+    "mnt/data/models/qwen3-4b-instruct-2507-q4_k_m.gguf",
+    "mnt/data/models/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+];
 
 /// If the model is on the data disk, has it answer a short prompt: the
 /// program must print something and exit with 0. Its memory grows from the
@@ -2263,6 +2281,7 @@ fn check_inference(
 /// Starts the AI daemon if the model is on the data disk, and checks that
 /// it answers through the `jarvis` command. Returns the capability for
 /// asking it.
+#[allow(clippy::too_many_arguments)]
 fn start_assistant(
     buffer: &mut MessageBuffer,
     manager: jarvis_user::process::Manager,
@@ -2270,11 +2289,15 @@ fn start_assistant(
     pipes: File,
     terminal: File,
     audit: CapId,
+    model: Option<&str>,
     checks: &mut Checks,
 ) -> Option<CapId> {
     use jarvis_user::file::READ_ACCESS;
     use jarvis_user::process::{SLOT_AUDIT, SLOT_PIPES, SLOT_ROOT, SLOT_SERVE};
-    if root.stat_path(buffer, ASSISTANT_MODEL).is_err() {
+    if ASSISTANT_MODELS
+        .iter()
+        .all(|path| root.stat_path(buffer, path).is_err())
+    {
         let _ = println!(
             checks.console,
             "assistant: no model on the data disk, not started"
@@ -2296,7 +2319,11 @@ fn start_assistant(
         (SLOT_SERVE, endpoint, Rights::RECV),
         (SLOT_AUDIT, audit, Rights::OBSERVE),
     ];
-    let started = manager.spawn_with(buffer, program, &["jarvisd"], &[], "/", &files, &special);
+    let arguments: &[&str] = match model {
+        Some(name) => &["jarvisd", "--model", name],
+        None => &["jarvisd"],
+    };
+    let started = manager.spawn_with(buffer, program, arguments, &[], "/", &files, &special);
     program.close();
     // The capability that registers skills; init keeps it.
     let registry = require(

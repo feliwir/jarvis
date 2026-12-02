@@ -12,11 +12,12 @@ use clap::Parser;
 #[derive(Parser, Debug)]
 #[command(name = "infer", version)]
 pub struct Cli {
-    /// The model, a GGUF file (default: the assistant's, on the data
-    /// disk).
-    #[arg(long, value_name = "PATH")]
+    /// The model: the name of one the assistant knows (qwen3-4b,
+    /// qwen2.5-1.5b), or a GGUF file (then with --tokenizer). Default: the
+    /// assistant's first one on the data disk.
+    #[arg(long, value_name = "NAME|PATH")]
     pub model: Option<String>,
-    /// The model's tokenizer.json (default: the assistant model's).
+    /// The model's tokenizer.json (default: the named model's).
     #[arg(long, value_name = "PATH")]
     pub tokenizer: Option<String>,
     /// The instructions before the prompt.

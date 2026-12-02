@@ -45,9 +45,12 @@ const MESSAGE_BUFFER: u64 = 0x0000_0020_0000_0000;
 const SCRATCH: u64 = 0x0000_0040_0000_0000;
 /// Frames each process gets.
 const CHILD_BUDGET: u64 = 16384;
-/// Most pages one `GROW` gives, and in all to one process: 4 GiB.
+/// Most pages one `GROW` gives (1 GiB), and in all to one process: 12
+/// GiB, the machine's usual memory. The assistant with Qwen3-4B needs
+/// about 6: candle keeps its weights twice, as read and rearranged for
+/// faster AVX2 code.
 const MAX_GROW: u64 = 262_144;
-const MAX_GROWN: u64 = 1 << 20;
+const MAX_GROWN: u64 = 3 << 20;
 /// Unix signal numbers the manager reports.
 const SIGKILL: u64 = 9;
 const SIGSEGV: u64 = 11;

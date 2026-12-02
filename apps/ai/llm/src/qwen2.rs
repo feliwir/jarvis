@@ -3,7 +3,8 @@
 // model, with its cache, can be cloned: one copy per conversation. The
 // changes: the paths to candle, `#[derive(Clone)]` on `ModelWeights`, and
 // an attention mask that allows several new tokens after cached ones
-// (`ModelWeights::mask`).
+// (`ModelWeights::mask`); the token embeddings stay quantised
+// (crate::embedding).
 
 // Qwen2 model implementation with quantization support.
 //
@@ -24,7 +25,9 @@ use candle_core::{
     DType, Device, IndexOp, Result, Tensor,
     quantized::{QMatMul, gguf_file},
 };
-use candle_nn::{Embedding, Module};
+use candle_nn::Module;
+
+use crate::embedding::QuantizedEmbedding;
 use candle_transformers::{quantized_nn::RmsNorm, utils::repeat_kv};
 use std::collections::HashMap;
 
@@ -156,7 +159,7 @@ impl LayerWeights {
 
 #[derive(Clone)]
 pub struct ModelWeights {
-    tok_embeddings: Embedding,
+    tok_embeddings: QuantizedEmbedding,
     layers: Vec<LayerWeights>,
     norm: RmsNorm,
     output: QMatMul,
@@ -210,8 +213,7 @@ impl ModelWeights {
 
         let neg_inf = Tensor::new(f32::NEG_INFINITY, device)?;
 
-        let tok_embeddings = ct.tensor(reader, "token_embd.weight", device)?;
-        let tok_embeddings = tok_embeddings.dequantize(device)?;
+        let tok_embeddings = std::sync::Arc::new(ct.tensor(reader, "token_embd.weight", device)?);
         let norm = RmsNorm::from_qtensor(
             ct.tensor(reader, "output_norm.weight", device)?,
             rms_norm_eps,
@@ -220,7 +222,7 @@ impl ModelWeights {
             Ok(v) => QMatMul::from_qtensor(v)?,
             _ => {
                 // use tie_word_embeddings
-                QMatMul::from_qtensor(ct.tensor(reader, "token_embd.weight", device)?)?
+                QMatMul::from_arc(tok_embeddings.clone())?
             }
         };
 
@@ -291,7 +293,7 @@ impl ModelWeights {
         let span_output = tracing::span!(tracing::Level::TRACE, "output");
 
         Ok(Self {
-            tok_embeddings: Embedding::new(tok_embeddings, embedding_length),
+            tok_embeddings: QuantizedEmbedding::new(tok_embeddings, device)?,
             layers,
             norm,
             output,

@@ -119,6 +119,8 @@ struct Daemon {
     conversations: HashMap<u64, Conversation>,
     /// Where the time of the last answer went, for `--status`.
     last_timing: String,
+    /// The model's file, or why there is none.
+    model_file: String,
 }
 
 /// What the loading thread hands over: the model, and the instructions
@@ -127,10 +129,12 @@ type Loaded = Result<(Model, Option<(String, Conversation)>), String>;
 
 /// Loads the model, then processes the instructions (several seconds), so
 /// the first question does not wait for that.
-fn load(prompt: &Mutex<String>) -> Loaded {
-    let model = Model::load(llm::DEFAULT_MODEL, llm::DEFAULT_TOKENIZER).inspect_err(|message| {
-        eprintln!("jarvisd: {message}");
-    })?;
+fn load(files: Result<(String, String), String>, prompt: &Mutex<String>) -> Loaded {
+    let model = files
+        .and_then(|(model, tokenizer)| Model::load(&model, &tokenizer))
+        .inspect_err(|message| {
+            eprintln!("jarvisd: {message}");
+        })?;
     let prompt = prompt.lock().unwrap().clone();
     let base = (!prompt.is_empty())
         .then(|| model.start(&prompt).ok().map(|base| (prompt, base)))
@@ -462,7 +466,7 @@ impl Daemon {
         };
         let mut text = format!(
             "Model: {}{state}\nConversations remembered: {}\n{}\nTools:\n- kernel_audit_summary (built in)\n",
-            llm::DEFAULT_MODEL,
+            self.model_file,
             self.conversations.len(),
             audit_summary(&self.observations)
         );
@@ -491,9 +495,22 @@ fn main() {
     let watched = observations.clone();
     std::thread::spawn(move || watch_audit(stream, watched));
 
+    // `--model NAME` picks one of the known models; otherwise the first
+    // on the data disk.
+    let arguments: Vec<String> = std::env::args().collect();
+    let name = arguments
+        .iter()
+        .position(|a| a == "--model")
+        .and_then(|i| arguments.get(i + 1));
+    let files = llm::Known::choose(llm::MODELS, name.map(String::as_str))
+        .map(|known| known.paths(llm::MODELS));
+    let model_file = match &files {
+        Ok((model, _)) => model.clone(),
+        Err(message) => message.clone(),
+    };
     let prompt = Arc::new(Mutex::new(String::new()));
     let for_loading = prompt.clone();
-    let loading = std::thread::spawn(move || load(&for_loading));
+    let loading = std::thread::spawn(move || load(files, &for_loading));
     let mut daemon = Daemon {
         model: None,
         loading: Some(loading),
@@ -513,6 +530,7 @@ fn main() {
         base: None,
         conversations: HashMap::new(),
         last_timing: String::new(),
+        model_file,
     };
     *daemon.prompt.lock().unwrap() = daemon.system_prompt();
 

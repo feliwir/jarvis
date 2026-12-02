@@ -14,10 +14,25 @@ const SYSTEM: &str = "You are a helpful assistant inside the Jarvis operating sy
 
 fn run() -> Result<(), String> {
     let cli = <cli::Cli as clap::Parser>::parse();
-    let model_path = cli.model.unwrap_or_else(|| llm::DEFAULT_MODEL.into());
-    let tokenizer_path = cli
-        .tokenizer
-        .unwrap_or_else(|| llm::DEFAULT_TOKENIZER.into());
+    // A known model's name, a GGUF file, or the assistant's first model on
+    // the data disk.
+    let known = match &cli.model {
+        Some(model) if model.ends_with(".gguf") => None,
+        name => Some(llm::Known::choose(llm::MODELS, name.as_deref())?),
+    };
+    let (model_path, tokenizer_path) = match (known, cli.model) {
+        (Some(known), _) => {
+            let (model, tokenizer) = known.paths(llm::MODELS);
+            (model, cli.tokenizer.unwrap_or(tokenizer))
+        }
+        (None, Some(model)) => {
+            let tokenizer = cli
+                .tokenizer
+                .ok_or("a model file needs --tokenizer with its tokenizer.json")?;
+            (model, tokenizer)
+        }
+        (None, None) => unreachable!("no model means a known one"),
+    };
     let system = cli.system.unwrap_or_else(|| SYSTEM.into());
     let mut sampling = Sampling::default();
     if let Some(tokens) = cli.tokens {
