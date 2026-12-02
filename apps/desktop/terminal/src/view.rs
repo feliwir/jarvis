@@ -114,8 +114,11 @@ fn look(colors: &Colors, cell: &alacritty_terminal::term::cell::Cell) -> Look {
     } else {
         (fg, bg)
     };
+    // A tab leaves `\t` in the cell it starts at (so that copying keeps
+    // it); like other control characters, it shows as blank.
     let hidden = flags.contains(Flags::HIDDEN)
-        || flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
+        || flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+        || cell.c.is_control();
     Look {
         character: if hidden { ' ' } else { cell.c },
         fg,

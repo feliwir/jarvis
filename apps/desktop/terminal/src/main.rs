@@ -119,7 +119,7 @@ mod tests {
             rows: 10,
             columns: 40,
         };
-        let script = r"printf 'hello \033[1;31mred\033[0m \033[42mgreen\033[0m\n'; printf 'äöü 漢字 ok\n'; printf '\033]2;Named\007'";
+        let script = r"printf 'hello \033[1;31mred\033[0m \033[42mgreen\033[0m\n'; printf 'äöü 漢字 ok\n'; printf 'a\tb\n'; printf '\033]2;Named\007'";
         let mut session = Session::open("/bin/sh", &["-c".into(), script.into()], size).unwrap();
         session.resize(size);
         let app = Terminal {
@@ -138,7 +138,7 @@ mod tests {
         let lines: Vec<String> = {
             let session = app.session.borrow();
             let grid = session.term.grid();
-            (0..2)
+            (0..3)
                 .map(|line| {
                     let row = &grid[alacritty_terminal::index::Line(line)];
                     (0..grid.columns())
@@ -150,6 +150,11 @@ mod tests {
         assert!(lines[0].starts_with("hello red green"), "{lines:?}");
         assert!(lines[1].starts_with("äöü 漢"), "{lines:?}");
         assert_eq!(app.title(), "Named");
+        // A tab's cell keeps `\t`, which is drawn blank (no glyph box).
+        let tab = app.session.borrow().term.grid()[alacritty_terminal::index::Line(2)]
+            [alacritty_terminal::index::Column(1)]
+        .c;
+        assert_eq!(tab, '\t');
 
         let (width, height) = (420.0, 260.0);
         let mut fonts = Fonts::new();
