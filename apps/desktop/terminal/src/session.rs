@@ -67,7 +67,12 @@ pub struct Session {
     parser: Processor,
     events: Events,
     controller: File,
-    child: Child,
+    /// The pty's terminal end, and the program to start on it, until it
+    /// starts.
+    terminal: Option<OwnedFd>,
+    program: Option<(String, Vec<String>)>,
+    /// The program, once started (never, if it could not be).
+    child: Option<Child>,
     /// The title the program set (OSC 0 or 2), if any.
     pub title: Option<String>,
     pub size: GridSize,
@@ -78,50 +83,12 @@ pub struct Session {
 }
 
 impl Session {
-    /// Starts `program` with `arguments` on a new pseudo-terminal of
-    /// `size`.
-    pub fn start(program: &str, arguments: &[String], size: GridSize) -> io::Result<Self> {
+    /// A new pseudo-terminal of `size` for `program` with `arguments`.
+    /// The program starts at the first [`resize`](Self::resize), once
+    /// the window has said how large the grid is: it has no other way
+    /// to learn of a later size.
+    pub fn open(program: &str, arguments: &[String], size: GridSize) -> io::Result<Self> {
         let (controller, terminal) = open_pty(size)?;
-        let mut command = Command::new(program);
-        command
-            .args(arguments)
-            .env("TERM", "xterm-256color")
-            .env("COLORTERM", "truecolor")
-            .stdin(Stdio::from(terminal.try_clone()?))
-            .stdout(Stdio::from(terminal.try_clone()?))
-            .stderr(Stdio::from(terminal));
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::process::CommandExt;
-            // SAFETY: only async-signal-safe calls, between fork and exec.
-            unsafe {
-                command.pre_exec(|| {
-                    // A session of its own, with the pty as its terminal:
-                    // the kernel then sends Ctrl-C's signal itself.
-                    if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-        }
-        let child = command.spawn()?;
-        // Our copies of the terminal end close with `command`, so that
-        // the program's end is the last and its exit hangs the pty up.
-        drop(command);
-        #[cfg(target_os = "redox")]
-        {
-            // The program goes into a process group of its own, which
-            // the pty knows as its foreground: Ctrl-C ends that group,
-            // not this window. (A shell then hands the pty to each
-            // command it runs, and takes it back.)
-            let pid = child.id() as libc::pid_t;
-            // SAFETY: plain calls on our own descriptor and child.
-            unsafe {
-                libc::setpgid(pid, pid);
-                libc::tcsetpgrp(controller.as_raw_fd(), pid);
-            }
-        }
         let events = Events::default();
         let config = Config {
             scrolling_history: 10_000,
@@ -132,12 +99,47 @@ impl Session {
             parser: Processor::new(),
             events,
             controller: File::from(controller),
-            child,
+            terminal: Some(terminal),
+            program: Some((program.to_string(), arguments.to_vec())),
+            child: None,
             title: None,
             size,
             cell: (0.0, 0.0),
             scrolled: 0.0,
         })
+    }
+
+    /// Starts the program on the pty; if it cannot start, says why in
+    /// the window.
+    fn launch(&mut self) {
+        let (Some((program, arguments)), Some(terminal)) =
+            (self.program.take(), self.terminal.take())
+        else {
+            return;
+        };
+        match spawn(&program, &arguments, terminal) {
+            Ok(child) => {
+                #[cfg(target_os = "redox")]
+                {
+                    // The program goes into a process group of its own,
+                    // which the pty knows as its foreground: Ctrl-C ends
+                    // that group, not this window. (A shell then hands
+                    // the pty to each command it runs, and takes it back.)
+                    let pid = child.id() as libc::pid_t;
+                    // SAFETY: plain calls on our own descriptor and child.
+                    unsafe {
+                        libc::setpgid(pid, pid);
+                        libc::tcsetpgrp(self.fd(), pid);
+                    }
+                }
+                self.child = Some(child);
+            }
+            Err(error) => {
+                let message =
+                    format!("\x1b[31mterminal: cannot start {program}: {error}\x1b[0m\r\n");
+                self.parser.advance(&mut self.term, message.as_bytes());
+            }
+        }
     }
 
     /// The file to wait on for the program's output.
@@ -150,7 +152,8 @@ impl Session {
         let mut pumped = Pumped::Nothing;
         let mut taken = 0;
         let mut buffer = vec![0u8; 64 * 1024];
-        while taken < PUMP_MAX && readable(self.fd()) {
+        // Before the program starts, or if it could not, nobody writes.
+        while self.child.is_some() && taken < PUMP_MAX && readable(self.fd()) {
             match self.controller.read(&mut buffer) {
                 Ok(0) => {
                     pumped = Pumped::Ended;
@@ -267,9 +270,13 @@ impl Session {
 
     /// The window has room for `size` cells now.
     pub fn resize(&mut self, size: GridSize) {
-        if size == self.size {
-            return;
+        if size != self.size {
+            self.change_size(size);
         }
+        self.launch();
+    }
+
+    fn change_size(&mut self, size: GridSize) {
         self.size = size;
         self.term.resize(size);
         let window = libc::winsize {
@@ -311,8 +318,40 @@ impl Session {
 
     /// The program's exit code, once it ended.
     pub fn finish(&mut self) -> i32 {
-        self.child.wait().ok().and_then(|s| s.code()).unwrap_or(0)
+        let status = self.child.as_mut().map(|child| child.wait());
+        status.and_then(|s| s.ok()?.code()).unwrap_or(0)
     }
+}
+
+/// Starts `program` with `arguments`, with `terminal` (a pty's terminal
+/// end) as its standard input, output and error.
+fn spawn(program: &str, arguments: &[String], terminal: OwnedFd) -> io::Result<Child> {
+    let mut command = Command::new(program);
+    command
+        .args(arguments)
+        .env("TERM", "xterm-256color")
+        .env("COLORTERM", "truecolor")
+        .stdin(Stdio::from(terminal.try_clone()?))
+        .stdout(Stdio::from(terminal.try_clone()?))
+        .stderr(Stdio::from(terminal));
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: only async-signal-safe calls, between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                // A session of its own, with the pty as its terminal: the
+                // kernel then sends Ctrl-C's signal itself.
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    // Our copies of the terminal end close with `command`, so that the
+    // program's end is the last and its exit hangs the pty up.
+    command.spawn()
 }
 
 /// A new pseudo-terminal of `size`: its controlling and its terminal end.

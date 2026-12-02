@@ -83,16 +83,16 @@ fn main() {
         ),
     };
     let name = program.rsplit('/').next().unwrap_or(&program).to_string();
-    // The window's first size makes about 80 columns by 24 rows; the
-    // grid follows the window from then on.
+    // Until the window says how large the grid is; the program starts
+    // then.
     let size = GridSize {
         rows: 24,
         columns: 80,
     };
-    let session = match Session::start(&program, &arguments, size) {
+    let session = match Session::open(&program, &arguments, size) {
         Ok(session) => session,
         Err(error) => {
-            eprintln!("terminal: cannot start {program}: {error}");
+            eprintln!("terminal: no pseudo-terminal: {error}");
             std::process::exit(1);
         }
     };
@@ -120,7 +120,8 @@ mod tests {
             columns: 40,
         };
         let script = r"printf 'hello \033[1;31mred\033[0m \033[42mgreen\033[0m\n'; printf 'äöü 漢字 ok\n'; printf '\033]2;Named\007'";
-        let session = Session::start("/bin/sh", &["-c".into(), script.into()], size).unwrap();
+        let mut session = Session::open("/bin/sh", &["-c".into(), script.into()], size).unwrap();
+        session.resize(size);
         let app = Terminal {
             session: Rc::new(RefCell::new(session)),
             cache: Rc::default(),
@@ -175,5 +176,26 @@ mod tests {
                 .write_image_data(&pixels)
                 .unwrap();
         }
+    }
+
+    /// A program that cannot start says so in the window, which stays.
+    #[test]
+    fn a_missing_program_is_reported() {
+        let size = GridSize {
+            rows: 5,
+            columns: 60,
+        };
+        let mut session = Session::open("/nonexistent/program", &[], size).unwrap();
+        session.resize(size);
+        assert_eq!(session.pump(), Pumped::Nothing);
+        let grid = session.term.grid();
+        let row = &grid[alacritty_terminal::index::Line(0)];
+        let text: String = (0..grid.columns())
+            .map(|column| row[alacritty_terminal::index::Column(column)].c)
+            .collect();
+        assert!(
+            text.starts_with("terminal: cannot start /nonexistent/program"),
+            "{text}"
+        );
     }
 }
