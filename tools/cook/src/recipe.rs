@@ -258,10 +258,14 @@ fn check_app(text: &str) -> Result<(), String> {
         exec: String,
         #[serde(default)]
         window: bool,
+        #[serde(default)]
+        terminal: bool,
     }
-    toml::from_str::<App>(text)
-        .map(drop)
-        .map_err(|e| format!("[app]: {e}"))
+    let app = toml::from_str::<App>(text).map_err(|e| format!("[app]: {e}"))?;
+    if app.window && app.terminal {
+        return Err("[app]: a program opens a window or runs in a terminal, not both".into());
+    }
+    Ok(())
 }
 
 /// Every recipe in `dir`: one directory per recipe, named after it,
@@ -346,5 +350,9 @@ mod tests {
             fails("[package]\nversion=\"1\"\n[build]\ntemplate=\"cargo\"").contains("build.cargo")
         );
         assert!(fails("[package]\nversion=\"1\"\n[app]\nname=\"A\"").contains("exec"));
+        assert!(
+            fails("[package]\nversion=\"1\"\n[app]\nname=\"A\"\nexec=\"a\"\nwindow=true\nterminal=true")
+                .contains("not both")
+        );
     }
 }
