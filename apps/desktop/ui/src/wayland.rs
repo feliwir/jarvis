@@ -375,9 +375,14 @@ pub fn run<A: App + 'static>(app: A) -> Result<(), Error> {
     let mut caret_shown = crate::caret_visible();
     while !window.closed {
         let drew = window.dirty || window.repaint;
+        let drawing = std::time::Instant::now();
         window.draw(&qh)?;
         if debug && drew && !window.dirty && !window.repaint {
-            eprintln!("ui: drew a frame of {:?}", window.size);
+            eprintln!(
+                "ui: drew a frame of {:?} in {:.1} ms",
+                window.size,
+                drawing.elapsed().as_secs_f64() * 1000.0
+            );
         }
         queue.flush().map_err(|e| Error::Protocol(e.to_string()))?;
         // Wait for events, at most until the next tick.

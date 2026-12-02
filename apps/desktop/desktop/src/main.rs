@@ -65,7 +65,23 @@ impl Window {
 }
 
 /// Everything the desktop knows.
+/// What happened since the last report, for `DESKTOP_DEBUG`.
+#[derive(Default)]
+pub struct Stats {
+    pub moves: u32,
+    pub events: u32,
+    pub renders: u32,
+    pub render_time: Duration,
+    pub render_max: Duration,
+    /// The longest a turn of the main loop took, apart from waiting.
+    pub busy_max: Duration,
+    pub busy: Duration,
+    /// Waits that ended because an input device was ready.
+    pub input_wakes: u32,
+}
+
 pub struct Desktop {
+    pub stats: Stats,
     pub screen: Screen,
     canvas: Canvas,
     fonts: Fonts,
@@ -596,6 +612,7 @@ fn main() {
         keymap: make_keymap(),
         input: input::Input::open(),
         background: None,
+        stats: Stats::default(),
     };
     let (cursor, cursor_width, cursor_height, hotspot) = cursor_picture();
     desktop
@@ -641,10 +658,19 @@ fn main() {
         turns += 1;
         if debug && last_beat.elapsed() > Duration::from_secs(2) {
             last_beat = Instant::now();
+            let s = std::mem::take(&mut desktop.stats);
             eprintln!(
-                "desktop: alive, {turns} turns, {} windows, {} mapped",
+                "desktop: alive, {turns} turns, {} windows, {} mapped; {} input events, {} moves, {} renders ({:.1} ms each, max {:.1}), busy {:.0} ms (max turn {:.1} ms), {} input wakes",
                 desktop.windows.len(),
-                desktop.windows.iter().filter(|w| w.mapped).count()
+                desktop.windows.iter().filter(|w| w.mapped).count(),
+                s.events,
+                s.moves,
+                s.renders,
+                s.render_time.as_secs_f64() * 1000.0 / s.renders.max(1) as f64,
+                s.render_max.as_secs_f64() * 1000.0,
+                s.busy.as_secs_f64() * 1000.0,
+                s.busy_max.as_secs_f64() * 1000.0,
+                s.input_wakes,
             );
         }
         // Wait for clients, new connections or input.
@@ -667,7 +693,11 @@ fn main() {
             }
             let timeout = rustix::event::Timespec::try_from(wait).ok();
             let _ = rustix::event::poll(&mut fds, timeout.as_ref());
+            if fds[2..].iter().any(|fd| !fd.revents().is_empty()) {
+                desktop.stats.input_wakes += 1;
+            }
         }
+        let turn = Instant::now();
         while let Ok(Some(stream)) = listener.accept() {
             let inserted = display
                 .handle()
@@ -686,6 +716,10 @@ fn main() {
                     if pressed { "down" } else { "up" }
                 );
             }
+            desktop.stats.events += 1;
+            if matches!(event, input::Happened::MoveTo(..) | input::Happened::MoveBy(..)) {
+                desktop.stats.moves += 1;
+            }
             input::apply(&mut desktop, event);
         }
         if let Err(error) = display.dispatch_clients(&mut desktop) {
@@ -699,9 +733,17 @@ fn main() {
         // Frame callbacks are answered even when nothing changed on screen.
         if (desktop.dirty() || !desktop.callbacks.is_empty()) && last_frame.elapsed() >= FRAME {
             last_frame = Instant::now();
+            let rendering = Instant::now();
             desktop.render();
+            let took = rendering.elapsed();
+            desktop.stats.renders += 1;
+            desktop.stats.render_time += took;
+            desktop.stats.render_max = desktop.stats.render_max.max(took);
         }
         let _ = display.flush_clients();
+        let took = turn.elapsed();
+        desktop.stats.busy += took;
+        desktop.stats.busy_max = desktop.stats.busy_max.max(took);
         if let Some(frames) = bench
             && desktop.windows.iter().any(|w| w.mapped)
         {
