@@ -47,6 +47,21 @@ struct Buffer {
     /// Byte offset in the mapping.
     offset: usize,
     busy: bool,
+    /// The box around where its pixels are not the current frame's
+    /// (`x, y, width, height`): what changed since it was last filled.
+    stale: Option<Area>,
+}
+
+/// A box of pixels: `(x, y, width, height)`.
+type Area = (usize, usize, usize, usize);
+
+/// The box around both.
+fn union(a: Option<Area>, b: Area) -> Area {
+    let Some(a) = a else { return b };
+    let (x, y) = (a.0.min(b.0), a.1.min(b.1));
+    let right = (a.0 + a.2).max(b.0 + b.2);
+    let bottom = (a.1 + a.3).max(b.1 + b.3);
+    (x, y, right - x, bottom - y)
 }
 
 struct Window<A: App> {
@@ -197,6 +212,8 @@ impl<A: App + 'static> Window<A> {
                 buffer,
                 offset: index * one,
                 busy: false,
+                // Nothing of the frame is in it yet.
+                stale: Some((0, 0, width as usize, height as usize)),
             });
         }
         pool.destroy();
@@ -251,9 +268,18 @@ impl<A: App + 'static> Window<A> {
         // SAFETY: the mapping is `length` bytes; this buffer is not with
         // the compositor (not busy).
         let memory = unsafe { std::slice::from_raw_parts_mut(*address, *length) };
+        for buffer in &mut self.buffers {
+            buffer.stale = Some(union(buffer.stale, (x, y, w, h)));
+        }
         let buffer = &mut self.buffers[index];
-        // The whole frame: this buffer holds an older one.
-        memory[buffer.offset..buffer.offset + one].copy_from_slice(&self.last);
+        // This buffer holds an older frame: what changed since then.
+        if let Some((x, y, w, h)) = buffer.stale.take() {
+            let pixels = &mut memory[buffer.offset..buffer.offset + one];
+            for row in y..(y + h).min(height as usize) {
+                let range = row * stride + x * 4..row * stride + (x + w).min(width as usize) * 4;
+                pixels[range.clone()].copy_from_slice(&self.last[range]);
+            }
+        }
         buffer.busy = true;
         let surface = self.surface.as_ref().expect("made at start");
         surface.attach(Some(&buffer.buffer), 0, 0);
@@ -682,7 +708,13 @@ delegate_noop!(@<A: App + 'static> Window<A>: ignore wl_shm_pool::WlShmPool);
 
 #[cfg(test)]
 mod tests {
-    use super::changed_area;
+    use super::{changed_area, union};
+
+    #[test]
+    fn the_union_boxes_both() {
+        assert_eq!(union(None, (3, 2, 4, 1)), (3, 2, 4, 1));
+        assert_eq!(union(Some((3, 2, 4, 1)), (1, 5, 2, 2)), (1, 2, 6, 5));
+    }
 
     #[test]
     fn the_changed_area_boxes_the_differences() {
