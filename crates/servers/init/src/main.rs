@@ -2333,15 +2333,23 @@ fn start_assistant(
         let mut count = 5;
         let mut env: &[&str] = &[];
         if name == "skill-programs" {
-            if let Some(local) = CapId::from_raw(LOCAL.load(core::sync::atomic::Ordering::Relaxed)) {
+            if let Some(local) = CapId::from_raw(LOCAL.load(core::sync::atomic::Ordering::Relaxed))
+            {
                 files[count] = (jarvis_proto::process::SLOT_LOCAL, local);
                 count += 1;
             }
             env = &["PATH=/bin", "XDG_RUNTIME_DIR=/run/user/0"];
         }
         let special = [(SLOT_SERVE, serve, Rights::RECV)];
-        let started =
-            manager.spawn_with(buffer, program, &[name], env, "/", &files[..count], &special);
+        let started = manager.spawn_with(
+            buffer,
+            program,
+            &[name],
+            env,
+            "/",
+            &files[..count],
+            &special,
+        );
         program.close();
         let registered_now = started.is_ok()
             && jarvis_user::call_endpoint(
@@ -3195,7 +3203,10 @@ fn install_programs(
         installed += 1;
     }
     let Some((image, size)) = archive else {
-        let _ = println!(checks.console, "installed {installed} boot programs; no {ROOT_ARCHIVE}");
+        let _ = println!(
+            checks.console,
+            "installed {installed} boot programs; no {ROOT_ARCHIVE}"
+        );
         checks.check(false, "find the root archive among the boot modules");
         return;
     };
@@ -3243,7 +3254,11 @@ fn write_file(
 
 /// Unpacks a ustar archive (as `tools/cook` writes it: directories,
 /// files and hard links) into `root`. Returns the files and links made.
-fn unpack(buffer: &mut MessageBuffer, root: File, archive: &[u8]) -> Result<(usize, usize), &'static str> {
+fn unpack(
+    buffer: &mut MessageBuffer,
+    root: File,
+    archive: &[u8],
+) -> Result<(usize, usize), &'static str> {
     const BLOCK: usize = 512;
     let octal = |field: &[u8]| -> Option<usize> {
         let mut value = 0usize;
@@ -3277,7 +3292,9 @@ fn unpack(buffer: &mut MessageBuffer, root: File, archive: &[u8]) -> Result<(usi
             path.push("/");
         }
         path.push(name.trim_end_matches('/'));
-        let data = archive.get(at + BLOCK..at + BLOCK + size).ok_or("cut short")?;
+        let data = archive
+            .get(at + BLOCK..at + BLOCK + size)
+            .ok_or("cut short")?;
         match header[156] {
             b'5' => {
                 // Directories may be there already (/bin).
@@ -3289,10 +3306,15 @@ fn unpack(buffer: &mut MessageBuffer, root: File, archive: &[u8]) -> Result<(usi
             }
             b'1' => {
                 let target = text(&header[157..257])?;
-                root.link(buffer, target, &path).map_err(|_| "a link could not be made")?;
+                root.link(buffer, target, &path)
+                    .map_err(|_| "a link could not be made")?;
                 links += 1;
             }
-            _ => return Err("an entry of a kind not supported (only files, directories, hard links)"),
+            _ => {
+                return Err(
+                    "an entry of a kind not supported (only files, directories, hard links)",
+                );
+            }
         }
         at += BLOCK + size.div_ceil(BLOCK) * BLOCK;
     }

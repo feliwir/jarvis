@@ -140,7 +140,10 @@ pub fn pick<'a>(apps: &'a [App], wanted: &str) -> Result<&'a App, Vec<&'a App>> 
         }
     };
     let best = apps.iter().map(score).max().unwrap_or(0);
-    let top: Vec<&App> = apps.iter().filter(|a| best > 0 && score(a) == best).collect();
+    let top: Vec<&App> = apps
+        .iter()
+        .filter(|a| best > 0 && score(a) == best)
+        .collect();
     match top.as_slice() {
         [one] => Ok(one),
         _ => Err(top),
@@ -239,7 +242,11 @@ mod tests {
                 }
             }
         }
-        assert!(checked > 0, "no descriptions found under {}", root.display());
+        assert!(
+            checked > 0,
+            "no descriptions found under {}",
+            root.display()
+        );
     }
 
     #[test]
@@ -267,7 +274,10 @@ mod tests {
         assert_eq!(name(pick(&apps, "term")), Ok("Terminal".into()));
         assert_eq!(name(pick(&apps, "shell")), Ok("Terminal".into()));
         assert_eq!(name(pick(&apps, "the terminal")), Ok("Terminal".into()));
-        assert_eq!(name(pick(&apps, "an AI chat window")), Ok("Assistant".into()));
+        assert_eq!(
+            name(pick(&apps, "an AI chat window")),
+            Ok("Assistant".into())
+        );
         assert!(pick(&apps, "paint").unwrap_err().is_empty());
     }
 }

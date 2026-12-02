@@ -696,7 +696,10 @@ fn main() {
             }
             let timeout = rustix::event::Timespec::try_from(wait).ok();
             let _ = rustix::event::poll(&mut fds, timeout.as_ref());
-            if fds[2..2 + input_count].iter().any(|fd| !fd.revents().is_empty()) {
+            if fds[2..2 + input_count]
+                .iter()
+                .any(|fd| !fd.revents().is_empty())
+            {
                 desktop.stats.input_wakes += 1;
             }
         }
@@ -721,7 +724,10 @@ fn main() {
                 );
             }
             desktop.stats.events += 1;
-            if matches!(event, input::Happened::MoveTo(..) | input::Happened::MoveBy(..)) {
+            if matches!(
+                event,
+                input::Happened::MoveTo(..) | input::Happened::MoveBy(..)
+            ) {
                 desktop.stats.moves += 1;
             }
             input::apply(&mut desktop, event);
@@ -766,7 +772,11 @@ fn main() {
                 desktop.render();
             }
             let each = started.elapsed().as_secs_f64() * 1000.0 / frames as f64;
-            let kind = if full_frames { "whole screen" } else { "a window" };
+            let kind = if full_frames {
+                "whole screen"
+            } else {
+                "a window"
+            };
             eprintln!("desktop: {frames} frames of {kind}, {each:.2} ms each");
             std::process::exit(0);
         }

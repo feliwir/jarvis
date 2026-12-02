@@ -115,7 +115,10 @@ fn a_region_matches_the_whole() {
     part.begin_region(region);
     draw(&mut part);
     part.finish_bgra(&mut partial[25 * stride + 25 * 4..], stride);
-    assert!(full == partial, "the region's pixels differ from the whole frame's");
+    assert!(
+        full == partial,
+        "the region's pixels differ from the whole frame's"
+    );
 }
 
 #[test]
@@ -125,7 +128,11 @@ fn the_caret_goes_where_the_text_says() {
     let text = fonts.layout("Ask me", &style, None);
     assert_eq!(text.caret_x(0), 0.0);
     let ask = fonts.layout("Ask", &style, None).size().width;
-    assert!((text.caret_x(3) - ask).abs() < 0.5, "{} vs {ask}", text.caret_x(3));
+    assert!(
+        (text.caret_x(3) - ask).abs() < 0.5,
+        "{} vs {ask}",
+        text.caret_x(3)
+    );
     // After the last character: the end of the line.
     assert!((text.caret_x(6) - text.size().width).abs() < 0.5);
 }

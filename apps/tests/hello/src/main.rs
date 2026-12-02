@@ -304,7 +304,10 @@ fn main() {
             events: libc::POLLIN,
             revents: 0,
         };
-        check(libc::poll(&mut entry, 1, 0) == 0, "poll: an empty pipe is not ready");
+        check(
+            libc::poll(&mut entry, 1, 0) == 0,
+            "poll: an empty pipe is not ready",
+        );
         let started = Instant::now();
         let timed_out = libc::poll(&mut entry, 1, 100) == 0;
         let waited = started.elapsed();
@@ -395,10 +398,15 @@ fn main() {
         use std::os::unix::net::{UnixListener, UnixStream};
         let listener = UnixListener::bind(SOCKET_NAME);
         check(listener.is_ok(), "unix: bind and listen");
-        let peer = std::process::Command::new("/bin/hello").arg("unix-peer").spawn();
+        let peer = std::process::Command::new("/bin/hello")
+            .arg("unix-peer")
+            .spawn();
         if let (Ok(listener), Ok(mut peer)) = (listener, peer) {
             let accepted = listener.accept();
-            check(accepted.is_ok(), "unix: accept a connection from another process");
+            check(
+                accepted.is_ok(),
+                "unix: accept a connection from another process",
+            );
             if let Ok((mut stream, _)) = accepted {
                 let (got, passed) = unsafe {
                     let mut byte = [0u8; 1];
@@ -417,7 +425,10 @@ fn main() {
                         .then_some(control.fd);
                     (n == 1 && byte == *b"x", passed)
                 };
-                check(got && passed.is_some(), "unix: a descriptor arrives with the data");
+                check(
+                    got && passed.is_some(),
+                    "unix: a descriptor arrives with the data",
+                );
                 let shared = passed.is_some_and(|fd| unsafe {
                     let map = libc::mmap(
                         std::ptr::null_mut(),
@@ -431,7 +442,10 @@ fn main() {
                         && std::slice::from_raw_parts(map.cast::<u8>(), FROM_THE_CHILD.len())
                             == FROM_THE_CHILD
                 });
-                check(shared, "unix: the passed memory file holds what the other process wrote");
+                check(
+                    shared,
+                    "unix: the passed memory file holds what the other process wrote",
+                );
                 if let Some(fd) = passed {
                     unsafe { libc::close(fd) };
                 }

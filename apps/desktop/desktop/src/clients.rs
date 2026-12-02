@@ -171,10 +171,8 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for Desktop {
                     match (before, after, damage) {
                         // Same place and size: only what the client changed.
                         (Some(before), Some(after), Some(damage)) if before == after => {
-                            let changed = damage.intersect(Rect::from_origin_size(
-                                Point::ORIGIN,
-                                after.size(),
-                            ));
+                            let changed = damage
+                                .intersect(Rect::from_origin_size(Point::ORIGIN, after.size()));
                             if !changed.is_zero_area() {
                                 desktop.damage(changed + after.origin().to_vec2());
                             }
@@ -182,7 +180,8 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for Desktop {
                         // Where it was, and where it is now, with the shadow.
                         _ => {
                             for rect in before.into_iter().chain(after) {
-                                desktop.damage(rect.inflate(crate::SHADOW_ROOM, crate::SHADOW_ROOM));
+                                desktop
+                                    .damage(rect.inflate(crate::SHADOW_ROOM, crate::SHADOW_ROOM));
                             }
                         }
                     }

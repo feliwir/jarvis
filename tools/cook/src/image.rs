@@ -46,12 +46,16 @@ pub fn assemble(cook: &Cook, image: &Path, out: &Path) -> Result<(), String> {
             }
             if let Ok(module) = relative.strip_prefix("boot") {
                 let module_name = module.to_string_lossy().into_owned();
-                std::fs::copy(&path, out.join("boot").join(&module_name)).map_err(|e| e.to_string())?;
+                std::fs::copy(&path, out.join("boot").join(&module_name))
+                    .map_err(|e| e.to_string())?;
                 modules.push(module_name);
                 continue;
             }
             if let Some((other, _)) = placed.get(&relative) {
-                return Err(format!("{} is in two packages: {other} and {name}", relative.display()));
+                return Err(format!(
+                    "{} is in two packages: {other} and {name}",
+                    relative.display()
+                ));
             }
             if meta.file_type().is_symlink() {
                 let points = std::fs::read_link(&path).map_err(|e| e.to_string())?;
@@ -70,12 +74,17 @@ pub fn assemble(cook: &Cook, image: &Path, out: &Path) -> Result<(), String> {
     let mut tar = tar::Builder::new(std::io::BufWriter::new(file));
     let mut directories = std::collections::BTreeSet::new();
     let mut add_directories = |tar: &mut tar::Builder<_>, path: &Path| -> Result<(), String> {
-        let mut parents: Vec<&Path> = path.ancestors().skip(1).filter(|p| !p.as_os_str().is_empty()).collect();
+        let mut parents: Vec<&Path> = path
+            .ancestors()
+            .skip(1)
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect();
         parents.reverse();
         for parent in parents {
             if directories.insert(parent.to_path_buf()) {
                 let mut header = header(tar::EntryType::Directory, 0o755, 0);
-                tar.append_data(&mut header, parent, std::io::empty()).map_err(|e| e.to_string())?;
+                tar.append_data(&mut header, parent, std::io::empty())
+                    .map_err(|e| e.to_string())?;
             }
         }
         Ok(())
@@ -86,13 +95,20 @@ pub fn assemble(cook: &Cook, image: &Path, out: &Path) -> Result<(), String> {
         }
         add_directories(&mut tar, relative)?;
         let meta = source.metadata().map_err(|e| e.to_string())?;
-        let mode = if meta.permissions().mode() & 0o111 != 0 { 0o755 } else { 0o644 };
+        let mode = if meta.permissions().mode() & 0o111 != 0 {
+            0o755
+        } else {
+            0o644
+        };
         let mut header = header(tar::EntryType::Regular, mode, meta.len());
         let data = std::fs::File::open(source).map_err(|e| e.to_string())?;
-        tar.append_data(&mut header, relative, data).map_err(|e| e.to_string())?;
+        tar.append_data(&mut header, relative, data)
+            .map_err(|e| e.to_string())?;
     }
     for (link, target, package) in &links {
-        let real = placed.get(target).filter(|(_, source)| !source.as_os_str().is_empty());
+        let real = placed
+            .get(target)
+            .filter(|(_, source)| !source.as_os_str().is_empty());
         if real.is_none() {
             return Err(format!(
                 "{} (in {package}) links to {}, which is no file in the image",
@@ -102,14 +118,16 @@ pub fn assemble(cook: &Cook, image: &Path, out: &Path) -> Result<(), String> {
         }
         add_directories(&mut tar, link)?;
         let mut header = header(tar::EntryType::Link, 0o755, 0);
-        tar.append_link(&mut header, link, target).map_err(|e| e.to_string())?;
+        tar.append_link(&mut header, link, target)
+            .map_err(|e| e.to_string())?;
     }
     tar.into_inner()
         .and_then(|w| w.into_inner().map_err(|e| e.into_error()))
         .map_err(|e| e.to_string())?;
 
     modules.sort();
-    std::fs::write(out.join("modules.txt"), modules.join("\n") + "\n").map_err(|e| e.to_string())?;
+    std::fs::write(out.join("modules.txt"), modules.join("\n") + "\n")
+        .map_err(|e| e.to_string())?;
     let list: Vec<String> = packages
         .iter()
         .map(|name| format!("{name} {}", cook.recipes[name].recipe.package.version))
@@ -117,7 +135,11 @@ pub fn assemble(cook: &Cook, image: &Path, out: &Path) -> Result<(), String> {
     std::fs::write(out.join("packages.txt"), list.join("\n") + "\n").map_err(|e| e.to_string())?;
     eprintln!(
         "cook: image {}with {} packages: {} boot modules, {} files and {} links in root.tar",
-        if image.description.is_empty() { String::new() } else { format!("({}) ", image.description) },
+        if image.description.is_empty() {
+            String::new()
+        } else {
+            format!("({}) ", image.description)
+        },
         packages.len(),
         modules.len(),
         placed.len() - links.len(),

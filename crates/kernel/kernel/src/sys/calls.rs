@@ -850,7 +850,13 @@ impl System {
 
     // ---- devices ----
 
-    fn irq_create(&mut self, pid: Pid, control: u64, line: u64, flags: u64) -> Result<Flow, SysError> {
+    fn irq_create(
+        &mut self,
+        pid: Pid,
+        control: u64,
+        line: u64,
+        flags: u64,
+    ) -> Result<Flow, SysError> {
         let cap = self.lookup(pid, control, ObjectKind::IrqControl, Rights::GRANT)?;
         let line = u8::try_from(line)
             .ok()

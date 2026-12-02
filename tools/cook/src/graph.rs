@@ -22,25 +22,47 @@ impl Node for crate::recipe::Found {
 
 /// The recipes to build for `wanted`, dependencies first: everything
 /// `wanted` depends on, to build or to run.
-pub fn build_order<N: Node>(all: &BTreeMap<String, N>, wanted: &[String]) -> Result<Vec<String>, String> {
+pub fn build_order<N: Node>(
+    all: &BTreeMap<String, N>,
+    wanted: &[String],
+) -> Result<Vec<String>, String> {
     let mut order = Vec::new();
     let mut state: BTreeMap<String, bool> = BTreeMap::new(); // false: on the path, true: done
     for name in wanted {
-        visit(all, name, &mut state, &mut Vec::new(), &mut order, &|n: &N| {
-            n.build_dependencies().iter().chain(n.runtime_dependencies()).cloned().collect()
-        })?;
+        visit(
+            all,
+            name,
+            &mut state,
+            &mut Vec::new(),
+            &mut order,
+            &|n: &N| {
+                n.build_dependencies()
+                    .iter()
+                    .chain(n.runtime_dependencies())
+                    .cloned()
+                    .collect()
+            },
+        )?;
     }
     Ok(order)
 }
 
 /// `wanted` and everything they need at run time, in dependency order.
-pub fn runtime_closure<N: Node>(all: &BTreeMap<String, N>, wanted: &[String]) -> Result<Vec<String>, String> {
+pub fn runtime_closure<N: Node>(
+    all: &BTreeMap<String, N>,
+    wanted: &[String],
+) -> Result<Vec<String>, String> {
     let mut order = Vec::new();
     let mut state = BTreeMap::new();
     for name in wanted {
-        visit(all, name, &mut state, &mut Vec::new(), &mut order, &|n: &N| {
-            n.runtime_dependencies().to_vec()
-        })?;
+        visit(
+            all,
+            name,
+            &mut state,
+            &mut Vec::new(),
+            &mut order,
+            &|n: &N| n.runtime_dependencies().to_vec(),
+        )?;
     }
     Ok(order)
 }
@@ -48,7 +70,9 @@ pub fn runtime_closure<N: Node>(all: &BTreeMap<String, N>, wanted: &[String]) ->
 /// The packages whose files are in `name`'s sysroot: its build
 /// dependencies with what they need at run time.
 pub fn sysroot<N: Node>(all: &BTreeMap<String, N>, name: &str) -> Result<Vec<String>, String> {
-    let recipe = all.get(name).ok_or_else(|| format!("no recipe named {name}"))?;
+    let recipe = all
+        .get(name)
+        .ok_or_else(|| format!("no recipe named {name}"))?;
     runtime_closure(all, recipe.build_dependencies())
 }
 
@@ -96,9 +120,15 @@ pub fn tree<N: Node>(all: &BTreeMap<String, N>, name: &str) -> Result<String, St
         seen: &mut BTreeSet<String>,
         out: &mut String,
     ) -> Result<(), String> {
-        let node = all.get(name).ok_or_else(|| format!("no recipe named {name}"))?;
+        let node = all
+            .get(name)
+            .ok_or_else(|| format!("no recipe named {name}"))?;
         let again = !seen.insert(name.to_string());
-        out.push_str(&format!("{}{name}{kind}{}\n", "  ".repeat(depth), if again { " (above)" } else { "" }));
+        out.push_str(&format!(
+            "{}{name}{kind}{}\n",
+            "  ".repeat(depth),
+            if again { " (above)" } else { "" }
+        ));
         if again {
             return Ok(());
         }
@@ -154,20 +184,30 @@ mod tests {
             ["openssl", "zlib", "ca-certificates", "curl"]
         );
         // Statically linked: only the certificates go along.
-        assert_eq!(runtime_closure(&all, &names(&["curl"])).unwrap(), ["ca-certificates", "curl"]);
+        assert_eq!(
+            runtime_closure(&all, &names(&["curl"])).unwrap(),
+            ["ca-certificates", "curl"]
+        );
         assert_eq!(sysroot(&all, "curl").unwrap(), ["openssl", "zlib"]);
     }
 
     #[test]
     fn a_build_dependency_brings_what_it_needs_at_run_time() {
-        let all = graph(&[("app", &["lib"], &[]), ("lib", &[], &["data"]), ("data", &[], &[])]);
+        let all = graph(&[
+            ("app", &["lib"], &[]),
+            ("lib", &[], &["data"]),
+            ("data", &[], &[]),
+        ]);
         assert_eq!(sysroot(&all, "app").unwrap(), ["data", "lib"]);
     }
 
     #[test]
     fn cycles_and_missing_recipes_are_errors() {
         let all = graph(&[("a", &["b"], &[]), ("b", &[], &["a"])]);
-        assert_eq!(build_order(&all, &names(&["a"])).unwrap_err(), "dependency cycle: a -> b -> a");
+        assert_eq!(
+            build_order(&all, &names(&["a"])).unwrap_err(),
+            "dependency cycle: a -> b -> a"
+        );
         let all = graph(&[("a", &["nope"], &[])]);
         assert_eq!(
             build_order(&all, &names(&["a"])).unwrap_err(),

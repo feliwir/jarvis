@@ -37,7 +37,9 @@ pub fn prepare(cook: &Cook, found: &Found, into: &Path) -> Result<PathBuf, Strin
     };
     if let Some(path) = &source.path {
         if !source.patches.is_empty() {
-            return Err("patches are for downloaded sources, not directories of this repository".into());
+            return Err(
+                "patches are for downloaded sources, not directories of this repository".into(),
+            );
         }
         return Ok(cook.root.join(path));
     }
@@ -62,7 +64,8 @@ pub fn prepare(cook: &Cook, found: &Found, into: &Path) -> Result<PathBuf, Strin
         checkout(cook, &found.name, url, rev, into)?;
     }
     for patch in &source.patches {
-        let file = std::fs::File::open(found.dir.join(patch)).map_err(|e| format!("{patch}: {e}"))?;
+        let file =
+            std::fs::File::open(found.dir.join(patch)).map_err(|e| format!("{patch}: {e}"))?;
         run(
             std::process::Command::new("patch")
                 .args(["-p1", "--quiet", "-d"])
@@ -77,7 +80,11 @@ pub fn prepare(cook: &Cook, found: &Found, into: &Path) -> Result<PathBuf, Strin
 
 /// Downloads `url` into the cache, unless there, and checks it.
 fn download(cook: &Cook, url: &str, sha256: &str) -> Result<PathBuf, String> {
-    let name = url.rsplit('/').next().filter(|n| !n.is_empty()).ok_or("a URL without a file name")?;
+    let name = url
+        .rsplit('/')
+        .next()
+        .filter(|n| !n.is_empty())
+        .ok_or("a URL without a file name")?;
     let dir = cook.work.join("downloads");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let file = dir.join(name);
@@ -96,7 +103,9 @@ fn download(cook: &Cook, url: &str, sha256: &str) -> Result<PathBuf, String> {
     let actual = sha256_file(&file)?;
     if actual != sha256 {
         let _ = std::fs::remove_file(&file);
-        return Err(format!("{url}: SHA-256 is {actual}, the recipe says {sha256}"));
+        return Err(format!(
+            "{url}: SHA-256 is {actual}, the recipe says {sha256}"
+        ));
     }
     Ok(file)
 }
@@ -145,7 +154,11 @@ fn checkout(cook: &Cook, name: &str, url: &str, rev: &str, into: &Path) -> Resul
         .map_err(|e| e.to_string())?;
     let stdout = archive.stdout.ok_or("git archive gave no output")?;
     run(
-        std::process::Command::new("tar").arg("-x").arg("-C").arg(into).stdin(stdout),
+        std::process::Command::new("tar")
+            .arg("-x")
+            .arg("-C")
+            .arg(into)
+            .stdin(stdout),
         None,
     )
 }

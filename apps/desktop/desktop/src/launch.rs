@@ -112,8 +112,13 @@ impl Launcher {
         let program = app
             .program(&path)
             .ok_or_else(|| format!("{} is not installed ({})", app.name, app.exec))?;
-        start(&program.to_string_lossy(), &[], &self.display, &self.runtime)
-            .map_err(|e| format!("cannot start {}: {e}", app.name))?;
+        start(
+            &program.to_string_lossy(),
+            &[],
+            &self.display,
+            &self.runtime,
+        )
+        .map_err(|e| format!("cannot start {}: {e}", app.name))?;
         eprintln!("desktop: opened {} ({})", app.name, program.display());
         Ok(app.name)
     }

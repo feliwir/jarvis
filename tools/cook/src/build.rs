@@ -18,7 +18,12 @@ pub const TARGET: &str = "x86_64-unknown-redox";
 /// configuration), which `RUSTFLAGS` would otherwise replace.
 fn base_rustflags(target: &str) -> &'static [&'static str] {
     match target {
-        TARGET => &["-C", "relocation-model=static", "-C", "target-feature=+crt-static"],
+        TARGET => &[
+            "-C",
+            "relocation-model=static",
+            "-C",
+            "target-feature=+crt-static",
+        ],
         "x86_64-unknown-none" => &["-C", "relocation-model=static", "-C", "code-model=kernel"],
         _ => &[],
     }
@@ -54,15 +59,18 @@ impl Dirs {
 /// Builds `name` unless what it is made from is unchanged. Its
 /// dependencies must be built already (see `graph::build_order`).
 pub fn build(cook: &Cook, name: &str) -> Result<(), String> {
-    let found = cook.recipes.get(name).ok_or_else(|| format!("no recipe named {name}"))?;
+    let found = cook
+        .recipes
+        .get(name)
+        .ok_or_else(|| format!("no recipe named {name}"))?;
     let dirs = Dirs::of(cook, name);
     let sysroot_packages = graph::sysroot(&cook.recipes, name)?;
     let key = key(cook, found, &sysroot_packages)?;
-    let from_repository = source::identity(found).is_none()
-        && found.recipe.build.template != Template::None;
+    let from_repository =
+        source::identity(found).is_none() && found.recipe.build.template != Template::None;
     let key_file = dirs.work.join("key");
-    let up_to_date = std::fs::read_to_string(&key_file).is_ok_and(|old| old == key)
-        && dirs.hash().is_some();
+    let up_to_date =
+        std::fs::read_to_string(&key_file).is_ok_and(|old| old == key) && dirs.hash().is_some();
     // Sources in this repository are always handed to their build tool,
     // which knows best what changed.
     if up_to_date && !from_repository {
@@ -75,8 +83,8 @@ pub fn build(cook: &Cook, name: &str) -> Result<(), String> {
         eprintln!("cook: building {name} {}", found.recipe.package.version);
     }
     std::fs::create_dir_all(&dirs.work).map_err(|e| e.to_string())?;
-    let toolchain_changed = std::fs::read_to_string(dirs.work.join("toolchain"))
-        .is_ok_and(|old| old != cook.toolchain);
+    let toolchain_changed =
+        std::fs::read_to_string(dirs.work.join("toolchain")).is_ok_and(|old| old != cook.toolchain);
 
     let source = source::prepare(cook, found, &dirs.source)?;
     let _ = std::fs::remove_dir_all(&dirs.sysroot);
@@ -91,7 +99,13 @@ pub fn build(cook: &Cook, name: &str) -> Result<(), String> {
 
     let log = dirs.work.join("build.log");
     let _ = std::fs::remove_file(&log);
-    let context = Context { cook, found, source: &source, dirs: &dirs, log: &log };
+    let context = Context {
+        cook,
+        found,
+        source: &source,
+        dirs: &dirs,
+        log: &log,
+    };
     let built = match template {
         Template::None => Ok(()),
         Template::Configure => context.configure(),
@@ -107,14 +121,20 @@ pub fn build(cook: &Cook, name: &str) -> Result<(), String> {
                 lines[lines.len().saturating_sub(25)..].join("\n")
             })
             .unwrap_or_default();
-        return Err(format!("{name}: {error}\n{tail}\n(the whole log: {})", log.display()));
+        return Err(format!(
+            "{name}: {error}\n{tail}\n(the whole log: {})",
+            log.display()
+        ));
     }
     finish(found, &dirs)?;
 
     let hash = files::hash_tree(&dirs.stage)?;
     let changed = dirs.hash().is_none_or(|old| old != hash);
     if changed && from_repository {
-        eprintln!("cook: built {name} {} (changed)", found.recipe.package.version);
+        eprintln!(
+            "cook: built {name} {} (changed)",
+            found.recipe.package.version
+        );
     }
     std::fs::write(dirs.work.join("hash"), &hash).map_err(|e| e.to_string())?;
     std::fs::write(&key_file, &key).map_err(|e| e.to_string())?;
@@ -146,7 +166,13 @@ fn key(cook: &Cook, found: &Found, sysroot: &[String]) -> Result<String, String>
         hasher.update(format!("{dependency} {hash}\n"));
     }
     hasher.update(&cook.toolchain);
-    if found.recipe.build.cargo.as_ref().is_some_and(|c| c.profile == Profile::Kernel) {
+    if found
+        .recipe
+        .build
+        .cargo
+        .as_ref()
+        .is_some_and(|c| c.profile == Profile::Kernel)
+    {
         hasher.update(cook.kernel_profile.as_bytes());
     }
     Ok(hex::encode(hasher.finalize()))
@@ -172,7 +198,13 @@ impl Context<'_> {
     }
 
     fn args(&self) -> Vec<String> {
-        self.found.recipe.build.args.iter().map(|a| self.expand(a)).collect()
+        self.found
+            .recipe
+            .build
+            .args
+            .iter()
+            .map(|a| self.expand(a))
+            .collect()
     }
 
     /// A command in the build directory with the C toolchain's
@@ -194,7 +226,10 @@ impl Context<'_> {
             .env("AR", "ar")
             .env("RANLIB", "ranlib")
             .env("STRIP", "strip")
-            .env("CPPFLAGS", format!("-isystem {}", sysroot.join("include").display()))
+            .env(
+                "CPPFLAGS",
+                format!("-isystem {}", sysroot.join("include").display()),
+            )
             .env("LDFLAGS", format!("-L{}", sysroot.join("lib").display()))
             .env(
                 "PKG_CONFIG_LIBDIR",
@@ -220,7 +255,12 @@ impl Context<'_> {
         // In the source's own tree: plain Makefiles rarely build elsewhere.
         files::copy_tree(self.source, &self.dirs.build)?;
         let jobs = format!("-j{}", self.cook.jobs);
-        self.run(self.command("make").arg(&jobs).arg("PREFIX=/").args(self.args()))?;
+        self.run(
+            self.command("make")
+                .arg(&jobs)
+                .arg("PREFIX=/")
+                .args(self.args()),
+        )?;
         self.run(
             self.command("make")
                 .arg("install")
@@ -283,12 +323,27 @@ impl Context<'_> {
     }
 
     fn script(&self) -> Result<(), String> {
-        let script = self.found.recipe.build.script.as_deref().unwrap_or_default();
-        self.run(self.command("bash").args(["-euo", "pipefail", "-c", script]))
+        let script = self
+            .found
+            .recipe
+            .build
+            .script
+            .as_deref()
+            .unwrap_or_default();
+        self.run(
+            self.command("bash")
+                .args(["-euo", "pipefail", "-c", script]),
+        )
     }
 
     fn cargo(&self, toolchain_changed: bool) -> Result<(), String> {
-        let cargo = self.found.recipe.build.cargo.as_ref().ok_or("no [build.cargo]")?;
+        let cargo = self
+            .found
+            .recipe
+            .build
+            .cargo
+            .as_ref()
+            .ok_or("no [build.cargo]")?;
         let release = match cargo.profile {
             Profile::Release => true,
             Profile::Kernel => self.cook.kernel_profile == "release",
@@ -301,7 +356,12 @@ impl Context<'_> {
         };
         let base = |command: &mut Command| {
             command.current_dir(self.source);
-            for variable in ["RUSTUP_TOOLCHAIN", "RUSTFLAGS", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET"] {
+            for variable in [
+                "RUSTUP_TOOLCHAIN",
+                "RUSTFLAGS",
+                "CARGO_TARGET_DIR",
+                "CARGO_BUILD_TARGET",
+            ] {
                 command.env_remove(variable);
             }
             command.env(
@@ -309,8 +369,10 @@ impl Context<'_> {
                 self.cook.root.join("tools/jarvis-ld.sh"),
             );
             if !cargo.rustflags.is_empty() || source::identity(self.found).is_some() {
-                let mut flags: Vec<String> =
-                    base_rustflags(&cargo.target).iter().map(|f| f.to_string()).collect();
+                let mut flags: Vec<String> = base_rustflags(&cargo.target)
+                    .iter()
+                    .map(|f| f.to_string())
+                    .collect();
                 flags.extend(cargo.rustflags.iter().cloned());
                 command.env("RUSTFLAGS", flags.join(" "));
             }
@@ -321,7 +383,10 @@ impl Context<'_> {
                 command.arg(format!("+{toolchain}"));
             }
         };
-        let package = cargo.package.clone().unwrap_or_else(|| self.found.name.clone());
+        let package = cargo
+            .package
+            .clone()
+            .unwrap_or_else(|| self.found.name.clone());
         let common = |command: &mut Command| {
             command.args(["--target", &cargo.target]);
             if release {
@@ -342,7 +407,12 @@ impl Context<'_> {
         }
         let mut command = Command::new("cargo");
         base(&mut command);
-        command.args(["build", "--message-format=json-render-diagnostics", "-p", &package]);
+        command.args([
+            "build",
+            "--message-format=json-render-diagnostics",
+            "-p",
+            &package,
+        ]);
         common(&mut command);
         for bin in &cargo.bins {
             command.args(["--bin", bin]);
@@ -354,7 +424,11 @@ impl Context<'_> {
             command.args(["--features", &cargo.features.join(",")]);
         }
         let output = files::output_of(&mut command, self.log)?;
-        let directory = if self.found.recipe.install.boot { "boot" } else { "bin" };
+        let directory = if self.found.recipe.install.boot {
+            "boot"
+        } else {
+            "bin"
+        };
         let mut installed = 0;
         for line in output.lines() {
             let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -391,7 +465,10 @@ fn finish(found: &Found, dirs: &Dirs) -> Result<(), String> {
     let install = &found.recipe.install;
     // Jarvis's layout: anything else is a build that went astray (a
     // usr/ prefix, a lib64).
-    for entry in std::fs::read_dir(&dirs.stage).map_err(|e| e.to_string())?.flatten() {
+    for entry in std::fs::read_dir(&dirs.stage)
+        .map_err(|e| e.to_string())?
+        .flatten()
+    {
         let top = entry.file_name().to_string_lossy().into_owned();
         if !LAYOUT.contains(&top.as_str()) {
             return Err(format!(
@@ -405,16 +482,27 @@ fn finish(found: &Found, dirs: &Dirs) -> Result<(), String> {
         for directory in ["bin", "boot"] {
             for file in files::regular_files(&dirs.stage.join(directory))? {
                 if files::is_elf(&file) {
-                    run(Command::new("strip").arg("--strip-unneeded").arg(&file), None)
-                        .map_err(|e| format!("strip {}: {e}", file.display()))?;
+                    run(
+                        Command::new("strip").arg("--strip-unneeded").arg(&file),
+                        None,
+                    )
+                    .map_err(|e| format!("strip {}: {e}", file.display()))?;
                 }
             }
         }
     }
     if let Some(target) = &install.links_per_feature {
         let target_path = Path::new(target);
-        let directory = target_path.parent().ok_or("links-per-feature: no directory")?;
-        let features = found.recipe.build.cargo.as_ref().map(|c| c.features.clone()).unwrap_or_default();
+        let directory = target_path
+            .parent()
+            .ok_or("links-per-feature: no directory")?;
+        let features = found
+            .recipe
+            .build
+            .cargo
+            .as_ref()
+            .map(|c| c.features.clone())
+            .unwrap_or_default();
         for feature in features {
             let link = dirs.stage.join(directory).join(&feature);
             if link.exists() {
@@ -425,7 +513,10 @@ fn finish(found: &Found, dirs: &Dirs) -> Result<(), String> {
         }
     }
     if let Some(app) = &found.recipe.app {
-        let to = dirs.stage.join("share/apps").join(format!("{}.toml", found.name));
+        let to = dirs
+            .stage
+            .join("share/apps")
+            .join(format!("{}.toml", found.name));
         std::fs::create_dir_all(to.parent().unwrap()).map_err(|e| e.to_string())?;
         let text = format!(
             "# {} {}, from its recipe.\n{}",

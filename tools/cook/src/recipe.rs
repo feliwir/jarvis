@@ -213,7 +213,9 @@ impl Recipe {
             _ => {}
         }
         if self.build.linking == Linking::Dynamic {
-            return Err("dynamic linking needs a dynamic loader, which Jarvis does not have yet".into());
+            return Err(
+                "dynamic linking needs a dynamic loader, which Jarvis does not have yet".into(),
+            );
         }
         if let Some(app) = &self.app {
             // The same rules the system applies when it reads them.
@@ -256,10 +258,14 @@ pub fn find_all(dir: &Path) -> Result<BTreeMap<String, Found>, String> {
         }
         let file = dir.join("recipe.toml");
         if !file.is_file() {
-            return Err(format!("{}: a recipe directory without a recipe.toml", dir.display()));
+            return Err(format!(
+                "{}: a recipe directory without a recipe.toml",
+                dir.display()
+            ));
         }
         let name = name_of(&dir)?;
-        let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let text =
+            std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
         let recipe = Recipe::parse(&text).map_err(|e| format!("{}: {e}", file.display()))?;
         found.insert(name.clone(), Found { name, dir, recipe });
     }
@@ -276,7 +282,9 @@ fn name_of(dir: &Path) -> Result<String, String> {
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
     if !fine {
-        return Err(format!("{name}: recipe names are lowercase letters, digits and dashes"));
+        return Err(format!(
+            "{name}: recipe names are lowercase letters, digits and dashes"
+        ));
     }
     Ok(name.to_string())
 }
@@ -296,10 +304,21 @@ mod tests {
         assert_eq!(recipe.build.dependencies, ["openssl"]);
         let fails = |text: &str| Recipe::parse(text).unwrap_err();
         assert!(fails("[package]\nversion = \"1\"\nversoin = 2").contains("unknown field"));
-        assert!(fails("[package]\nversion=\"1\"\n[source]\ntar=\"x\"\n[build]\ntemplate=\"make\"").contains("sha256"));
-        assert!(fails("[package]\nversion=\"1\"\n[source]\ngit=\"x\"\n[build]\ntemplate=\"make\"").contains("rev"));
-        assert!(fails("[package]\nversion=\"1\"\n[source]\npath=\"a\"\ngit=\"b\"\nrev=\"c\"").contains("exactly one"));
-        assert!(fails("[package]\nversion=\"1\"\n[build]\ntemplate=\"cargo\"").contains("build.cargo"));
+        assert!(
+            fails("[package]\nversion=\"1\"\n[source]\ntar=\"x\"\n[build]\ntemplate=\"make\"")
+                .contains("sha256")
+        );
+        assert!(
+            fails("[package]\nversion=\"1\"\n[source]\ngit=\"x\"\n[build]\ntemplate=\"make\"")
+                .contains("rev")
+        );
+        assert!(
+            fails("[package]\nversion=\"1\"\n[source]\npath=\"a\"\ngit=\"b\"\nrev=\"c\"")
+                .contains("exactly one")
+        );
+        assert!(
+            fails("[package]\nversion=\"1\"\n[build]\ntemplate=\"cargo\"").contains("build.cargo")
+        );
         assert!(fails("[package]\nversion=\"1\"\n[app]\nname=\"A\"").contains("exec"));
     }
 }

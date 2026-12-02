@@ -16,7 +16,11 @@ fn search_path() -> String {
 }
 
 fn find_programs(arguments: &Value) -> Result<String, String> {
-    let query = arguments["query"].as_str().unwrap_or("").trim().to_lowercase();
+    let query = arguments["query"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
     let apps = appinfo::installed();
     let fits = |app: &appinfo::App| {
         query.is_empty()
@@ -40,7 +44,10 @@ fn find_programs(arguments: &Value) -> Result<String, String> {
     if !commands.is_empty() {
         text.push_str("Command-line programs (they need a terminal, so they cannot be opened):\n");
         for app in &commands {
-            text.push_str(&format!("- {} ({}): {}\n", app.name, app.exec, app.description));
+            text.push_str(&format!(
+                "- {} ({}): {}\n",
+                app.name, app.exec, app.description
+            ));
         }
     }
     // The rest have no description: only their names.
@@ -74,7 +81,10 @@ fn open_program(arguments: &Value) -> Result<String, String> {
     if wanted.is_empty() {
         return Err("say which program to open".into());
     }
-    let apps: Vec<_> = appinfo::installed().into_iter().filter(|app| app.window).collect();
+    let apps: Vec<_> = appinfo::installed()
+        .into_iter()
+        .filter(|app| app.window)
+        .collect();
     let app = match appinfo::pick(&apps, wanted) {
         Ok(found) => found,
         Err(several) if several.is_empty() => {
@@ -86,7 +96,10 @@ fn open_program(arguments: &Value) -> Result<String, String> {
         }
         Err(several) => {
             let names: Vec<_> = several.iter().map(|app| app.name.as_str()).collect();
-            return Err(format!("\"{wanted}\" fits several programs: {}", names.join(", ")));
+            return Err(format!(
+                "\"{wanted}\" fits several programs: {}",
+                names.join(", ")
+            ));
         }
     };
     let opened = appinfo::desktop::open(&app.id)
@@ -113,10 +126,7 @@ fn main() {
             name: "open_program",
             description: "Opens an installed program in a new window on the desktop, by its name \
                           or what it is called (find_programs lists them).",
-            parameters: string_parameters(&[(
-                "program",
-                "The program's name, like \"Assistant\"",
-            )]),
+            parameters: string_parameters(&[("program", "The program's name, like \"Assistant\"")]),
             run: open_program,
         },
     ])

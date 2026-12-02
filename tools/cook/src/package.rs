@@ -12,7 +12,10 @@ use crate::{Cook, files};
 /// manuals and documentation, autoconf macros.
 pub fn is_dev(relative: &Path) -> bool {
     let text = relative.to_string_lossy();
-    let name = relative.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+    let name = relative
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_default();
     text.starts_with("include/")
         || text.starts_with("lib/pkgconfig/")
         || text.starts_with("share/pkgconfig/")
@@ -92,7 +95,13 @@ mod tests {
         ] {
             assert!(is_dev(Path::new(dev)), "{dev}");
         }
-        for runtime in ["bin/curl", "lib/libz.so.1.3", "share/ssl/cert.pem", "share/apps/assistant.toml", "boot/jarvis-fs"] {
+        for runtime in [
+            "bin/curl",
+            "lib/libz.so.1.3",
+            "share/ssl/cert.pem",
+            "share/apps/assistant.toml",
+            "boot/jarvis-fs",
+        ] {
             assert!(!is_dev(Path::new(runtime)), "{runtime}");
         }
     }

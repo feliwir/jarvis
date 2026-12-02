@@ -54,7 +54,9 @@ fn cook(args: Vec<String>) -> Result<(), String> {
         Some(root) => PathBuf::from(root),
         None => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
     };
-    let root = root.canonicalize().map_err(|e| format!("{}: {e}", root.display()))?;
+    let root = root
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", root.display()))?;
     let recipes = recipe::find_all(&root.join("recipes"))?;
     let (command, rest) = args.split_first().ok_or_else(usage)?;
     if command == "list" {
@@ -67,12 +69,18 @@ fn cook(args: Vec<String>) -> Result<(), String> {
         return Ok(());
     }
     // Building needs the C library (and its headers) up to date.
-    run(std::process::Command::new(root.join("tools/build-relibc.sh")).stdout(std::process::Stdio::null()), None)?;
+    run(
+        std::process::Command::new(root.join("tools/build-relibc.sh"))
+            .stdout(std::process::Stdio::null()),
+        None,
+    )?;
     let cook = Cook {
         work: root.join("target/cook"),
         toolchain: build::toolchain(&root)?,
         kernel_profile: std::env::var("JARVIS_PROFILE").unwrap_or_else(|_| "dev".into()),
-        jobs: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4),
+        jobs: std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4),
         recipes,
         root,
     };
@@ -87,7 +95,9 @@ fn cook(args: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         "image" => {
-            let [image, out] = rest else { return Err(usage()) };
+            let [image, out] = rest else {
+                return Err(usage());
+            };
             image::assemble(&cook, &PathBuf::from(image), &PathBuf::from(out))
         }
         _ => Err(usage()),

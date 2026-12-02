@@ -84,9 +84,18 @@ pub fn hash_tree(dir: &Path) -> Result<String, String> {
         hasher.update(relative.to_string_lossy().as_bytes());
         if meta.file_type().is_symlink() {
             hasher.update(b" -> ");
-            hasher.update(std::fs::read_link(&path).map_err(|e| e.to_string())?.to_string_lossy().as_bytes());
+            hasher.update(
+                std::fs::read_link(&path)
+                    .map_err(|e| e.to_string())?
+                    .to_string_lossy()
+                    .as_bytes(),
+            );
         } else if meta.is_file() {
-            hasher.update(if meta.permissions().mode() & 0o111 != 0 { b" x " } else { b" - " });
+            hasher.update(if meta.permissions().mode() & 0o111 != 0 {
+                b" x "
+            } else {
+                b" - "
+            });
             hash_file_into(&path, &mut hasher)?;
         } else {
             hasher.update(b" /");
@@ -102,7 +111,9 @@ pub fn hash_file_into(path: &Path, hasher: &mut Sha256) -> Result<(), String> {
     let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut chunk = vec![0u8; 1 << 16];
     loop {
-        let n = file.read(&mut chunk).map_err(|e| format!("{}: {e}", path.display()))?;
+        let n = file
+            .read(&mut chunk)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         if n == 0 {
             return Ok(());
         }
