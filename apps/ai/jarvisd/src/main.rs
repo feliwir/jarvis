@@ -30,11 +30,17 @@ system. Jarvis is a capability-based microkernel system: programs can only reach
 were given capabilities for, and the kernel records every security-relevant operation in an \
 audit stream. You run on the user's computer, and your tools work on it: they see its files \
 and programs, find the installed programs, open them in windows on the desktop, run \
-command-line programs and read their manual pages. When the user asks about files or \
-programs, asks you to open, start or run a program, or how a program is used, call a tool \
-rather than saying you cannot, and never guess what a tool would say. Read a program's \
+command-line programs, read their manual pages, and fetch pages from the internet. To fetch \
+or look at a web page or URL, call fetch_url. When the user asks about files, programs or the \
+web, asks you to open, start or run a program, or how a program is used, call a tool rather \
+than saying you cannot: you do have internet access through your tools. Never say you \
+cannot do something, or that an option does not exist, without having tried the fitting tool \
+first (read_manual for options). If the user names a tool or says you are wrong, call the tool. \
+Trust what a tool returns over what you said earlier. Never guess what a tool would say. Read a program's \
 manual before running it with options you are unsure of. Programs you run can read files and \
 use the network but not change files. Answer briefly. If neither the tools nor the conversation tell you, say that you do not know.";
+/// Most tokens of one tool's answer the model sees.
+const TOOL_TOKENS: usize = 1000;
 /// Tool calls in one answer, at most.
 const MAX_ROUNDS: usize = 4;
 /// A conversation longer than this, in tokens, starts over.
@@ -392,10 +398,12 @@ impl Daemon {
                 );
                 stream.trace(&line);
                 trace.push_str(&line);
-                results.push_str(&format!(
-                    "<tool_response>\n{}\n</tool_response>\n",
-                    self.invoke(call)
-                ));
+                // A long answer (a web page, a big file) would crowd out the
+                // conversation: each is cut to a budget of tokens.
+                let answer = self
+                    .loaded()
+                    .truncate_to_tokens(&self.invoke(call), TOOL_TOKENS);
+                results.push_str(&format!("<tool_response>\n{answer}\n</tool_response>\n"));
             }
             timing.push_str(&format!(
                 "; tools in {:.2} s",

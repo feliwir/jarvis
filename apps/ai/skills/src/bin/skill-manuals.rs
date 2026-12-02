@@ -111,7 +111,9 @@ fn read_manual(arguments: &Value) -> Result<String, String> {
             format!("there is no manual page for {wanted}; search_manuals finds pages")
         })?;
     let mut command = std::process::Command::new("mandoc");
-    command.args(["-T", "markdown"]).arg(&page.2);
+    // As text: mandoc writes Markdown only for mdoc(7) pages, and most
+    // pages (curl's, coreutils', clap's) are man(7).
+    command.args(["-T", "utf8", "-O", "width=100"]).arg(&page.2);
     let ran = skills::run::run(&mut command, Duration::from_secs(20), 1 << 20)?;
     if ran.code != Some(0) && ran.stdout.is_empty() {
         return Err(format!(
@@ -119,7 +121,7 @@ fn read_manual(arguments: &Value) -> Result<String, String> {
             ran.stderr.trim()
         ));
     }
-    let text = ran.stdout;
+    let text = markdown_of(&ran.stdout);
     let find = arguments["find"].as_str().unwrap_or("").trim();
     if !find.is_empty() {
         return Ok(find_in(&text, find, name, &page.1));
@@ -157,6 +159,43 @@ fn read_manual(arguments: &Value) -> Result<String, String> {
         names.join(", ")
     ));
     Ok(out)
+}
+
+/// A page as mandoc renders it for a terminal, made into Markdown the
+/// model reads well: bold and underline (letters overstruck with
+/// backspaces) removed, the header and footer lines dropped, section
+/// headings (unindented lines) as `# HEADING`, the rest unindented by its
+/// usual seven spaces.
+fn markdown_of(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c == '\u{8}' {
+            plain.pop();
+        } else {
+            plain.push(c);
+        }
+    }
+    let lines: Vec<&str> = plain.lines().collect();
+    // The first and last lines are the header (LS(1) ... LS(1)) and footer.
+    let body = match lines.len() {
+        0..=2 => &lines[..],
+        n => &lines[1..n - 1],
+    };
+    let mut out = String::new();
+    for line in body {
+        if !line.is_empty() && !line.starts_with(' ') {
+            out.push_str("# ");
+            out.push_str(line.trim());
+        } else {
+            out.push_str(line.strip_prefix("       ").unwrap_or(line).trim_end());
+        }
+        out.push('\n');
+    }
+    // Paragraphs are separated by one empty line.
+    while out.contains("\n\n\n") {
+        out = out.replace("\n\n\n", "\n\n");
+    }
+    out.trim().to_string()
 }
 
 /// The paragraphs of a rendered page that mention any of the words in
@@ -253,4 +292,21 @@ fn main() {
             run: read_manual,
         },
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::markdown_of;
+
+    #[test]
+    fn a_rendered_page_becomes_markdown() {
+        let page = "LS(1)    General Commands Manual    LS(1)\n\n\
+                    N\u{8}NA\u{8}AM\u{8}ME\u{8}E\n       ls - list\n\n\n\
+                    O\u{8}OP\u{8}PT\u{8}TI\u{8}IO\u{8}ON\u{8}NS\u{8}S\n       \
+                    -\u{8}-t\u{8}t     sort by time\n\nuutils    2026    LS(1)\n";
+        assert_eq!(
+            markdown_of(page),
+            "# NAME\nls - list\n\n# OPTIONS\n-t     sort by time"
+        );
+    }
 }

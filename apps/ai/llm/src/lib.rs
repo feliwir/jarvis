@@ -31,6 +31,9 @@ const END_OF_TURN: &str = "<|im_end|>";
 const DEFAULT_THREADS: usize = 8;
 
 /// Sets how many threads the numeric kernels use (see [`DEFAULT_THREADS`]).
+/// Most tokens fed through the model at once (see `Model::process`).
+const CHUNK: usize = 256;
+
 /// Call first thing in `main`, while the program has one thread.
 pub fn configure_threads() {
     if std::env::var_os("RAYON_NUM_THREADS").is_none() {
@@ -173,6 +176,28 @@ impl Model {
             .to_vec())
     }
 
+    /// `text` cut after its first `most` tokens, with a note that it was;
+    /// as it is if shorter.
+    pub fn truncate_to_tokens(&self, text: &str, most: usize) -> String {
+        let Ok(encoding) = self.tokenizer.encode(text, false) else {
+            return text.to_string();
+        };
+        let offsets = encoding.get_offsets();
+        if offsets.len() <= most {
+            return text.to_string();
+        }
+        let mut end = offsets[most].0.min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!(
+            "{}\n[cut off: {} of {} tokens shown]",
+            &text[..end],
+            most,
+            offsets.len()
+        )
+    }
+
     /// A new conversation with `system` as its instructions. Cloning the
     /// result is a cheap way to start many conversations from the same
     /// instructions.
@@ -211,8 +236,25 @@ impl Model {
         if new.is_empty() {
             return Err("nothing to process".into());
         }
-        let batch = start == 0 || (self.batch && matches!(conversation.weights, Weights::Qwen2(_)));
-        let logits = if batch {
+        let qwen2 = self.batch && matches!(conversation.weights, Weights::Qwen2(_));
+        let logits = if qwen2 {
+            // In chunks: attention takes memory for every new token times
+            // every token so far, so a long tool answer at once would need
+            // too much (a gigabyte for a few thousand tokens).
+            let mut last = None;
+            for (index, chunk) in new.chunks(CHUNK).enumerate() {
+                let input = Tensor::new(chunk, &self.device)
+                    .and_then(|t| t.unsqueeze(0))
+                    .map_err(error)?;
+                last = Some(
+                    conversation
+                        .weights
+                        .forward(&input, start + index * CHUNK)
+                        .map_err(error)?,
+                );
+            }
+            last.expect("at least one new token")
+        } else if start == 0 {
             let input = Tensor::new(new, &self.device)
                 .and_then(|t| t.unsqueeze(0))
                 .map_err(error)?;

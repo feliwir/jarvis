@@ -11,6 +11,8 @@ pub struct Ran {
     /// signal.
     pub code: Option<i32>,
     pub stdout: String,
+    /// The same, as the program wrote it (not necessarily UTF-8).
+    pub stdout_bytes: Vec<u8>,
     pub stderr: String,
     pub timed_out: bool,
 }
@@ -38,7 +40,7 @@ pub fn run(command: &mut Command, limit: Duration, most: usize) -> Result<Ran, S
                     kept.extend_from_slice(&chunk[..n.min(room)]);
                 }
             }
-            String::from_utf8_lossy(&kept).into_owned()
+            kept
         })
     };
     let stdout = gather(
@@ -67,10 +69,12 @@ pub fn run(command: &mut Command, limit: Duration, most: usize) -> Result<Ran, S
             Err(e) => return Err(format!("waiting for the program: {e}")),
         }
     };
+    let stdout_bytes = stdout.join().unwrap_or_default();
     Ok(Ran {
         code: status.and_then(|s| s.code()).filter(|_| !timed_out),
-        stdout: stdout.join().unwrap_or_default(),
-        stderr: stderr.join().unwrap_or_default(),
+        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+        stdout_bytes,
+        stderr: String::from_utf8_lossy(&stderr.join().unwrap_or_default()).into_owned(),
         timed_out,
     })
 }
