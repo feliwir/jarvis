@@ -42,6 +42,31 @@ index 2131b667..e7129ea6 100644
  [features]
  # to enable trace level, take out this `no_trace`
  default = ["check_against_libc_crate", "no_trace"]
+diff --git a/include/stdint.h b/include/stdint.h
+index b22b3545..7e032a59 100644
+--- a/include/stdint.h
++++ b/include/stdint.h
+@@ -238,6 +238,20 @@ typedef __UINTMAX_TYPE__ uintmax_t;
+      || defined __STDC_CONSTANT_MACROS)
+ 
+ #undef INT8_C
++/* GCC and clang 20 and later define these; older clang does not. */
++#ifndef __UINT64_C
++#define __INT8_C(c) c
++#define __INT16_C(c) c
++#define __INT32_C(c) c
++#define __INT64_C(c) c ## L
++#define __UINT8_C(c) c
++#define __UINT16_C(c) c
++#define __UINT32_C(c) c ## U
++#define __UINT64_C(c) c ## UL
++#define __INTMAX_C(c) c ## L
++#define __UINTMAX_C(c) c ## UL
++#endif
++
+ #define INT8_C(c) __INT8_C(c)
+ #undef INT16_C
+ #define INT16_C(c) __INT16_C(c)
 diff --git a/src/crt0/src/lib.rs b/src/crt0/src/lib.rs
 index fef86f62..f0b0d66a 100644
 --- a/src/crt0/src/lib.rs
