@@ -136,6 +136,14 @@ cp "$kernel" "$esp/boot/jarvis-kernel"
         cp "$apps_dir/$app" "$esp/boot/$app"
         printf '    module_path: boot():/boot/%s\n' "$app"
     done
+    # Program descriptions (app.toml next to a program's sources), named
+    # after the program's directory; init installs them in /share/apps.
+    for description in "$root"/apps/*/*/app.toml; do
+        [ -f "$description" ] || continue
+        id=$(basename "$(dirname "$description")")
+        cp "$description" "$esp/boot/$id.toml"
+        printf '    module_path: boot():/boot/%s.toml\n' "$id"
+    done
     cp "$coreutils_dir/coreutils" "$esp/boot/coreutils"
     for program in infer jarvisd; do
         cp "$infer_dir/$program" "$esp/boot/$program"

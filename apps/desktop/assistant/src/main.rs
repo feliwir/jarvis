@@ -9,14 +9,6 @@
 //! its own and hands what arrives to the window through a channel, which
 //! the window looks at on every tick.
 
-
-appinfo::app! {
-    name: "Assistant",
-    description: "Ask Jarvis questions in a window and watch the answer being written",
-    keywords: "jarvis, chat, ai, ask, help, questions",
-    window: true,
-}
-
 use std::sync::mpsc;
 
 use gfx::TextStyle;

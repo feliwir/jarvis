@@ -1,8 +1,10 @@
 [package]
 name = "appinfo"
-description = "Programs say what they are (name, what they do, whether they open a window) in their own file, and others read it there"
+description = "What the installed programs are (name, what they do, whether they open a window), from a file each ships: finding them, and asking the desktop to open one"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.3"

@@ -1,11 +1,12 @@
-//! The programs skill: finds the programs installed on the `PATH` and
-//! opens them in a window.
+//! The programs skill: finds the installed programs and opens them in a
+//! window.
 //!
-//! Nothing here lists programs: each one says what it is in its own file
-//! (`appinfo`), so a program copied into `/bin` can be found and opened.
-//! The skill sees the files through a read-only view of the root, and
-//! opens programs by asking the desktop (`appinfo::desktop`), which opens
-//! only programs that say they open a window.
+//! Nothing here lists programs: each one ships a description (`appinfo`),
+//! installed in `/share/apps`, so a program is found once it is
+//! installed. Programs without one are still named, from the `PATH`. The
+//! skill sees the files through a read-only view of the root, and opens
+//! programs by asking the desktop (`appinfo::desktop`), which opens only
+//! described programs that open a window.
 
 use serde_json::{Value, json};
 use skills::{Tool, serve, string_parameters};
@@ -16,53 +17,40 @@ fn search_path() -> String {
 
 fn find_programs(arguments: &Value) -> Result<String, String> {
     let query = arguments["query"].as_str().unwrap_or("").trim().to_lowercase();
-    let path = search_path();
-    let apps = appinfo::installed(&path);
-    let fits = |app: &appinfo::App, file: &str| {
+    let apps = appinfo::installed();
+    let fits = |app: &appinfo::App| {
         query.is_empty()
-            || appinfo::pick(
-                &[(std::path::PathBuf::from(file), app.clone())],
-                &query,
-            )
-            .is_ok()
+            || appinfo::pick(std::slice::from_ref(app), &query).is_ok()
             || app.description.to_lowercase().contains(&query)
     };
     let mut text = String::new();
-    let windows: Vec<_> = apps
-        .iter()
-        .filter(|(file, app)| app.window && fits(app, &file.to_string_lossy()))
-        .collect();
+    let windows: Vec<_> = apps.iter().filter(|app| app.window && fits(app)).collect();
     if !windows.is_empty() {
         text.push_str("Programs with a window (open_program opens these):\n");
-        for (file, app) in &windows {
+        for app in &windows {
             text.push_str(&format!(
-                "- {} ({}): {}. Also called: {}\n",
+                "- {}: {}. Also called: {}\n",
                 app.name,
-                file.display(),
                 app.description,
                 app.keywords.join(", ")
             ));
         }
     }
-    let described: Vec<_> = apps
-        .iter()
-        .filter(|(file, app)| !app.window && fits(app, &file.to_string_lossy()))
-        .collect();
-    if !described.is_empty() {
+    let commands: Vec<_> = apps.iter().filter(|app| !app.window && fits(app)).collect();
+    if !commands.is_empty() {
         text.push_str("Command-line programs (they need a terminal, so they cannot be opened):\n");
-        for (file, app) in &described {
-            text.push_str(&format!("- {} ({}): {}\n", app.name, file.display(), app.description));
+        for app in &commands {
+            text.push_str(&format!("- {} ({}): {}\n", app.name, app.exec, app.description));
         }
     }
-    // The rest say nothing about themselves: only their file names.
+    // The rest have no description: only their names.
     if query.is_empty() {
+        let path = search_path();
         let mut others: Vec<String> = Vec::new();
         for directory in path.split(':').filter(|d| !d.is_empty()) {
             for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if !apps.iter().any(|(file, _)| file.file_name() == Some(entry.file_name().as_ref()))
-                    && !others.contains(&name)
-                {
+                if !apps.iter().any(|app| app.exec == name) && !others.contains(&name) {
                     others.push(name);
                 }
             }
@@ -86,32 +74,24 @@ fn open_program(arguments: &Value) -> Result<String, String> {
     if wanted.is_empty() {
         return Err("say which program to open".into());
     }
-    let apps: Vec<_> = appinfo::installed(&search_path())
-        .into_iter()
-        .filter(|(_, app)| app.window)
-        .collect();
-    let names = || {
-        apps.iter()
-            .map(|(_, app)| app.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let (file, app) = match appinfo::pick(&apps, wanted) {
+    let apps: Vec<_> = appinfo::installed().into_iter().filter(|app| app.window).collect();
+    let app = match appinfo::pick(&apps, wanted) {
         Ok(found) => found,
         Err(several) if several.is_empty() => {
+            let names: Vec<_> = apps.iter().map(|app| app.name.as_str()).collect();
             return Err(format!(
                 "no program with a window fits \"{wanted}\". Programs with a window: {}",
-                names()
+                names.join(", ")
             ));
         }
         Err(several) => {
-            let names: Vec<_> = several.iter().map(|(_, app)| app.name.as_str()).collect();
+            let names: Vec<_> = several.iter().map(|app| app.name.as_str()).collect();
             return Err(format!("\"{wanted}\" fits several programs: {}", names.join(", ")));
         }
     };
-    let opened = appinfo::desktop::open(file)
+    let opened = appinfo::desktop::open(&app.id)
         .map_err(|why| format!("could not open {}: {why}", app.name))?;
-    Ok(format!("Opened {opened} ({}) in a new window.", file.display()))
+    Ok(format!("Opened {opened} in a new window."))
 }
 
 fn main() {

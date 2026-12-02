@@ -1,0 +1,7 @@
+# What the assistant is, for whoever looks for programs (the assistant's
+# programs skill, the desktop). Installed as /share/apps/assistant.toml.
+name = "Assistant"
+description = "Ask Jarvis questions in a window and watch the answer being written"
+keywords = ["jarvis", "chat", "ai", "ask", "help", "questions"]
+exec = "assistant"
+window = true

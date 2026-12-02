@@ -1,8 +1,9 @@
 //! Opening programs on request (see `appinfo::desktop`): from the
 //! assistant's skill that opens programs, say, and later a launcher.
 //!
-//! Only programs that say in their own file that they open a window are
-//! opened (`appinfo`), so a request cannot run anything else.
+//! A request names an installed description (`appinfo`); only programs
+//! it says open a window are opened, so a request cannot run anything
+//! else.
 
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd};
@@ -83,7 +84,7 @@ impl Launcher {
             let (mut stream, got) = self.pending.swap_remove(index);
             let line = String::from_utf8_lossy(&got);
             let answer = match line.trim_end().split_once(' ') {
-                Some(("open", path)) => match self.open(Path::new(path)) {
+                Some(("open", id)) => match self.open(id) {
                     Ok(name) => format!("ok {name}\n"),
                     Err(why) => format!("error {why}\n"),
                 },
@@ -94,19 +95,26 @@ impl Launcher {
         }
     }
 
-    /// Opens the program at `path` if it says it opens a window.
-    fn open(&self, path: &Path) -> Result<String, String> {
-        if !path.is_absolute() {
-            return Err(format!("{} is not a full path", path.display()));
+    /// Opens the program described as `id`, if the description says it
+    /// opens a window.
+    fn open(&self, id: &str) -> Result<String, String> {
+        if id.is_empty() || id.contains('/') || id.starts_with('.') {
+            return Err(format!("{id:?} is not a program's id"));
         }
-        let app = appinfo::read(path)
-            .ok_or_else(|| format!("{} does not say what it is", path.display()))?;
+        let app = appinfo::installed()
+            .into_iter()
+            .find(|app| app.id == id)
+            .ok_or_else(|| format!("no program is described as {id}"))?;
         if !app.window {
             return Err(format!("{} does not open a window", app.name));
         }
-        start(&path.to_string_lossy(), &[], &self.display, &self.runtime)
+        let path = std::env::var("PATH").unwrap_or_else(|_| "/bin".into());
+        let program = app
+            .program(&path)
+            .ok_or_else(|| format!("{} is not installed ({})", app.name, app.exec))?;
+        start(&program.to_string_lossy(), &[], &self.display, &self.runtime)
             .map_err(|e| format!("cannot start {}: {e}", app.name))?;
-        eprintln!("desktop: opened {} ({})", app.name, path.display());
+        eprintln!("desktop: opened {} ({})", app.name, program.display());
         Ok(app.name)
     }
 }

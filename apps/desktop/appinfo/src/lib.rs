@@ -1,263 +1,133 @@
-//! What a program is, written into the program's own file.
+//! What the installed programs are.
 //!
-//! A program declares itself with [`app!`]: a name for people, what it
-//! does, words it is known by, and whether it opens a window. The macro
-//! puts that into an ELF section of its own, `.jarvis.app`, so it travels
-//! with the file: copy a program into a directory on the `PATH` and it can
-//! be found, with no list to keep up to date. [`read`] gets it back from
-//! a file without running it.
+//! Each program that wants to be found ships a description, a TOML file
+//! installed as `<id>.toml` in an applications directory (`/share/apps`,
+//! or those in `APPS_PATH`, separated by colons):
 //!
-//! The section holds lines of `key=value` (UTF-8): `name`, `description`,
-//! `keywords` (comma-separated) and `window` (`yes` or `no`).
+//! ```toml
+//! name = "Assistant"
+//! description = "Ask Jarvis questions in a window"
+//! keywords = ["chat", "ai"]
+//! exec = "assistant"   # a program on the PATH, or a full path
+//! window = true        # opens a window, rather than running in a terminal
+//! ```
+//!
+//! No list is kept anywhere: a program is found because its description
+//! is installed. [`installed`] reads them all, [`pick`] finds the one
+//! someone means, and [`desktop::open`] asks the desktop to open it.
 
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-/// The section's name.
-pub const SECTION: &str = ".jarvis.app";
+use serde::Deserialize;
 
-/// What a program says it is.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Where descriptions are, when `APPS_PATH` does not say.
+pub const APPS_PATH: &str = "/share/apps";
+
+/// What a program is, from its description.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct App {
+    /// The description's file name without `.toml`.
+    #[serde(skip)]
+    pub id: String,
     pub name: String,
+    #[serde(default)]
     pub description: String,
+    #[serde(default)]
     pub keywords: Vec<String>,
+    /// The program to run: a name on the `PATH`, or a full path.
+    pub exec: String,
     /// Opens a window (needs a desktop), rather than running in a terminal.
+    #[serde(default)]
     pub window: bool,
 }
 
 impl App {
-    /// Reads the section's text.
-    pub fn parse(text: &str) -> Option<Self> {
-        let mut app = App::default();
-        for line in text.lines() {
-            let Some((key, value)) = line.split_once('=') else {
-                continue;
-            };
-            match key.trim() {
-                "name" => app.name = value.trim().to_string(),
-                "description" => app.description = value.trim().to_string(),
-                "keywords" => {
-                    app.keywords = value
-                        .split(',')
-                        .map(|k| k.trim().to_string())
-                        .filter(|k| !k.is_empty())
-                        .collect()
-                }
-                "window" => app.window = value.trim() == "yes",
-                _ => {}
-            }
+    /// Reads a description; `id` is its file name without `.toml`.
+    pub fn parse(id: &str, text: &str) -> Result<Self, String> {
+        let mut app: App = toml::from_str(text).map_err(|e| e.to_string())?;
+        if app.name.trim().is_empty() || app.exec.trim().is_empty() {
+            return Err("a description needs a name and exec".into());
         }
-        (!app.name.is_empty()).then_some(app)
+        app.id = id.to_string();
+        Ok(app)
     }
-}
 
-/// Declares what this program is. Put it once in the program, outside any
-/// function:
-///
-/// ```ignore
-/// appinfo::app! {
-///     name: "Assistant",
-///     description: "Ask Jarvis questions and see its answers",
-///     keywords: "chat, ai, help",
-///     window: true,
-/// }
-/// ```
-#[macro_export]
-macro_rules! app {
-    (
-        name: $name:literal,
-        description: $description:literal,
-        keywords: $keywords:literal,
-        window: $window:tt $(,)?
-    ) => {
-        const _: () = {
-            const TEXT: &str = concat!(
-                "name=", $name, "\n",
-                "description=", $description, "\n",
-                "keywords=", $keywords, "\n",
-                "window=", $crate::__yes_no!($window), "\n",
-            );
-            #[used]
-            #[unsafe(link_section = ".jarvis.app")]
-            static APP: [u8; TEXT.len()] = $crate::__bytes(TEXT);
-        };
-    };
-}
-
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __yes_no {
-    (true) => {
-        "yes"
-    };
-    (false) => {
-        "no"
-    };
-}
-
-#[doc(hidden)]
-pub const fn __bytes<const N: usize>(text: &str) -> [u8; N] {
-    let mut out = [0u8; N];
-    let bytes = text.as_bytes();
-    let mut index = 0;
-    while index < N {
-        out[index] = bytes[index];
-        index += 1;
-    }
-    out
-}
-
-/// Most the section may hold; more is not a program description.
-const MOST: u64 = 4096;
-
-/// What the program at `path` says it is: `None` if it is not an ELF
-/// program or says nothing. Reads only the headers and the section.
-pub fn read(path: &Path) -> Option<App> {
-    let mut file = File::open(path).ok()?;
-    let mut header = [0u8; 64];
-    file.read_exact(&mut header).ok()?;
-    // 64-bit little-endian ELF.
-    if &header[..4] != b"\x7fELF" || header[4] != 2 || header[5] != 1 {
-        return None;
-    }
-    let u16_at = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
-    let u32_at = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
-    let u64_at = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
-    let table = u64_at(&header, 0x28);
-    let entry_size = u16_at(&header, 0x3a) as usize;
-    let count = u16_at(&header, 0x3c) as usize;
-    let names_index = u16_at(&header, 0x3e) as usize;
-    if entry_size < 64 || count == 0 || count > 4096 || names_index >= count {
-        return None;
-    }
-    let mut sections = vec![0u8; entry_size * count];
-    file.seek(SeekFrom::Start(table)).ok()?;
-    file.read_exact(&mut sections).ok()?;
-    let section = |index: usize| &sections[index * entry_size..(index + 1) * entry_size];
-    // (name offset, file offset, size)
-    let describe = |s: &[u8]| (u32_at(s, 0) as u64, u64_at(s, 0x18), u64_at(s, 0x20));
-    let (_, names_at, names_size) = describe(section(names_index));
-    if names_size > 1 << 20 {
-        return None;
-    }
-    let mut names = vec![0u8; names_size as usize];
-    file.seek(SeekFrom::Start(names_at)).ok()?;
-    file.read_exact(&mut names).ok()?;
-    for index in 0..count {
-        let (name, at, size) = describe(section(index));
-        let name = names.get(name as usize..)?;
-        let end = name.iter().position(|&b| b == 0)?;
-        if &name[..end] != SECTION.as_bytes() || size > MOST {
-            continue;
+    /// The program file to run, found on `path` (a `PATH` value) if `exec`
+    /// is only a name.
+    pub fn program(&self, path: &str) -> Option<PathBuf> {
+        if self.exec.contains('/') {
+            let file = PathBuf::from(&self.exec);
+            return file.is_file().then_some(file);
         }
-        let mut text = vec![0u8; size as usize];
-        file.seek(SeekFrom::Start(at)).ok()?;
-        file.read_exact(&mut text).ok()?;
-        return App::parse(std::str::from_utf8(&text).ok()?);
+        path.split(':')
+            .filter(|d| !d.is_empty())
+            .map(|d| Path::new(d).join(&self.exec))
+            .find(|file| file.is_file())
     }
-    None
 }
 
-/// Every program in the directories of `path` (a `PATH` value) that says
-/// what it is, with its file; the first of a name wins, as on the `PATH`.
-pub fn installed(path: &str) -> Vec<(std::path::PathBuf, App)> {
-    let mut found: Vec<(std::path::PathBuf, App)> = Vec::new();
-    for directory in path.split(':').filter(|d| !d.is_empty()) {
+/// The applications directories, from `APPS_PATH`.
+pub fn directories() -> String {
+    std::env::var("APPS_PATH").unwrap_or_else(|_| APPS_PATH.into())
+}
+
+/// Every description in the directories of `directories` (colon-separated);
+/// the first of an id wins. Files that are not descriptions are skipped,
+/// with what is wrong in the second list.
+pub fn installed_in(directories: &str) -> (Vec<App>, Vec<String>) {
+    let mut apps: Vec<App> = Vec::new();
+    let mut problems = Vec::new();
+    for directory in directories.split(':').filter(|d| !d.is_empty()) {
         let Ok(entries) = std::fs::read_dir(directory) else {
             continue;
         };
-        let mut files: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
         files.sort();
         for file in files {
-            let taken = found
-                .iter()
-                .any(|(other, _)| other.file_name() == file.file_name());
-            if taken {
+            if file.extension().is_none_or(|e| e != "toml") {
                 continue;
             }
-            if let Some(app) = read(&file) {
-                found.push((file, app));
+            let Some(id) = file.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if apps.iter().any(|app| app.id == id) {
+                continue;
+            }
+            match std::fs::read_to_string(&file)
+                .map_err(|e| e.to_string())
+                .and_then(|text| App::parse(id, &text))
+            {
+                Ok(app) => apps.push(app),
+                Err(why) => problems.push(format!("{}: {why}", file.display())),
             }
         }
     }
-    found
+    (apps, problems)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    crate::app! {
-        name: "Test program",
-        description: "Checks that a program can say what it is",
-        keywords: "test, check",
-        window: true,
-    }
-
-    #[test]
-    fn a_program_reads_what_it_says_it_is() {
-        let me = std::env::current_exe().unwrap();
-        let app = read(&me).expect("the test binary describes itself");
-        assert_eq!(app.name, "Test program");
-        assert_eq!(app.keywords, ["test", "check"]);
-        assert!(app.window);
-    }
-
-    fn app(path: &str, name: &str, keywords: &[&str]) -> (std::path::PathBuf, App) {
-        let app = App {
-            name: name.into(),
-            keywords: keywords.iter().map(|k| k.to_string()).collect(),
-            window: true,
-            ..App::default()
-        };
-        (path.into(), app)
-    }
-
-    #[test]
-    fn a_program_is_picked_by_name_file_or_keyword() {
-        let apps = [
-            app("/bin/assistant", "Assistant", &["chat", "ai"]),
-            app("/bin/term", "Terminal", &["shell", "console"]),
-        ];
-        let name = |r: Result<&(std::path::PathBuf, App), _>| r.map(|(_, a)| a.name.clone());
-        assert_eq!(name(pick(&apps, "Assistant")), Ok("Assistant".into()));
-        assert_eq!(name(pick(&apps, "term")), Ok("Terminal".into()));
-        assert_eq!(name(pick(&apps, "shell")), Ok("Terminal".into()));
-        assert_eq!(name(pick(&apps, "the terminal")), Ok("Terminal".into()));
-        assert_eq!(name(pick(&apps, "an AI chat window")), Ok("Assistant".into()));
-        assert!(pick(&apps, "paint").unwrap_err().is_empty());
-    }
-
-    #[test]
-    fn other_files_say_nothing() {
-        assert_eq!(read(Path::new("Cargo.toml")), None);
-    }
+/// Every installed description (see [`installed_in`]).
+pub fn installed() -> Vec<App> {
+    installed_in(&directories()).0
 }
 
 /// The program among `apps` that `wanted` (words a person or the
-/// assistant used: "assistant", "the chat", "/bin/assistant") means.
-/// `Err` holds the candidates that fit equally well, none if none fits.
-pub fn pick<'a>(
-    apps: &'a [(std::path::PathBuf, App)],
-    wanted: &str,
-) -> Result<&'a (std::path::PathBuf, App), Vec<&'a (std::path::PathBuf, App)>> {
+/// assistant used: "assistant", "the chat") means. `Err` holds the
+/// candidates that fit equally well, none if none fits.
+pub fn pick<'a>(apps: &'a [App], wanted: &str) -> Result<&'a App, Vec<&'a App>> {
     let wanted = wanted.trim().to_lowercase();
-    let score = |(path, app): &(std::path::PathBuf, App)| -> u32 {
+    let score = |app: &App| -> u32 {
         let name = app.name.to_lowercase();
-        let file = path
-            .file_name()
-            .map(|f| f.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
+        let id = app.id.to_lowercase();
+        let exec = app.exec.to_lowercase();
         let keywords: Vec<String> = app.keywords.iter().map(|k| k.to_lowercase()).collect();
         if wanted.is_empty() {
             0
-        } else if wanted == name || wanted == file || path.to_string_lossy() == wanted {
+        } else if wanted == name || wanted == id || wanted == exec {
             4
         } else if keywords.contains(&wanted) {
             3
-        } else if wanted.contains(&name) || name.contains(&wanted) || wanted.contains(&file) {
+        } else if wanted.contains(&name) || name.contains(&wanted) || wanted.contains(&id) {
             2
         } else if wanted
             .split(|c: char| !c.is_alphanumeric())
@@ -269,7 +139,7 @@ pub fn pick<'a>(
         }
     };
     let best = apps.iter().map(score).max().unwrap_or(0);
-    let top: Vec<_> = apps.iter().filter(|a| best > 0 && score(a) == best).collect();
+    let top: Vec<&App> = apps.iter().filter(|a| best > 0 && score(a) == best).collect();
     match top.as_slice() {
         [one] => Ok(one),
         _ => Err(top),
@@ -279,9 +149,10 @@ pub fn pick<'a>(
 /// Asking the desktop to open a program in a window.
 ///
 /// The desktop listens on `$XDG_RUNTIME_DIR/jarvis-desktop` (a Unix
-/// stream socket). A request is one line, `open <path>`; the answer is one
-/// line, `ok <name>` or `error <why>`. The desktop opens only programs
-/// that say they open a window ([`App::window`]).
+/// stream socket). A request is one line, `open <id>`, naming an
+/// installed description; the answer is one line, `ok <name>` or
+/// `error <why>`. The desktop reads the description itself and opens
+/// only programs it says open a window.
 pub mod desktop {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
@@ -296,13 +167,13 @@ pub mod desktop {
         Some(Path::new(&runtime).join(SOCKET))
     }
 
-    /// Asks the desktop to open the program at `path`; returns the name
-    /// it opened it as.
-    pub fn open(path: &Path) -> Result<String, String> {
+    /// Asks the desktop to open the program described as `id`; returns
+    /// the name it opened it as.
+    pub fn open(id: &str) -> Result<String, String> {
         let socket = socket().ok_or("XDG_RUNTIME_DIR is not set, so there is no desktop to ask")?;
         let mut stream = UnixStream::connect(&socket)
             .map_err(|e| format!("no desktop is running ({}: {e})", socket.display()))?;
-        writeln!(stream, "open {}", path.display()).map_err(|e| e.to_string())?;
+        writeln!(stream, "open {id}").map_err(|e| e.to_string())?;
         let mut answer = String::new();
         BufReader::new(stream)
             .read_line(&mut answer)
@@ -313,5 +184,71 @@ pub mod desktop {
             Some(("error", why)) => Err(why.to_string()),
             _ => Err(format!("the desktop answered {answer:?}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(id: &str, name: &str, keywords: &[&str]) -> App {
+        App {
+            id: id.into(),
+            name: name.into(),
+            exec: id.into(),
+            keywords: keywords.iter().map(|k| k.to_string()).collect(),
+            window: true,
+            ..App::default()
+        }
+    }
+
+    #[test]
+    fn a_description_is_read() {
+        let text = "name = \"Assistant\"\ndescription = \"Ask\"\nkeywords = [\"chat\"]\n\
+                    exec = \"assistant\"\nwindow = true\n";
+        let app = App::parse("assistant", text).unwrap();
+        assert_eq!(app.id, "assistant");
+        assert_eq!(app.keywords, ["chat"]);
+        assert!(app.window);
+        assert!(App::parse("x", "name = \"X\"").is_err(), "exec is needed");
+        assert!(App::parse("x", "name = \"X\"\nexec = \"x\"\nwindw = true").is_err());
+    }
+
+    #[test]
+    fn the_shipped_descriptions_are_valid() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for file in ["desktop/assistant/app.toml"] {
+            let text = std::fs::read_to_string(root.join(file)).unwrap();
+            App::parse("test", &text).unwrap_or_else(|e| panic!("{file}: {e}"));
+        }
+    }
+
+    #[test]
+    fn descriptions_are_found_in_their_directories() {
+        let dir = std::env::temp_dir().join(format!("appinfo-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.toml"), "name = \"A\"\nexec = \"a\"\n").unwrap();
+        std::fs::write(dir.join("broken.toml"), "name = 3").unwrap();
+        std::fs::write(dir.join("notes.txt"), "not a description").unwrap();
+        let (apps, problems) = installed_in(dir.to_str().unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].id, "a");
+        assert_eq!(problems.len(), 1);
+    }
+
+    #[test]
+    fn a_program_is_picked_by_name_id_or_keyword() {
+        let apps = [
+            app("assistant", "Assistant", &["chat", "ai"]),
+            app("term", "Terminal", &["shell", "console"]),
+        ];
+        let name = |r: Result<&App, _>| r.map(|a| a.name.clone());
+        assert_eq!(name(pick(&apps, "Assistant")), Ok("Assistant".into()));
+        assert_eq!(name(pick(&apps, "term")), Ok("Terminal".into()));
+        assert_eq!(name(pick(&apps, "shell")), Ok("Terminal".into()));
+        assert_eq!(name(pick(&apps, "the terminal")), Ok("Terminal".into()));
+        assert_eq!(name(pick(&apps, "an AI chat window")), Ok("Assistant".into()));
+        assert!(pick(&apps, "paint").unwrap_err().is_empty());
     }
 }

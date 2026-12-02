@@ -3154,7 +3154,8 @@ const PIPED: u64 = 300_000;
 const SCRATCH: u64 = 0x7000_0000;
 
 /// Copies every boot program into /bin, so programs can be started by
-/// path.
+/// path, and the programs' descriptions (`*.toml`, see the `appinfo`
+/// library) into /share/apps.
 fn install_programs(
     table: &BootTable,
     buffer: &mut MessageBuffer,
@@ -3163,18 +3164,25 @@ fn install_programs(
 ) {
     use jarvis_user::file::{CREATE, TRUNCATE_ON_OPEN, WRITE_ACCESS};
     checks.check(root.mkdir(buffer, "bin", 0o755).is_ok(), "make /bin");
+    checks.check(
+        root.mkdir(buffer, "share", 0o755).is_ok() && root.mkdir(buffer, "share/apps", 0o755).is_ok(),
+        "make /share/apps",
+    );
     let mut installed = 0;
+    let mut described = 0;
     for entry in table
         .entries()
         .iter()
         .filter(|entry| entry.kind == jarvis_user::ObjectKind::Memory)
     {
         let Some(image) = entry.cap() else { continue };
-        let mut path = [0u8; 4 + boot::NAME_LEN];
-        path[..4].copy_from_slice(b"bin/");
         let name = entry.name().as_bytes();
-        path[4..4 + name.len()].copy_from_slice(name);
-        let Ok(path) = core::str::from_utf8(&path[..4 + name.len()]) else {
+        let description = name.ends_with(b".toml");
+        let directory: &[u8] = if description { b"share/apps/" } else { b"bin/" };
+        let mut path = [0u8; 11 + boot::NAME_LEN];
+        path[..directory.len()].copy_from_slice(directory);
+        path[directory.len()..directory.len() + name.len()].copy_from_slice(name);
+        let Ok(path) = core::str::from_utf8(&path[..directory.len() + name.len()]) else {
             continue;
         };
         let copied = (|| {
@@ -3188,7 +3196,7 @@ fn install_programs(
                     buffer,
                     path,
                     CREATE | TRUNCATE_ON_OPEN | WRITE_ACCESS,
-                    0o755,
+                    if description { 0o644 } else { 0o755 },
                 )
                 .ok()?;
             let written = file.write(buffer, bytes);
@@ -3196,10 +3204,17 @@ fn install_programs(
             written.ok()
         })();
         let _ = unmap(SCRATCH);
-        checks.check(copied.is_some(), "copy a boot program into /bin");
-        installed += 1;
+        checks.check(copied.is_some(), "install a boot program or description");
+        if description {
+            described += 1;
+        } else {
+            installed += 1;
+        }
     }
-    let _ = println!(checks.console, "installed {installed} programs in /bin");
+    let _ = println!(
+        checks.console,
+        "installed {installed} programs in /bin, {described} descriptions in /share/apps"
+    );
 
     // Each coreutils program is a name for the one multi-call binary,
     // which looks at the name it was started under.

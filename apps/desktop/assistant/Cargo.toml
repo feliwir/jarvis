@@ -8,7 +8,6 @@ license.workspace = true
 [dependencies]
 gfx = { path = "../gfx" }
 ui = { path = "../ui" }
-appinfo = { path = "../appinfo" }
 libc = "0.2"
 
 [target.'cfg(target_os = "redox")'.dependencies]
