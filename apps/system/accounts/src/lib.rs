@@ -7,7 +7,6 @@
 //! `crypt_r`. An empty hash means no password; one starting with `!` or
 //! `*` means the account is locked.
 
-#[cfg(target_os = "redox")]
 /// The programs' command lines (clap), also for their manual pages.
 pub mod cli;
 

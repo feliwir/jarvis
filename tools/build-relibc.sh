@@ -46,7 +46,7 @@ if [ "$(cat "$stamp" 2>/dev/null)" != "$want" ]; then
     git fetch --quiet origin "$commit" 2>/dev/null || true
     git checkout --quiet --force "$commit"
     git clean --quiet -fd -- src
-    git submodule --quiet update --init dlmalloc-rs
+    git submodule --quiet update --init dlmalloc-rs openlibm
     if [ "$(git rev-parse HEAD)" != "$commit" ]; then
         echo "relibc: expected commit $commit" >&2
         exit 1
