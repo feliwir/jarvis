@@ -137,7 +137,7 @@ programs on top.
 | `crates/lib/user` | Runtime for userspace programs: system calls, the program loader, heap, server clients |
 | `crates/lib/ipc` | Queues and pipes in shared memory |
 | `crates/lib/tmpfs` | The in-memory file system tree |
-| `crates/lib/tty` | The terminal line discipline |
+| `crates/lib/tty` | The terminal line discipline, and pseudo-terminals' state |
 | `crates/lib/ext2` | The ext2 file system, over any byte-addressed device |
 | **`crates/servers/`** | **System servers, each a userspace process** |
 | `crates/servers/init` | The first process: starts the servers and runs the boot checks |
@@ -145,7 +145,7 @@ programs on top.
 | `crates/servers/fs` | The file system server: the root tree, mount points |
 | `crates/servers/ext2fs` | The ext2 file system server |
 | `crates/servers/console` | The terminal server |
-| `crates/servers/pipe` | Pipes, the null device and random bytes |
+| `crates/servers/pipe` | Pipes, pseudo-terminals, the null device and random bytes |
 | `crates/servers/net` | The network server: TCP/IP (smoltcp) with DHCP, TCP and UDP sockets as files |
 | `crates/servers/local` | The local socket server: Unix domain stream sockets, with descriptors passed along |
 | **`crates/drivers/`** | **Device drivers, in userspace** |
@@ -160,7 +160,7 @@ programs on top.
 | **`apps/`** | **Unix programs in Rust, built with `std` against relibc (a workspace of their own)** |
 | `apps/ai` | The assistant: `jarvisd`, the AI daemon; `jarvis`, its frontend; `skills`, the skill services; `llm`, the model library with conversations; `infer`, one-off inference |
 | `apps/system` | `jsh`, the shell; `accounts` (`login`, `passwd`, `useradd`, `userdel`, `su`, `id`); `native`, native calls for `std` programs |
-| `apps/desktop` | Graphics: `gfx`, drawing on the CPU (vello_cpu, parley, bundled fonts); `ui`, the toolkit (declarative views, Wayland client); `desktop`, the Wayland compositor and shell; `assistant`, the assistant in a window; `appinfo`, the programs' descriptions (from their recipes' `[app]`) |
+| `apps/desktop` | Graphics: `gfx`, drawing on the CPU (vello_cpu, parley, bundled fonts); `ui`, the toolkit (declarative views, Wayland client); `desktop`, the Wayland compositor and shell; `assistant`, the assistant in a window; `terminal`, a terminal emulator (alacritty_terminal); `appinfo`, the programs' descriptions (from their recipes' `[app]`) |
 | `apps/tests` | `hello`, a test of `std`; `bench`, benchmarks |
 | `fuzz` | Fuzz targets: the capability store (`kcore`) and the ELF parser (`abi`) |
 | `recipes/` | One directory per package, with its `recipe.toml`: Jarvis's own programs and servers (pointing at their sources), programs and libraries from elsewhere (curl, rustls-ffi, zlib, coreutils, CA certificates), and the meta packages `base` and `desktop-session` |
@@ -252,7 +252,7 @@ sudo apt install qemu-system-x86 ovmf
 | `cargo run-x86` | Boots them in QEMU and runs the boot checks; from a terminal, then a login prompt (root has no password until set with `passwd`; Ctrl-D at the prompt powers off) |
 | `cargo run-x86 -- checks` | Only the checks; exits 0 if every one passes |
 | `cargo run-x86 -- shell` | Brings the system up and opens the shell, without the checks (`-- checks shell` runs them first) |
-| `cargo run-x86 -- desktop` | Brings the system up with the graphical desktop in a QEMU window: the assistant in a window; the terminal's login once it ends (`desktop-debug` adds its logs) |
+| `cargo run-x86 -- desktop` | Brings the system up with the graphical desktop in a QEMU window: the assistant in a window (ask it to open a terminal); the terminal's login once it ends (`desktop-debug` adds its logs) |
 | `cd fuzz && cargo +nightly fuzz run cspace` | Fuzzes the capability store against a model; `elf` fuzzes the program loader's parser. Needs `cargo install cargo-fuzz` and a nightly toolchain |
 | `MIRIFLAGS=-Zmiri-ignore-leaks cargo +nightly miri test -p jarvis-kcore --lib` | Runs the tests of the kernel's portable logic under Miri, which checks their unsafe code. Needs `rustup +nightly component add miri` |
 | `cargo kani -p jarvis-abi -p jarvis-kcore` | Checks the proofs: the packing of system-call arguments, the frame allocator, the kernel heap and the audit ring. Needs `cargo install --locked kani-verifier && cargo kani setup` |
@@ -392,8 +392,10 @@ editing itself is tested on the host.
   `e2fsck`. ext2 images must be made without directory indexes
   (`mke2fs -O ^dir_index`).
 - Signals are not delivered asynchronously: `kill` ends the target, and
-  handlers only run for signals a process raises itself. Ctrl-C does not
-  interrupt a program yet.
+  handlers only run for signals a process raises itself. Ctrl-C ends the
+  foreground program in the desktop's terminal (jsh gives each pipeline a
+  process group of its own), not yet on the serial console; there is no
+  SIGWINCH, so a program learns a terminal's size when it asks.
 - `fork` only supports fork-then-exec. While a child's branch runs, other
   threads of the parent see its file descriptor table.
 - Graphics run on the CPU, on the firmware's framebuffer at the size it
@@ -447,7 +449,7 @@ editing itself is tested on the host.
 | 7 | AI daemon with a text frontend: local model, conversations, skills as services with tool calls, Unix users and login (done so far); next: approvals for skills that act, long-term memory |
 | 7b | Networking: virtio network, TCP/IP with DHCP, TCP and UDP sockets, TLS with rustls (done so far); next: remote model providers, a WebAssembly runtime with WASI |
 | 8 | Just-in-time apps: generate, review, approve, launch |
-| 9 | Graphics: framebuffer, input, Unix sockets and memory files, a Wayland compositor, a UI toolkit, the assistant in a window (done so far); next: a login screen, a terminal, virtio-gpu, PS/2 |
+| 9 | Graphics: framebuffer, input, Unix sockets and memory files, a Wayland compositor, a UI toolkit, the assistant in a window, a terminal on pseudo-terminals (done so far); next: a login screen, virtio-gpu, PS/2 |
 | 10 | aarch64 and riscv64, real hardware |
 
 Virtio block is in milestone 6, next to virtio networking, since both need
