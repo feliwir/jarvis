@@ -1,0 +1,13 @@
+[package]
+version = "0.0.1"
+description = "Asks the AI daemon from the shell"
+
+[source]
+# Jarvis's own: built from this repository.
+path = "apps/ai/jarvis"
+
+[build]
+template = "cargo"
+
+[build.cargo]
+package = "jarvis"

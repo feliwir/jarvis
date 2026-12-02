@@ -1,9 +1,0 @@
-[package]
-version = "0.0.1"
-description = "Asks the AI daemon from the shell"
-
-[build]
-template = "cargo"
-
-[build.cargo]
-package = "jarvis"

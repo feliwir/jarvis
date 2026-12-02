@@ -218,11 +218,10 @@ mod tests {
     #[test]
     fn the_shipped_descriptions_are_valid() {
         // Every recipe's [app] section (tools/cook writes it to
-        // /share/apps): recipes next to the programs in apps/, and in
-        // recipes/.
+        // /share/apps).
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let mut checked = 0;
-        let mut stack = vec![root.join("apps"), root.join("recipes")];
+        let mut stack = vec![root.join("recipes")];
         while let Some(dir) = stack.pop() {
             for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
                 let path = entry.path();

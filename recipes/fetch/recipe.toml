@@ -1,0 +1,13 @@
+[package]
+version = "0.0.1"
+description = "Fetches a URL over HTTP or HTTPS (Rust, rustls)"
+
+[source]
+# Jarvis's own: built from this repository.
+path = "apps/system/fetch"
+
+[build]
+template = "cargo"
+
+[build.cargo]
+package = "fetch"

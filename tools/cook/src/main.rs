@@ -1,10 +1,10 @@
 //! cook: builds Jarvis's packages from recipes, and system images from
 //! packages.
 //!
-//! Recipes (`recipe.toml`) are found under `recipes/` (programs from
-//! elsewhere) and next to the sources of Jarvis's own programs in `apps/`
-//! and `crates/`. See `recipe.rs` for the format and the README for the
-//! whole picture.
+//! Recipes are in `recipes/<name>/recipe.toml`, for programs from
+//! elsewhere and Jarvis's own alike (those point at their sources in
+//! `apps/` and `crates/`). See `recipe.rs` for the format and the README
+//! for the whole picture.
 //!
 //! ```text
 //! cook build NAME...        build packages and what they depend on
@@ -55,7 +55,7 @@ fn cook(args: Vec<String>) -> Result<(), String> {
         None => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
     };
     let root = root.canonicalize().map_err(|e| format!("{}: {e}", root.display()))?;
-    let recipes = recipe::find_all(&[root.join("recipes"), root.join("apps"), root.join("crates")])?;
+    let recipes = recipe::find_all(&root.join("recipes"))?;
     let (command, rest) = args.split_first().ok_or_else(usage)?;
     if command == "list" {
         print!("{}", build::describe(&recipes));

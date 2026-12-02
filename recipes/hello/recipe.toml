@@ -1,0 +1,13 @@
+[package]
+version = "0.0.1"
+description = "A Rust std test program for the boot checks"
+
+[source]
+# Jarvis's own: built from this repository.
+path = "apps/tests/hello"
+
+[build]
+template = "cargo"
+
+[build.cargo]
+package = "hello"

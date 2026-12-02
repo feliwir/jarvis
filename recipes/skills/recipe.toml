@@ -1,0 +1,14 @@
+[package]
+version = "0.0.1"
+description = "The assistant's skills: tools over programs, files and the system"
+
+[source]
+# Jarvis's own: built from this repository.
+path = "apps/ai/skills"
+
+[build]
+template = "cargo"
+
+[build.cargo]
+package = "skills"
+bins = ["skill-system", "skill-files", "skill-programs"]

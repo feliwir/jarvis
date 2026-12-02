@@ -1,0 +1,14 @@
+[package]
+version = "0.0.1"
+description = "Accounts: login, passwd, useradd, userdel, su, id"
+
+[source]
+# Jarvis's own: built from this repository.
+path = "apps/system/accounts"
+
+[build]
+template = "cargo"
+
+[build.cargo]
+package = "accounts"
+bins = ["login", "passwd", "useradd", "userdel", "su", "id"]

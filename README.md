@@ -160,7 +160,7 @@ programs on top.
 | `apps/desktop` | Graphics: `gfx`, drawing on the CPU (vello_cpu, parley, bundled fonts); `ui`, the toolkit (declarative views, Wayland client); `desktop`, the Wayland compositor and shell; `assistant`, the assistant in a window; `appinfo`, the programs' descriptions (from their recipes' `[app]`) |
 | `apps/tests` | `hello`, a test of `std`; `bench`, benchmarks |
 | `fuzz` | Fuzz targets: the capability store (`kcore`) and the ELF parser (`abi`) |
-| `recipes/` | Recipes for programs and libraries from elsewhere (curl, OpenSSL, zlib, coreutils, CA certificates) and the meta packages `base` and `desktop-session`; Jarvis's own programs have theirs next to their sources (`recipe.toml` in `apps/` and `crates/`) |
+| `recipes/` | One directory per package, with its `recipe.toml`: Jarvis's own programs and servers (pointing at their sources), programs and libraries from elsewhere (curl, OpenSSL, zlib, coreutils, CA certificates), and the meta packages `base` and `desktop-session` |
 | `images/` | Images: which packages a system boots with (`default`, `minimal`) |
 | `tools/cook` | Builds packages from recipes and images from packages (see below) |
 | `tools/run-x86.sh` | Has cook build the image, then boots it with the kernel in QEMU via Limine and UEFI |
@@ -187,8 +187,8 @@ its own format):
   needs to build (`[build] dependencies`: their headers and libraries are
   in its sysroot) and what it needs at run time (`[package]
   dependencies`: installed along with it). Programs with a window add an
-  `[app]` description. Recipes of Jarvis's own programs sit next to
-  their sources; the others in `recipes/<group>/<name>/`.
+  `[app]` description. All recipes are in `recipes/<name>/`; Jarvis's
+  own name their sources with `[source] path`.
 - **cook** resolves the dependencies (one version per recipe; cycles
   and missing recipes are errors), fetches and checks sources, builds in
   `target/cook/recipes/<name>` and stages the result in Jarvis's layout

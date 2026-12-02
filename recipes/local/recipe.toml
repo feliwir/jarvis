@@ -1,0 +1,22 @@
+# jarvis-local: a boot module, loaded by the kernel with itself.
+[package]
+version = "0.0.1"
+description = "Local (Unix domain) sockets"
+
+[source]
+# Jarvis's own: built from this repository.
+path = "crates/servers/local"
+
+[build]
+template = "cargo"
+
+[build.cargo]
+package = "jarvis-local"
+target = "x86_64-unknown-none"
+# Built like the kernel (dev or release), as `cargo run-x86` chose.
+profile = "kernel"
+
+[install]
+boot = true
+# Kept as built: fault addresses can be looked up in them.
+strip = false

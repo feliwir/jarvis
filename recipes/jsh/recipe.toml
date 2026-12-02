@@ -1,0 +1,13 @@
+[package]
+version = "0.0.1"
+description = "The shell"
+
+[source]
+# Jarvis's own: built from this repository.
+path = "apps/system/jsh"
+
+[build]
+template = "cargo"
+
+[build.cargo]
+package = "jsh"

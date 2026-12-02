@@ -33,7 +33,8 @@ pub struct Package {
 }
 
 /// Where the source comes from: exactly one of `tar`, `file`, `git` and
-/// `path`. Without a `[source]`, the source is the recipe's directory.
+/// `path` (Jarvis's own programs, in this repository). Every recipe has
+/// one, except packages of dependencies only (template `none`).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Source {
@@ -205,6 +206,10 @@ impl Recipe {
             Template::None if self.source.is_some() => {
                 return Err("a package without a build template has no source".into());
             }
+            Template::None => {}
+            _ if self.source.is_none() => {
+                return Err("a recipe that builds something needs a [source]".into());
+            }
             _ => {}
         }
         if self.build.linking == Linking::Dynamic {
@@ -239,38 +244,24 @@ fn check_app(text: &str) -> Result<(), String> {
         .map_err(|e| format!("[app]: {e}"))
 }
 
-/// Every recipe under `roots` (directories holding a `recipe.toml`), by
-/// name: its directory's name, which must be unique.
-pub fn find_all(roots: &[PathBuf]) -> Result<BTreeMap<String, Found>, String> {
-    let mut found: BTreeMap<String, Found> = BTreeMap::new();
-    let mut stack: Vec<PathBuf> = roots.iter().filter(|r| r.is_dir()).cloned().collect();
-    while let Some(dir) = stack.pop() {
-        let file = dir.join("recipe.toml");
-        if file.is_file() {
-            let name = name_of(&dir)?;
-            let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-            let recipe = Recipe::parse(&text).map_err(|e| format!("{}: {e}", file.display()))?;
-            if let Some(other) = found.get(&name) {
-                return Err(format!(
-                    "two recipes are named {name}: {} and {}",
-                    other.dir.display(),
-                    dir.display()
-                ));
-            }
-            found.insert(name.clone(), Found { name, dir: dir.clone(), recipe });
-        }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+/// Every recipe in `dir`: one directory per recipe, named after it,
+/// holding its `recipe.toml` (and patches, if any).
+pub fn find_all(dir: &Path) -> Result<BTreeMap<String, Found>, String> {
+    let mut found = BTreeMap::new();
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
             continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let skip = path
-                .file_name()
-                .is_some_and(|n| n == "target" || n.to_string_lossy().starts_with('.'));
-            if path.is_dir() && !skip {
-                stack.push(path);
-            }
         }
+        let file = dir.join("recipe.toml");
+        if !file.is_file() {
+            return Err(format!("{}: a recipe directory without a recipe.toml", dir.display()));
+        }
+        let name = name_of(&dir)?;
+        let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let recipe = Recipe::parse(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+        found.insert(name.clone(), Found { name, dir, recipe });
     }
     Ok(found)
 }

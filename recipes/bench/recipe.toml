@@ -1,0 +1,13 @@
+[package]
+version = "0.0.1"
+description = "Benchmarks: computing, memory, threads"
+
+[source]
+# Jarvis's own: built from this repository.
+path = "apps/tests/bench"
+
+[build]
+template = "cargo"
+
+[build.cargo]
+package = "bench"

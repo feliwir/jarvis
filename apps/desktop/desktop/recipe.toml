@@ -1,9 +1,0 @@
-[package]
-version = "0.0.1"
-description = "The desktop: Wayland compositor and shell"
-
-[build]
-template = "cargo"
-
-[build.cargo]
-package = "desktop"
