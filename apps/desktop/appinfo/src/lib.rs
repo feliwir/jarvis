@@ -216,11 +216,20 @@ mod tests {
 
     #[test]
     fn the_shipped_descriptions_are_valid() {
+        // Every app.toml next to a program's sources (apps/<group>/<program>).
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        for file in ["desktop/assistant/app.toml"] {
-            let text = std::fs::read_to_string(root.join(file)).unwrap();
-            App::parse("test", &text).unwrap_or_else(|e| panic!("{file}: {e}"));
+        let mut checked = 0;
+        for group in std::fs::read_dir(&root).unwrap().flatten() {
+            for program in std::fs::read_dir(group.path()).into_iter().flatten().flatten() {
+                let file = program.path().join("app.toml");
+                if let Ok(text) = std::fs::read_to_string(&file) {
+                    App::parse("test", &text)
+                        .unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+                    checked += 1;
+                }
+            }
         }
+        assert!(checked > 0, "no descriptions found under {}", root.display());
     }
 
     #[test]
