@@ -9,9 +9,11 @@
 //! (keyboard); a click focuses and raises a window, and a window's
 //! `move` request (its title bar) drags it.
 //!
-//! On Jarvis, init starts it with the framebuffer (slot
-//! `SLOT_FRAMEBUFFER`, geometry in `JARVIS_FRAMEBUFFER`) and the input
-//! devices as descriptors 3 and up. Elsewhere `DESKTOP_HEADLESS=WxH`
+//! On Jarvis, init starts it with the screen's driver (slot `SLOT_GPU`,
+//! where the machine has a virtio GPU; `JARVIS_RESOLUTION` asks for a
+//! size), the framebuffer (slot `SLOT_FRAMEBUFFER`, geometry in
+//! `JARVIS_FRAMEBUFFER`), used without a driver, and the input devices
+//! as descriptors 3 and up. Elsewhere `DESKTOP_HEADLESS=WxH`
 //! runs it without a screen, writing the frame to `DESKTOP_SCREENSHOT`
 //! (a raw RGBA file, or PNG-less) after `DESKTOP_SCREENSHOT_AFTER`
 //! seconds: for testing on a development machine.

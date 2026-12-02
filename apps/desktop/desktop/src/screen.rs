@@ -1,57 +1,177 @@
-//! Where frames go: the framebuffer, or (on a development machine) only
-//! memory.
+//! Where frames go: the screen's driver, the framebuffer, or (on a
+//! development machine) only memory.
 
 use std::os::fd::OwnedFd;
 
 use gfx::Canvas;
 
-/// Where the desktop maps the framebuffer: above what the C library
-/// hands out (up to 0x6000_0000_0000).
+/// Where the desktop maps the framebuffer, or the frame the screen's
+/// driver shows: above what the C library hands out (up to
+/// 0x6000_0000_0000).
 #[cfg(target_os = "redox")]
 const FRAMEBUFFER_ADDRESS: u64 = 0x0000_6800_0000_0000;
+/// Where it maps the pointer's picture, with the screen's driver.
+#[cfg(target_os = "redox")]
+const CURSOR_ADDRESS: u64 = 0x0000_6900_0000_0000;
 
 pub struct Screen {
     pub width: u32,
     pub height: u32,
     /// The frame as drawn, without the pointer: BGRA, `width * 4` bytes
-    /// per line.
-    back: Vec<u8>,
-    /// The framebuffer, if there is one: its pixels and line length.
-    framebuffer: Option<(&'static mut [u8], usize)>,
+    /// per line. With the screen's driver, this is the memory it shows.
+    back: &'static mut [u8],
+    output: Output,
     /// The pointer's picture (premultiplied BGRA), its size, and where its
     /// tip is in it.
     cursor: Vec<u8>,
     cursor_size: (usize, usize),
     hotspot: (i32, i32),
-    /// Where the pointer's picture is on the framebuffer now (top left).
+    /// Where the pointer's picture is on the screen now (top left).
     cursor_at: Option<(i32, i32)>,
 }
 
+/// Where a drawn frame is shown.
+enum Output {
+    /// Nowhere: it stays in memory.
+    Memory,
+    /// Copied to the framebuffer (its pixels and line length), with the
+    /// pointer's picture drawn over it.
+    #[cfg_attr(not(target_os = "redox"), allow(dead_code))]
+    Framebuffer(&'static mut [u8], usize),
+    /// By the screen's driver, which shows the frame's memory and the
+    /// pointer's picture itself.
+    #[cfg(target_os = "redox")]
+    Driver(Driver),
+}
+
+/// The screen's driver (`jarvis_proto::gpu`).
+#[cfg(target_os = "redox")]
+struct Driver {
+    endpoint: jarvis_native::CapId,
+    /// The pointer's picture as the driver takes it: `CURSOR_SIZE` pixels
+    /// each way, BGRA, alpha not premultiplied.
+    cursor: &'static mut [u8],
+}
+
+#[cfg(target_os = "redox")]
+impl Driver {
+    /// Calls the driver; an answer other than OK is an error.
+    fn call(&self, words: [u64; 4]) -> Result<jarvis_native::Message, String> {
+        use jarvis_native::gpu;
+        let reply = jarvis_native::call_endpoint(self.endpoint, words, &[])
+            .map_err(|error| format!("the screen's driver: {error:?}"))?;
+        if reply.words[0] != gpu::OK {
+            return Err(format!(
+                "the screen's driver: operation {} failed ({})",
+                words[0], reply.words[0]
+            ));
+        }
+        Ok(reply)
+    }
+
+    /// Calls the driver for something that cannot be handed back: a
+    /// failure is only reported.
+    fn tell(&self, words: [u64; 4]) {
+        if let Err(error) = self.call(words) {
+            eprintln!("desktop: {error}");
+        }
+    }
+}
+
 impl Screen {
-    /// The framebuffer init handed over, or a screen in memory with
-    /// `DESKTOP_HEADLESS=WxH`.
+    /// The screen's driver or the framebuffer, as init handed them over,
+    /// or a screen in memory with `DESKTOP_HEADLESS=WxH`.
     pub fn open() -> Result<Self, String> {
         if let Ok(size) = std::env::var("DESKTOP_HEADLESS") {
-            let (width, height) = size
-                .split_once('x')
-                .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
-                .ok_or("DESKTOP_HEADLESS must be WIDTHxHEIGHT")?;
-            return Ok(Self::new(width, height, None));
+            let (width, height) =
+                parse_size(&size).ok_or("DESKTOP_HEADLESS must be WIDTHxHEIGHT")?;
+            return Ok(Self::new(width, height, None, Output::Memory));
+        }
+        #[cfg(target_os = "redox")]
+        if let Some(endpoint) = jarvis_native::slot(jarvis_native::SLOT_GPU) {
+            match Self::driver(endpoint) {
+                Ok(screen) => return Ok(screen),
+                // The framebuffer may still show.
+                Err(error) => eprintln!("desktop: {error}; trying the framebuffer"),
+            }
         }
         Self::framebuffer()
     }
 
-    fn new(width: u32, height: u32, framebuffer: Option<(&'static mut [u8], usize)>) -> Self {
+    /// A screen of this size. Frames are drawn into `back`, or into
+    /// memory of their own without one.
+    fn new(width: u32, height: u32, back: Option<&'static mut [u8]>, output: Output) -> Self {
+        let back = back.unwrap_or_else(|| vec![0; width as usize * height as usize * 4].leak());
         Self {
             width,
             height,
-            back: vec![0; width as usize * height as usize * 4],
-            framebuffer,
+            back,
+            output,
             cursor: Vec::new(),
             cursor_size: (0, 0),
             hotspot: (0, 0),
             cursor_at: None,
         }
+    }
+
+    /// The screen through its driver: a frame of the size
+    /// `JARVIS_RESOLUTION` (WIDTHxHEIGHT) says, or the one the screen
+    /// would like.
+    #[cfg(target_os = "redox")]
+    fn driver(endpoint: jarvis_native::CapId) -> Result<Self, String> {
+        use jarvis_native::gpu;
+        use jarvis_native::syscall::MAP_WRITE;
+        let mut driver = Driver {
+            endpoint,
+            cursor: &mut [],
+        };
+        let (width, height) = match std::env::var("JARVIS_RESOLUTION") {
+            Ok(size) => parse_size(&size).ok_or("JARVIS_RESOLUTION must be WIDTHxHEIGHT")?,
+            Err(_) => {
+                let info = driver.call([gpu::INFO, 0, 0, 0])?;
+                (info.words[1] as u32, info.words[2] as u32)
+            }
+        };
+        let frame = driver.call([gpu::CREATE, width as u64, height as u64, 0])?;
+        let pitch = frame.words[1] as usize;
+        if pitch != width as usize * 4 {
+            return Err(format!(
+                "the screen's lines are {pitch} bytes for {width} pixels"
+            ));
+        }
+        let memory = frame.cap.ok_or("the screen's driver gave no frame")?;
+        jarvis_native::map(memory, FRAMEBUFFER_ADDRESS, MAP_WRITE)
+            .map_err(|e| format!("mapping the screen's frame: {e:?}"))?;
+        // SAFETY: mapped just above, writable, pitch * height bytes (the
+        // driver made it for this size), and nothing else in this process
+        // uses it.
+        let back = unsafe {
+            std::slice::from_raw_parts_mut(FRAMEBUFFER_ADDRESS as *mut u8, pitch * height as usize)
+        };
+        // The pointer's picture. Without it the pointer is not shown, but
+        // the screen works.
+        let cursor = driver
+            .call([gpu::CURSOR_CREATE, 0, 0, 0])
+            .and_then(|reply| {
+                let memory = reply.cap.ok_or("the screen's driver gave no pointer")?;
+                jarvis_native::map(memory, CURSOR_ADDRESS, MAP_WRITE)
+                    .map_err(|e| format!("mapping the pointer's picture: {e:?}"))
+            });
+        match cursor {
+            // SAFETY: mapped just above, writable, CURSOR_SIZE pixels each
+            // way, and nothing else in this process uses it.
+            Ok(()) => {
+                driver.cursor = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        CURSOR_ADDRESS as *mut u8,
+                        (gpu::CURSOR_SIZE * gpu::CURSOR_SIZE * 4) as usize,
+                    )
+                }
+            }
+            Err(error) => eprintln!("desktop: {error}"),
+        }
+        eprintln!("desktop: the screen through its driver, {width}x{height}");
+        Ok(Self::new(width, height, Some(back), Output::Driver(driver)))
     }
 
     #[cfg(target_os = "redox")]
@@ -86,7 +206,8 @@ impl Screen {
         Ok(Self::new(
             width as u32,
             height as u32,
-            Some((pixels, pitch as usize)),
+            None,
+            Output::Framebuffer(pixels, pitch as usize),
         ))
     }
 
@@ -101,18 +222,55 @@ impl Screen {
         self.cursor = bgra;
         self.cursor_size = (width, height);
         self.hotspot = hotspot;
+        #[cfg(target_os = "redox")]
+        if let Output::Driver(driver) = &mut self.output
+            && !driver.cursor.is_empty()
+        {
+            use jarvis_native::gpu;
+            let size = gpu::CURSOR_SIZE as usize;
+            driver.cursor.fill(0);
+            for y in 0..height.min(size) {
+                let columns = width.min(size);
+                let from = &self.cursor[y * width * 4..(y * width + columns) * 4];
+                let to = &mut driver.cursor[y * size * 4..(y * size + columns) * 4];
+                for (from, to) in from
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(to.as_chunks_mut::<4>().0)
+                {
+                    *to = straight(*from);
+                }
+            }
+            let at = self.cursor_at.unwrap_or((0, 0));
+            driver.tell([
+                gpu::CURSOR_SET,
+                hotspot.0.max(0) as u64,
+                hotspot.1.max(0) as u64,
+                gpu::pack(at.0 as u32, at.1 as u32),
+            ]);
+        }
     }
 
     /// Renders `canvas` and shows it, with the pointer at `pointer`.
     pub fn present(&mut self, canvas: &mut Canvas, pointer: (i32, i32)) {
         let stride = self.width as usize * 4;
-        canvas.finish_bgra(&mut self.back, stride);
-        if let Some((pixels, pitch)) = &mut self.framebuffer {
-            for (y, line) in self.back.chunks_exact(stride).enumerate() {
-                pixels[y * *pitch..y * *pitch + stride].copy_from_slice(line);
+        canvas.finish_bgra(self.back, stride);
+        match &mut self.output {
+            Output::Memory => {}
+            Output::Framebuffer(pixels, pitch) => {
+                for (y, line) in self.back.chunks_exact(stride).enumerate() {
+                    pixels[y * *pitch..y * *pitch + stride].copy_from_slice(line);
+                }
+                // The frame went over the pointer's picture.
+                self.cursor_at = None;
+            }
+            #[cfg(target_os = "redox")]
+            Output::Driver(driver) => {
+                use jarvis_native::gpu;
+                driver.tell([gpu::PRESENT, 0, gpu::pack(self.width, self.height), 0]);
             }
         }
-        self.cursor_at = None;
         self.move_cursor(pointer);
     }
 
@@ -128,10 +286,26 @@ impl Screen {
             return;
         }
         canvas.finish_bgra(&mut self.back[y0 * stride + x0 * 4..], stride);
-        if let Some((pixels, pitch)) = &mut self.framebuffer {
-            for y in y0..y1 {
-                pixels[y * *pitch + x0 * 4..y * *pitch + x1 * 4]
-                    .copy_from_slice(&self.back[y * stride + x0 * 4..y * stride + x1 * 4]);
+        match &mut self.output {
+            Output::Memory => return,
+            Output::Framebuffer(pixels, pitch) => {
+                for y in y0..y1 {
+                    pixels[y * *pitch + x0 * 4..y * *pitch + x1 * 4]
+                        .copy_from_slice(&self.back[y * stride + x0 * 4..y * stride + x1 * 4]);
+                }
+            }
+            #[cfg(target_os = "redox")]
+            Output::Driver(driver) => {
+                use jarvis_native::gpu;
+                driver.tell([
+                    gpu::PRESENT,
+                    gpu::pack(x0 as u32, y0 as u32),
+                    gpu::pack((x1 - x0) as u32, (y1 - y0) as u32),
+                    0,
+                ]);
+                // The driver shows the pointer's picture itself.
+                self.move_cursor(pointer);
+                return;
             }
         }
         // The pointer, if the region covered it.
@@ -151,25 +325,38 @@ impl Screen {
         }
     }
 
-    /// Moves the pointer to `pointer` without drawing the frame again: the
-    /// pixels under its old place come back from the frame, and it is
-    /// drawn over the frame at the new one.
+    /// Moves the pointer to `pointer` without drawing the frame again. On
+    /// the framebuffer the pixels under its old place come back from the
+    /// frame, and it is drawn over the frame at the new one; the screen's
+    /// driver is only told the place.
     pub fn move_cursor(&mut self, pointer: (i32, i32)) {
         let at = (pointer.0 - self.hotspot.0, pointer.1 - self.hotspot.1);
-        if self.framebuffer.is_none() || self.cursor_at == Some(at) {
+        if self.cursor_at == Some(at) {
             return;
         }
-        if let Some(old) = self.cursor_at.take() {
-            self.blit(old, false);
+        match &self.output {
+            Output::Memory => return,
+            Output::Framebuffer(..) => {
+                if let Some(old) = self.cursor_at.take() {
+                    self.blit(old, false);
+                }
+                self.blit(at, true);
+            }
+            #[cfg(target_os = "redox")]
+            Output::Driver(driver) => {
+                use jarvis_native::gpu;
+                if !driver.cursor.is_empty() {
+                    driver.tell([gpu::CURSOR_MOVE, gpu::pack(at.0 as u32, at.1 as u32), 0, 0]);
+                }
+            }
         }
-        self.blit(at, true);
         self.cursor_at = Some(at);
     }
 
     /// Copies the frame's pixels under the pointer's picture at `at` to
     /// the framebuffer, with the picture over them if `with_cursor`.
     fn blit(&mut self, at: (i32, i32), with_cursor: bool) {
-        let Some((pixels, pitch)) = &mut self.framebuffer else {
+        let Output::Framebuffer(pixels, pitch) = &mut self.output else {
             return;
         };
         let (width, height) = (self.width as i32, self.height as i32);
@@ -209,12 +396,34 @@ impl Screen {
 
     /// The last frame as RGBA, for screenshots.
     pub fn rgba(&self) -> Vec<u8> {
-        let mut out = self.back.clone();
+        let mut out = self.back.to_vec();
         for pixel in out.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
         }
         out
     }
+}
+
+/// `WIDTHxHEIGHT` as numbers.
+fn parse_size(size: &str) -> Option<(u32, u32)> {
+    let (width, height) = size.split_once('x')?;
+    Some((width.parse().ok()?, height.parse().ok()?))
+}
+
+/// A premultiplied pixel with its alpha taken out of its colours again.
+#[cfg_attr(not(any(target_os = "redox", test)), allow(dead_code))]
+fn straight(pixel: [u8; 4]) -> [u8; 4] {
+    let alpha = pixel[3] as u32;
+    if alpha == 0 {
+        return [0; 4];
+    }
+    let colour = |c: u8| ((c as u32 * 255 + alpha / 2) / alpha).min(255) as u8;
+    [
+        colour(pixel[0]),
+        colour(pixel[1]),
+        colour(pixel[2]),
+        pixel[3],
+    ]
 }
 
 /// A new, empty memory file.
@@ -241,4 +450,24 @@ pub fn memory_file() -> std::io::Result<OwnedFd> {
     }
     // SAFETY: just made, owned by nobody else.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_size, straight};
+
+    #[test]
+    fn sizes_parse() {
+        assert_eq!(parse_size("1920x1080"), Some((1920, 1080)));
+        assert_eq!(parse_size("1920"), None);
+        assert_eq!(parse_size("ax5"), None);
+    }
+
+    #[test]
+    fn alpha_comes_out_of_the_colours() {
+        assert_eq!(straight([0, 0, 0, 0]), [0; 4]);
+        assert_eq!(straight([10, 20, 30, 255]), [10, 20, 30, 255]);
+        // Half-covered white.
+        assert_eq!(straight([128, 128, 128, 128]), [255, 255, 255, 128]);
+    }
 }
