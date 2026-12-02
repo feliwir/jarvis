@@ -58,8 +58,12 @@ impl Color {
         }
     }
 
+    /// The colour as the renderer takes it, with red and blue swapped:
+    /// the renderer writes pixels as RGBA, and what is drawn goes out as
+    /// BGRA (see [`Canvas::finish_bgra`]). With every colour and picture
+    /// swapped on the way in, the rendered pixels are BGRA as they are.
     fn paint(self) -> AlphaColor<vello_cpu::peniko::color::Srgb> {
-        AlphaColor::from_rgba8(self.r, self.g, self.b, self.a)
+        AlphaColor::from_rgba8(self.b, self.g, self.r, self.a)
     }
 }
 
@@ -171,7 +175,8 @@ impl Fonts {
     }
 }
 
-/// A picture to draw: pixels kept as the renderer wants them.
+/// A picture to draw: premultiplied BGRA pixels, which is what the
+/// renderer draws with here (see [`Color::paint`]).
 #[derive(Clone)]
 pub struct Image {
     pixmap: Arc<Pixmap>,
@@ -181,16 +186,14 @@ impl Image {
     /// From premultiplied BGRA pixels (Wayland's ARGB8888), `stride` bytes
     /// per line. `opaque` says every pixel is (XRGB8888: alpha ignored).
     pub fn from_bgra(width: u16, height: u16, stride: usize, bgra: &[u8], opaque: bool) -> Self {
-        let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+        let row = width as usize * 4;
+        let mut pixels = Vec::with_capacity(row * height as usize);
         for y in 0..height as usize {
-            let line = &bgra[y * stride..y * stride + width as usize * 4];
-            for pixel in line.as_chunks::<4>().0 {
-                rgba.extend_from_slice(&[
-                    pixel[2],
-                    pixel[1],
-                    pixel[0],
-                    if opaque { 255 } else { pixel[3] },
-                ]);
+            pixels.extend_from_slice(&bgra[y * stride..y * stride + row]);
+        }
+        if opaque {
+            for pixel in pixels.as_chunks_mut::<4>().0 {
+                pixel[3] = 255;
             }
         }
         let metadata = vello_cpu::PixelMetadata {
@@ -198,7 +201,7 @@ impl Image {
             alpha_type: vello_cpu::peniko::ImageAlphaType::AlphaPremultiplied,
         };
         Self {
-            pixmap: Arc::new(Pixmap::from_parts(rgba, width, height, metadata)),
+            pixmap: Arc::new(Pixmap::from_parts(pixels, width, height, metadata)),
         }
     }
 
@@ -388,47 +391,48 @@ impl Canvas {
         }
     }
 
-    /// Renders the frame and copies it into `out`, `stride` bytes per
-    /// line, as premultiplied BGRA (what Wayland's ARGB8888 and the
-    /// framebuffer take). Only the part inside both sizes is copied.
+    /// Renders the frame into `out`, `stride` bytes per line, as
+    /// premultiplied BGRA (what Wayland's ARGB8888 and the framebuffer
+    /// take). Only the part inside both sizes is written.
     pub fn finish_bgra(&mut self, out: &mut [u8], stride: usize) {
         self.context.flush();
         let (width, height) = (self.pixmap.width(), self.pixmap.height());
-        let target = PixmapMut::new(width, height, self.pixmap.data_as_u8_slice_mut())
-            .expect("the pixmap is the frame's size");
-        self.context.render(target, &mut self.resources);
-        let rgba = self.pixmap.data_as_u8_slice();
         let row = width as usize * 4;
-        for (y, line) in rgba.chunks_exact(row).enumerate() {
-            let Some(target) = out.get_mut(y * stride..y * stride + row.min(stride)) else {
+        // Lines that follow each other in `out`: rendered in place.
+        if stride == row
+            && let Some(out) = out.get_mut(..row * height as usize)
+            && let Some(target) = PixmapMut::new(width, height, out)
+        {
+            self.context.render(target, &mut self.resources);
+            return;
+        }
+        self.render();
+        let pixels = self.pixmap.data_as_u8_slice();
+        for (y, line) in pixels.chunks_exact(row).enumerate() {
+            let length = row.min(stride);
+            let Some(target) = out.get_mut(y * stride..y * stride + length) else {
                 break;
             };
-            for (from, to) in line
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(target.as_chunks_mut::<4>().0)
-            {
-                to[0] = from[2];
-                to[1] = from[1];
-                to[2] = from[0];
-                to[3] = from[3];
-            }
+            target.copy_from_slice(&line[..length]);
         }
     }
 
     /// The rendered frame as premultiplied RGBA, for tests.
     pub fn finish_rgba(&mut self) -> Vec<u8> {
         self.context.flush();
+        self.render();
+        let mut pixels = self.pixmap.data_as_u8_slice().to_vec();
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        pixels
+    }
+
+    /// Renders the frame into the canvas's own pixels.
+    fn render(&mut self) {
         let (width, height) = (self.pixmap.width(), self.pixmap.height());
         let target = PixmapMut::new(width, height, self.pixmap.data_as_u8_slice_mut())
             .expect("the pixmap is the frame's size");
         self.context.render(target, &mut self.resources);
-        self.pixmap.data_as_u8_slice().to_vec()
     }
-}
-
-/// A shape's outline as a path, for callers that build their own.
-pub fn path(shape: &impl Shape) -> BezPath {
-    shape.to_path(0.1)
 }

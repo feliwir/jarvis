@@ -136,3 +136,23 @@ fn the_caret_goes_where_the_text_says() {
     // After the last character: the end of the line.
     assert!((text.caret_x(6) - text.size().width).abs() < 0.5);
 }
+
+/// What goes out is BGRA, from colours and pictures alike, and a frame
+/// replaces whatever the buffer held, drawn on or not.
+#[test]
+fn frames_go_out_as_bgra() {
+    let picture = gfx::Image::from_bgra(1, 1, 4, &[10, 20, 30, 255], false);
+    let mut canvas = Canvas::new(3, 1);
+    canvas.begin(3, 1);
+    canvas.fill_rect(Rect::new(0.0, 0.0, 1.0, 1.0), Color::rgb(0x3b82f6));
+    canvas.image(&picture, Point::new(1.0, 0.0));
+    let expected = [0xf6, 0x82, 0x3b, 255, 10, 20, 30, 255, 0, 0, 0, 0];
+    // Rendered in place, and through the canvas's own pixels (a wider
+    // stride).
+    let mut out = [0xaa_u8; 12];
+    canvas.finish_bgra(&mut out, 12);
+    assert_eq!(out, expected);
+    let mut wide = [0xaa_u8; 16];
+    canvas.finish_bgra(&mut wide, 16);
+    assert_eq!(wide[..12], expected);
+}
