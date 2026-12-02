@@ -123,10 +123,6 @@ fn load(prompt: &Mutex<String>) -> Loaded {
     let model = Model::load(llm::DEFAULT_MODEL, llm::DEFAULT_TOKENIZER).inspect_err(|message| {
         eprintln!("jarvisd: {message}");
     })?;
-    eprintln!(
-        "jarvisd: model loaded in {:.1} s",
-        model.load_time.as_secs_f64()
-    );
     let prompt = prompt.lock().unwrap().clone();
     let base = (!prompt.is_empty())
         .then(|| model.start(&prompt).ok().map(|base| (prompt, base)))
@@ -450,9 +446,9 @@ impl Daemon {
             let _ = self.model();
         }
         let state = match &self.model {
-            Some(Ok(_)) => "",
-            Some(Err(_)) => " (failed to load)",
-            None => " (loading)",
+            Some(Ok(model)) => format!(" (loaded in {:.1} s)", model.load_time.as_secs_f64()),
+            Some(Err(_)) => " (failed to load)".to_string(),
+            None => " (loading)".to_string(),
         };
         let mut text = format!(
             "Model: {}{state}\nConversations remembered: {}\n{}\nTools:\n- kernel_audit_summary (built in)\n",
@@ -485,7 +481,6 @@ fn main() {
     let watched = observations.clone();
     std::thread::spawn(move || watch_audit(stream, watched));
 
-    eprintln!("jarvisd: loading {}", llm::DEFAULT_MODEL);
     let prompt = Arc::new(Mutex::new(String::new()));
     let for_loading = prompt.clone();
     let loading = std::thread::spawn(move || load(&for_loading));
