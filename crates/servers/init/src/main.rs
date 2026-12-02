@@ -2431,16 +2431,16 @@ mod alloc_path {
         }
     }
 
-    /// A path built from pieces, up to 120 bytes.
+    /// A path built from pieces, up to 256 bytes (a tar header's 255 fit).
     pub struct Long {
-        bytes: [u8; 120],
+        bytes: [u8; 256],
         len: usize,
     }
 
     impl Long {
         pub fn new(start: &str) -> Self {
             let mut path = Self {
-                bytes: [0; 120],
+                bytes: [0; 256],
                 len: 0,
             };
             path.push(start);
@@ -3153,104 +3153,148 @@ const PIPED: u64 = 300_000;
 /// Free address range for mapping boot programs and images while copying.
 const SCRATCH: u64 = 0x7000_0000;
 
-/// Copies every boot program into /bin, so programs can be started by
-/// path; the programs' descriptions (`*.toml`, see the `appinfo` library)
-/// into /share/apps, and CA certificates (`*.pem`) into /share/ssl.
+/// Installs the system: the boot modules (servers and drivers) into /bin,
+/// so programs can also be started from there, and every other file from
+/// `root.tar`, which `tools/cook` assembles from the image's packages
+/// (programs, links, the programs' descriptions, certificates).
 fn install_programs(
     table: &BootTable,
     buffer: &mut MessageBuffer,
     root: File,
     checks: &mut Checks,
 ) {
-    use jarvis_user::file::{CREATE, TRUNCATE_ON_OPEN, WRITE_ACCESS};
     checks.check(root.mkdir(buffer, "bin", 0o755).is_ok(), "make /bin");
-    checks.check(
-        root.mkdir(buffer, "share", 0o755).is_ok()
-            && root.mkdir(buffer, "share/apps", 0o755).is_ok()
-            && root.mkdir(buffer, "share/ssl", 0o755).is_ok(),
-        "make /share/apps and /share/ssl",
-    );
     let mut installed = 0;
-    let mut described = 0;
+    let mut archive = None;
     for entry in table
         .entries()
         .iter()
         .filter(|entry| entry.kind == jarvis_user::ObjectKind::Memory)
     {
         let Some(image) = entry.cap() else { continue };
+        if entry.name() == ROOT_ARCHIVE {
+            archive = Some((image, entry.size));
+            continue;
+        }
+        let mut path = [0u8; 4 + boot::NAME_LEN];
+        path[..4].copy_from_slice(b"bin/");
         let name = entry.name().as_bytes();
-        // Data, not programs: descriptions and certificates.
-        let description = name.ends_with(b".toml");
-        let certificates = name.ends_with(b".pem");
-        let directory: &[u8] = if description {
-            b"share/apps/"
-        } else if certificates {
-            b"share/ssl/"
-        } else {
-            b"bin/"
-        };
-        let data = description || certificates;
-        let mut path = [0u8; 11 + boot::NAME_LEN];
-        path[..directory.len()].copy_from_slice(directory);
-        path[directory.len()..directory.len() + name.len()].copy_from_slice(name);
-        let Ok(path) = core::str::from_utf8(&path[..directory.len() + name.len()]) else {
+        path[4..4 + name.len()].copy_from_slice(name);
+        let Ok(path) = core::str::from_utf8(&path[..4 + name.len()]) else {
             continue;
         };
-        let copied = (|| {
-            map(image, SCRATCH, 0).ok()?;
+        let copied = map(image, SCRATCH, 0).ok().and_then(|_| {
             // SAFETY: the image is mapped here read-only and is at least
             // `size` bytes long.
             let bytes =
                 unsafe { core::slice::from_raw_parts(SCRATCH as *const u8, entry.size as usize) };
-            let file = root
-                .open(
-                    buffer,
-                    path,
-                    CREATE | TRUNCATE_ON_OPEN | WRITE_ACCESS,
-                    if data { 0o644 } else { 0o755 },
-                )
-                .ok()?;
-            let written = file.write(buffer, bytes);
-            file.close();
-            written.ok()
-        })();
+            write_file(buffer, root, path, 0o755, bytes)
+        });
         let _ = unmap(SCRATCH);
-        checks.check(copied.is_some(), "install a boot program or description");
-        if description {
-            described += 1;
-        } else if !certificates {
-            installed += 1;
-        }
+        checks.check(copied.is_some(), "copy a boot program into /bin");
+        installed += 1;
     }
-    let _ = println!(
-        checks.console,
-        "installed {installed} programs in /bin, {described} descriptions in /share/apps"
-    );
-
-    // Each coreutils program is a name for the one multi-call binary,
-    // which looks at the name it was started under.
-    let mut linked = 0;
-    for name in COREUTILS
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-    {
-        let mut path = [0u8; 64];
-        let Some(target) = path.get_mut(..4 + name.len()) else {
-            continue;
-        };
-        target[..4].copy_from_slice(b"bin/");
-        target[4..].copy_from_slice(name.as_bytes());
-        let Ok(path) = core::str::from_utf8(target) else {
-            continue;
-        };
-        if root.link(buffer, "bin/coreutils", path).is_ok() {
-            linked += 1;
+    let Some((image, size)) = archive else {
+        let _ = println!(checks.console, "installed {installed} boot programs; no {ROOT_ARCHIVE}");
+        checks.check(false, "find the root archive among the boot modules");
+        return;
+    };
+    let unpacked = map(image, SCRATCH, 0).ok().map(|_| {
+        // SAFETY: as above.
+        let bytes = unsafe { core::slice::from_raw_parts(SCRATCH as *const u8, size as usize) };
+        unpack(buffer, root, bytes)
+    });
+    let _ = unmap(SCRATCH);
+    match unpacked {
+        Some(Ok((files, links))) => {
+            let _ = println!(
+                checks.console,
+                "installed {installed} boot programs in /bin; {files} files and {links} links from {ROOT_ARCHIVE}"
+            );
+            checks.check(files > 0, "unpack the root archive");
         }
+        Some(Err(what)) => {
+            let _ = println!(checks.console, "{ROOT_ARCHIVE}: {what}");
+            checks.check(false, "unpack the root archive");
+        }
+        None => checks.check(false, "map the root archive"),
     }
-    checks.check(linked > 0, "link the coreutils programs into /bin");
-    let _ = println!(checks.console, "linked {linked} coreutils programs");
 }
 
-/// The coreutils programs on the boot image, one name per line.
-const COREUTILS: &str = include_str!("../../../../tools/coreutils.txt");
+/// The boot module holding the system's files (see `install_programs`).
+const ROOT_ARCHIVE: &str = "root.tar";
+
+/// Writes `bytes` to a new file at `path`.
+fn write_file(
+    buffer: &mut MessageBuffer,
+    root: File,
+    path: &str,
+    mode: u32,
+    bytes: &[u8],
+) -> Option<usize> {
+    use jarvis_user::file::{CREATE, TRUNCATE_ON_OPEN, WRITE_ACCESS};
+    let file = root
+        .open(buffer, path, CREATE | TRUNCATE_ON_OPEN | WRITE_ACCESS, mode)
+        .ok()?;
+    let written = file.write(buffer, bytes);
+    file.close();
+    written.ok()
+}
+
+/// Unpacks a ustar archive (as `tools/cook` writes it: directories,
+/// files and hard links) into `root`. Returns the files and links made.
+fn unpack(buffer: &mut MessageBuffer, root: File, archive: &[u8]) -> Result<(usize, usize), &'static str> {
+    const BLOCK: usize = 512;
+    let octal = |field: &[u8]| -> Option<usize> {
+        let mut value = 0usize;
+        for &byte in field.iter().take_while(|&&b| b != 0 && b != b' ') {
+            if !(b'0'..=b'7').contains(&byte) {
+                return None;
+            }
+            value = value.checked_mul(8)?.checked_add((byte - b'0') as usize)?;
+        }
+        Some(value)
+    };
+    fn text(field: &[u8]) -> Result<&str, &'static str> {
+        let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+        core::str::from_utf8(&field[..end]).map_err(|_| "a name that is not UTF-8")
+    }
+    let (mut files, mut links) = (0, 0);
+    let mut at = 0;
+    while at + BLOCK <= archive.len() {
+        let header = &archive[at..at + BLOCK];
+        if header.iter().all(|&b| b == 0) {
+            return Ok((files, links)); // the end
+        }
+        if &header[257..262] != b"ustar" {
+            return Err("not a ustar archive");
+        }
+        let size = octal(&header[124..136]).ok_or("a bad size")?;
+        let mode = octal(&header[100..108]).ok_or("a bad mode")? as u32;
+        let (name, prefix) = (text(&header[..100])?, text(&header[345..500])?);
+        let mut path = alloc_path::Long::new(prefix);
+        if !prefix.is_empty() {
+            path.push("/");
+        }
+        path.push(name.trim_end_matches('/'));
+        let data = archive.get(at + BLOCK..at + BLOCK + size).ok_or("cut short")?;
+        match header[156] {
+            b'5' => {
+                // Directories may be there already (/bin).
+                let _ = root.mkdir(buffer, &path, mode);
+            }
+            b'0' | 0 => {
+                write_file(buffer, root, &path, mode, data).ok_or("a file could not be written")?;
+                files += 1;
+            }
+            b'1' => {
+                let target = text(&header[157..257])?;
+                root.link(buffer, target, &path).map_err(|_| "a link could not be made")?;
+                links += 1;
+            }
+            _ => return Err("an entry of a kind not supported (only files, directories, hard links)"),
+        }
+        at += BLOCK + size.div_ceil(BLOCK) * BLOCK;
+    }
+    Err("no end marker")
+}

@@ -1,7 +1,8 @@
 //! What the installed programs are.
 //!
 //! Each program that wants to be found ships a description, a TOML file
-//! installed as `<id>.toml` in an applications directory (`/share/apps`,
+//! (the `[app]` section of its recipe, see `tools/cook`) installed as
+//! `<id>.toml` in an applications directory (`/share/apps`,
 //! or those in `APPS_PATH`, separated by colons):
 //!
 //! ```toml
@@ -216,16 +217,26 @@ mod tests {
 
     #[test]
     fn the_shipped_descriptions_are_valid() {
-        // Every app.toml next to a program's sources (apps/<group>/<program>).
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        // Every recipe's [app] section (tools/cook writes it to
+        // /share/apps): recipes next to the programs in apps/, and in
+        // recipes/.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let mut checked = 0;
-        for group in std::fs::read_dir(&root).unwrap().flatten() {
-            for program in std::fs::read_dir(group.path()).into_iter().flatten().flatten() {
-                let file = program.path().join("app.toml");
-                if let Ok(text) = std::fs::read_to_string(&file) {
-                    App::parse("test", &text)
-                        .unwrap_or_else(|e| panic!("{}: {e}", file.display()));
-                    checked += 1;
+        let mut stack = vec![root.join("apps"), root.join("recipes")];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() && !path.ends_with("target") {
+                    stack.push(path);
+                } else if path.file_name().is_some_and(|n| n == "recipe.toml") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let recipe: toml::Table = toml::from_str(&text).unwrap();
+                    if let Some(app) = recipe.get("app") {
+                        let app = toml::to_string(app).unwrap();
+                        App::parse("test", &app)
+                            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                        checked += 1;
+                    }
                 }
             }
         }

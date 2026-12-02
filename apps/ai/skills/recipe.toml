@@ -1,0 +1,10 @@
+[package]
+version = "0.0.1"
+description = "The assistant's skills: tools over programs, files and the system"
+
+[build]
+template = "cargo"
+
+[build.cargo]
+package = "skills"
+bins = ["skill-system", "skill-files", "skill-programs"]

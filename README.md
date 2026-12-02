@@ -107,8 +107,8 @@ shell prompt. There is no AI code yet.
   `skill-system` lists programs and reports memory and uptime;
   `skill-files` lists and reads files on the data disk, which is all it
   can reach; `skill-programs` finds the installed programs and opens
-  them in windows. Nothing lists the programs: each ships a description,
-  an `app.toml` next to its sources installed as `/share/apps/<id>.toml`,
+  them in windows. Nothing lists the programs: each describes itself in
+  the `[app]` section of its recipe, installed as `/share/apps/<name>.toml`,
   and the desktop opens only described programs that open a window. The daemon itself offers a summary of the audit stream it
   follows. Conversations stay in memory; nothing is stored, and nothing
   leaves the machine.
@@ -157,15 +157,16 @@ programs on top.
 | **`apps/`** | **Unix programs in Rust, built with `std` against relibc (a workspace of their own)** |
 | `apps/ai` | The assistant: `jarvisd`, the AI daemon; `jarvis`, its frontend; `skills`, the skill services; `llm`, the model library with conversations; `infer`, one-off inference |
 | `apps/system` | `jsh`, the shell; `accounts` (`login`, `passwd`, `useradd`, `userdel`, `su`, `id`); `fetch`, HTTP and HTTPS (rustls); `native`, native calls for `std` programs |
-| `apps/desktop` | Graphics: `gfx`, drawing on the CPU (vello_cpu, parley, bundled fonts); `ui`, the toolkit (declarative views, Wayland client); `desktop`, the Wayland compositor and shell; `assistant`, the assistant in a window; `appinfo`, the programs' descriptions (`app.toml`) |
+| `apps/desktop` | Graphics: `gfx`, drawing on the CPU (vello_cpu, parley, bundled fonts); `ui`, the toolkit (declarative views, Wayland client); `desktop`, the Wayland compositor and shell; `assistant`, the assistant in a window; `appinfo`, the programs' descriptions (from their recipes' `[app]`) |
 | `apps/tests` | `hello`, a test of `std`; `bench`, benchmarks |
 | `fuzz` | Fuzz targets: the capability store (`kcore`) and the ELF parser (`abi`) |
-| `tools/run-x86.sh` | Builds everything and boots it in QEMU via Limine and UEFI |
+| `recipes/` | Recipes for programs and libraries from elsewhere (curl, OpenSSL, zlib, coreutils, CA certificates) and the meta packages `base` and `desktop-session`; Jarvis's own programs have theirs next to their sources (`recipe.toml` in `apps/` and `crates/`) |
+| `images/` | Images: which packages a system boots with (`default`, `minimal`) |
+| `tools/cook` | Builds packages from recipes and images from packages (see below) |
+| `tools/run-x86.sh` | Has cook build the image, then boots it with the kernel in QEMU via Limine and UEFI |
 | `tools/build-relibc.sh` | Fetches relibc at a pinned commit and builds it for Jarvis, with its C headers (needs `cbindgen`) |
-| `tools/build-coreutils.sh` | Builds the uutils programs listed in `tools/coreutils.txt` |
 | `tools/jarvis-ld.sh` | Links a program against relibc for Jarvis |
-| `tools/build-curl.sh` | Builds curl with OpenSSL for Jarvis, unchanged, at pinned and checked releases, with Mozilla's CA certificates (installed as `/share/ssl/cert.pem`) |
-| `tools/jarvis-cc.sh` | A C compiler for Jarvis (clang with relibc's headers, linking statically), to use as `CC` for unmodified C programs: curl and OpenSSL build with it (`--host=x86_64-unknown-redox`, OpenSSL's `linux-x86_64 no-asm`) |
+| `tools/jarvis-cc.sh` | A C compiler for Jarvis (clang with relibc's headers, linking statically): cook's C templates use it, and it works as `CC` for any C program (`--host=x86_64-unknown-redox`) |
 | `tools/test-tls` | The host side of the TLS check: a test-only certificate and a server QEMU starts per connection |
 | `tools/fetch-model.sh` | Downloads the pinned language models into `disk/models`: Qwen2.5-1.5B-Instruct for the assistant, SmolLM2-135M for quick tests |
 
@@ -173,10 +174,54 @@ The libraries without hardware or system-call dependencies (`abi`, `kcore`,
 `ipc`, `tmpfs`, `tty`, `proto`) are tested on the host, and so is the
 shell's parser (`cd apps && cargo test --target x86_64-unknown-linux-gnu`).
 
+## Packages: recipes, cook and images
+
+Everything on a Jarvis system besides the kernel is a package, built
+from a recipe by `tools/cook` (in the spirit of Redox's cookbook, with
+its own format):
+
+- **A recipe** (`recipe.toml`) says where the source comes from (a
+  tarball or single file with its SHA-256, a git commit, or a directory
+  of this repository), how to build it (a template: `configure`, `cmake`,
+  `make`, `cargo`, a `script`, or `none` for meta packages), what it
+  needs to build (`[build] dependencies`: their headers and libraries are
+  in its sysroot) and what it needs at run time (`[package]
+  dependencies`: installed along with it). Programs with a window add an
+  `[app]` description. Recipes of Jarvis's own programs sit next to
+  their sources; the others in `recipes/<group>/<name>/`.
+- **cook** resolves the dependencies (one version per recipe; cycles
+  and missing recipes are errors), fetches and checks sources, builds in
+  `target/cook/recipes/<name>` and stages the result in Jarvis's layout
+  (`/bin`, `/lib`, `/include`, `/share`, `/etc`, and `/boot` for boot
+  modules). It splits each package into what a system gets and the dev
+  part (headers, static libraries, pkg-config) only builds see, and
+  writes both as signed `pkgar` archives into `target/packages`. A
+  recipe is built again only when it, its source, the packages in its
+  sysroot or the toolchain changed; Jarvis's own programs always go
+  through cargo, which knows what changed.
+- **An image** (`images/<name>.toml`) names packages; `cook image` adds
+  their runtime dependencies and writes the boot modules and `root.tar`,
+  which init unpacks into the root file system. `cargo run-x86` boots
+  `images/default.toml`; `JARVIS_IMAGE=minimal` the base system only.
+
+```
+cd tools/cook
+cargo run --release -- list               # the recipes
+cargo run --release -- tree curl          # what curl needs
+cargo run --release -- build curl         # build it (and openssl, zlib, ...)
+cargo run --release -- image ../../images/default.toml ../../target/image/default
+```
+
+Everything links statically for now. The format already separates what
+dynamic linking needs (`linking = "dynamic"`, the versioned `lib*.so.N`
+in a package's runtime part, the rest in its dev part), so shared
+libraries come with Jarvis's dynamic loader without a new format.
+
 ## Build and run
 
 Needs the Rust toolchain from `rust-toolchain.toml` (installed automatically by
-rustup), `git`, and for running:
+rustup), `git`, `clang`, `cmake`, `perl`, `cbindgen` (`cargo install cbindgen`,
+for relibc's C headers), and for running:
 
 ```
 sudo apt install qemu-system-x86 ovmf

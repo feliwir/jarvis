@@ -1,0 +1,61 @@
+# uutils coreutils: the usual Unix utilities in Rust, as one multi-call
+# binary with a link per utility.
+[package]
+version = "0.13.0"
+description = "Unix utilities (ls, cat, cp, ...), uutils"
+license = "MIT"
+
+[source]
+git = "https://github.com/uutils/coreutils.git"
+rev = "07b76df463390fd56856725201ae52df5df0a063"
+
+[build]
+template = "cargo"
+env = { CARGO_PROFILE_RELEASE_STRIP = "true", CARGO_PROFILE_RELEASE_PANIC = "abort" }
+
+[build.cargo]
+package = "coreutils"
+bins = ["coreutils"]
+default-features = false
+# The utilities built: each also gets a link in /bin.
+features = [
+    "basename",
+    "cat",
+    "cp",
+    "cut",
+    "date",
+    "dirname",
+    "echo",
+    "env",
+    "false",
+    "head",
+    "ln",
+    "ls",
+    "mkdir",
+    "mv",
+    "printf",
+    "pwd",
+    "rm",
+    "rmdir",
+    "seq",
+    "sleep",
+    "sort",
+    "stat",
+    "tail",
+    "touch",
+    "tr",
+    "true",
+    "uname",
+    "uniq",
+    "wc",
+    "yes",
+    "whoami",
+    "chmod",
+    "chown",
+    "chgrp",
+]
+# Its pinned toolchain is not wanted; stable builds it.
+toolchain = "stable"
+
+[install]
+links-per-feature = "bin/coreutils"

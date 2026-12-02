@@ -1,0 +1,18 @@
+# jarvis-pipe: a boot module, loaded by the kernel with itself.
+[package]
+version = "0.0.1"
+description = "Pipes"
+
+[build]
+template = "cargo"
+
+[build.cargo]
+package = "jarvis-pipe"
+target = "x86_64-unknown-none"
+# Built like the kernel (dev or release), as `cargo run-x86` chose.
+profile = "kernel"
+
+[install]
+boot = true
+# Kept as built: fault addresses can be looked up in them.
+strip = false

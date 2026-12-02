@@ -1,0 +1,19 @@
+[package]
+name = "cook"
+description = "Builds Jarvis's packages from recipes, and system images from packages"
+version = "0.0.1"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+# A host tool: its own workspace, apart from the kernel's and the apps'.
+[workspace]
+
+[dependencies]
+hex = "0.4.3"
+pkgar = "0.2.4"
+pkgar-keys = "0.2.4"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.3"
+tar = "0.4.46"
+toml = "1.2.3"

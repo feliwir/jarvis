@@ -1,0 +1,16 @@
+# The certificates of the certificate authorities Mozilla trusts, as curl's
+# site publishes them: what TLS clients check servers against.
+[package]
+version = "2026-11-05"
+description = "Certificate authorities trusted for TLS (Mozilla's list)"
+license = "MPL-2.0"
+
+[source]
+file = "https://curl.se/ca/cacert-2026-11-05.pem"
+sha256 = "427c064216761a1e72a8b30f0d954d08cb6e4435a82091fb865afd20c8497285"
+
+[build]
+template = "script"
+script = """
+install -D -m 644 "$SOURCE/cacert-2026-11-05.pem" "$STAGE/share/ssl/cert.pem"
+"""

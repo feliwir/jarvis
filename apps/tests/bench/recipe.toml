@@ -1,0 +1,9 @@
+[package]
+version = "0.0.1"
+description = "Benchmarks: computing, memory, threads"
+
+[build]
+template = "cargo"
+
+[build.cargo]
+package = "bench"

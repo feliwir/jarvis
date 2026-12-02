@@ -1,0 +1,9 @@
+[package]
+version = "0.0.1"
+description = "The shell"
+
+[build]
+template = "cargo"
+
+[build.cargo]
+package = "jsh"

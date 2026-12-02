@@ -1,0 +1,5 @@
+# The graphical desktop and its programs.
+[package]
+version = "0.0.1"
+description = "The graphical desktop and its programs"
+dependencies = ["desktop", "assistant"]

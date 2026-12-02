@@ -23,8 +23,9 @@
 #   JARVIS_DISK, JARVIS_SCRATCH  other image files for the data and scratch
 #               disks, e.g. to run a second machine next to one in use
 #   JARVIS_DISPLAY  QEMU's display (default: none, or gtk for the desktop)
+#   JARVIS_IMAGE  the image to boot: images/<name>.toml (default: default)
 #   JARVIS_EXTRA  more programs (paths, space-separated) to put on the boot
-#               image; init installs them in /bin like the others
+#               image; init installs them in /bin like the boot modules
 set -euo pipefail
 
 kernel=$(realpath "$1")
@@ -37,49 +38,18 @@ if [ -z "$command_line" ] && [ -t 0 ] && [ -t 1 ]; then
 fi
 root=$(cd "$(dirname "$0")/.." && pwd)
 
-# The programs loaded alongside the kernel, built with the kernel's
-# profile. The kernel starts jarvis-init; the rest are for init to use.
-programs="jarvis-init jarvis-fs jarvis-console jarvis-pipe jarvis-procmgr jarvis-blk jarvis-net jarvis-input jarvis-local jarvis-ext2fs jarvis-demo"
+# Everything besides the kernel comes from tools/cook: it builds the
+# packages an image names (images/<name>.toml; JARVIS_IMAGE picks one,
+# default "default") from their recipes, with what they depend on, and
+# assembles the image: the boot modules (servers and drivers) and
+# root.tar, the other files, which init unpacks. The servers are built
+# with the kernel's profile.
 profile=$(basename "$(dirname "$kernel")")
-profile_flag=
-if [ "$profile" = release ]; then profile_flag=--release; fi
-packages=
-for program in $programs; do packages="$packages -p $program"; done
-# shellcheck disable=SC2086
-(cd "$root" && cargo build --quiet $packages --target x86_64-unknown-none $profile_flag)
-
-# Unix programs: Rust `std` programs linked against relibc for Jarvis. They
-# are always release builds, which are far smaller.
-apps="hello jsh jarvis skill-system skill-files skill-programs bench login passwd useradd userdel su id fetch desktop assistant"
-"$root/tools/build-relibc.sh" >/dev/null
-apps_dir=$root/apps/target/x86_64-unknown-redox/release
-# Cargo does not see the C library change; a program older than it is
-# removed so that it is linked again.
-for app in $apps; do
-    if [ "$root/target/sysroot/lib/libc.a" -nt "$apps_dir/$app" ]; then
-        # The skills, and the account programs, are binaries of one package each.
-        package=$app
-        case $app in skill-*) package=skills ;; login|passwd|useradd|userdel|su|id) package=accounts ;; esac
-        (cd "$root/apps" && cargo clean --quiet --release -p "$package")
-    fi
-done
-(cd "$root/apps" && cargo build --quiet --release)
-# Inference (infer, and jarvisd, the AI daemon) is built for CPUs with AVX2
-# and FMA, which its numeric kernels
-# only use when compiled for them; Jarvis enables AVX for programs, and
-# KVM passes the host CPU's features through.
-infer_dir=$root/apps/target/avx2/x86_64-unknown-redox/release
-if [ "$root/target/sysroot/lib/libc.a" -nt "$infer_dir/infer" ]; then
-    (cd "$root/apps" && cargo clean --quiet --release -p infer -p jarvisd --target-dir target/avx2 2>/dev/null || true)
-fi
-(cd "$root/apps" && RUSTFLAGS="-C relocation-model=static -C target-feature=+crt-static,+avx,+avx2,+fma,+f16c" \
-    cargo build --quiet --release -p infer -p jarvisd --target-dir target/avx2)
-coreutils_dir=$root/target/ports/coreutils/target/x86_64-unknown-redox/release
-"$root/tools/build-coreutils.sh"
-# C programs, built unchanged with tools/jarvis-cc.sh: curl (with OpenSSL),
-# and the CA certificates it checks servers against.
-curl_dir=$root/target/ports/curl/out
-"$root/tools/build-curl.sh"
+image_name=${JARVIS_IMAGE:-default}
+image=$root/target/image/$image_name
+JARVIS_PROFILE=$([ "$profile" = release ] && echo release || echo dev) \
+    cargo run --quiet --release --manifest-path "$root/tools/cook/Cargo.toml" -- \
+    image "$root/images/$image_name.toml" "$image"
 
 # Limine binary release, pinned to a commit so a moved tag cannot swap the
 # bootloader underneath us.
@@ -132,32 +102,13 @@ cp "$kernel" "$esp/boot/jarvis-kernel"
     if [ -n "$command_line" ]; then
         printf '    cmdline: %s\n' "$command_line"
     fi
-    for program in $programs; do
-        cp "$(dirname "$kernel")/$program" "$esp/boot/$program"
-        printf '    module_path: boot():/boot/%s\n' "$program"
-    done
-    for app in $apps; do
-        cp "$apps_dir/$app" "$esp/boot/$app"
-        printf '    module_path: boot():/boot/%s\n' "$app"
-    done
-    # Program descriptions (app.toml next to a program's sources), named
-    # after the program's directory; init installs them in /share/apps.
-    for description in "$root"/apps/*/*/app.toml; do
-        [ -f "$description" ] || continue
-        id=$(basename "$(dirname "$description")")
-        cp "$description" "$esp/boot/$id.toml"
-        printf '    module_path: boot():/boot/%s.toml\n' "$id"
-    done
-    cp "$coreutils_dir/coreutils" "$esp/boot/coreutils"
-    for program in infer jarvisd; do
-        cp "$infer_dir/$program" "$esp/boot/$program"
-        printf '    module_path: boot():/boot/%s\n' "$program"
-    done
-    printf '    module_path: boot():/boot/coreutils\n'
-    for file in curl cert.pem; do
-        cp "$curl_dir/$file" "$esp/boot/$file"
-        printf '    module_path: boot():/boot/%s\n' "$file"
-    done
+    while read -r module; do
+        [ -n "$module" ] || continue
+        cp "$image/boot/$module" "$esp/boot/$module"
+        printf '    module_path: boot():/boot/%s\n' "$module"
+    done < "$image/modules.txt"
+    cp "$image/root.tar" "$esp/boot/root.tar"
+    printf '    module_path: boot():/boot/root.tar\n'
     for extra in ${JARVIS_EXTRA:-}; do
         cp "$extra" "$esp/boot/$(basename "$extra")"
         printf '    module_path: boot():/boot/%s\n' "$(basename "$extra")"

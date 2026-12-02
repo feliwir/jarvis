@@ -1,0 +1,3 @@
+# The base system only: no desktop, no curl.
+description = "the base system"
+packages = ["base"]

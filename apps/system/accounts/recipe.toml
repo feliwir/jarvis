@@ -1,0 +1,10 @@
+[package]
+version = "0.0.1"
+description = "Accounts: login, passwd, useradd, userdel, su, id"
+
+[build]
+template = "cargo"
+
+[build.cargo]
+package = "accounts"
+bins = ["login", "passwd", "useradd", "userdel", "su", "id"]

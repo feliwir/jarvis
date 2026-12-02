@@ -1,0 +1,314 @@
+//! The recipe format: `recipe.toml`, how to get and build one package.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+/// A recipe as written.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Recipe {
+    pub package: Package,
+    pub source: Option<Source>,
+    #[serde(default)]
+    pub build: Build,
+    #[serde(default)]
+    pub install: Install,
+    /// The program's description for finding and opening it (see the
+    /// `appinfo` library); written to /share/apps/<name>.toml.
+    pub app: Option<toml::Table>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Package {
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    pub license: Option<String>,
+    /// Runtime dependencies: installed along with this package.
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+}
+
+/// Where the source comes from: exactly one of `tar`, `file`, `git` and
+/// `path`. Without a `[source]`, the source is the recipe's directory.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Source {
+    /// An archive, unpacked (its single top directory removed).
+    pub tar: Option<String>,
+    /// A single file, kept as it is, under its name.
+    pub file: Option<String>,
+    /// SHA-256 of `tar` or `file`: required.
+    pub sha256: Option<String>,
+    pub git: Option<String>,
+    /// The commit of `git`: required, so builds are reproducible.
+    pub rev: Option<String>,
+    /// A directory in this repository, from its root.
+    pub path: Option<String>,
+    /// Patches (in the recipe's directory) applied with `patch -p1`.
+    #[serde(default)]
+    pub patches: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Build {
+    #[serde(default)]
+    pub template: Template,
+    /// Build dependencies: their files are in the sysroot while building.
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+    /// Arguments for the template's configure step; `${SYSROOT}` and the
+    /// like are replaced (see `build::expand`).
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// The `script` template's bash script.
+    pub script: Option<String>,
+    #[serde(default)]
+    pub linking: Linking,
+    /// Extra environment for the build.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    pub cargo: Option<Cargo>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Template {
+    /// Nothing to build: a package of dependencies only.
+    #[default]
+    None,
+    /// `configure`, `make`, `make install` (autotools and alike).
+    Configure,
+    /// CMake with Jarvis's toolchain file.
+    Cmake,
+    /// `make` and `make install` with `PREFIX`/`DESTDIR`.
+    Make,
+    /// `cargo build`, then the binaries into /bin.
+    Cargo,
+    /// The recipe's own `script`.
+    Script,
+}
+
+/// Static until Jarvis has a dynamic loader; see the README.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Linking {
+    #[default]
+    Static,
+    Dynamic,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cargo {
+    /// The package to build (`-p`), if the source is a workspace.
+    pub package: Option<String>,
+    /// The binaries to install; all the package's if empty.
+    #[serde(default)]
+    pub bins: Vec<String>,
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default = "yes", rename = "default-features")]
+    pub default_features: bool,
+    /// The target triple; Jarvis's Unix programs' by default.
+    #[serde(default = "redox")]
+    pub target: String,
+    /// Added to the target's usual flags.
+    #[serde(default)]
+    pub rustflags: Vec<String>,
+    /// From the repository's root: for builds whose flags differ, so they
+    /// do not throw out each other's work.
+    #[serde(rename = "target-dir")]
+    pub target_dir: Option<String>,
+    /// `release`, or `kernel`: the kernel's profile (`JARVIS_PROFILE`).
+    #[serde(default)]
+    pub profile: Profile,
+    /// A rustup toolchain (`cargo +<toolchain>`), for sources that pin
+    /// one we do not want.
+    pub toolchain: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Profile {
+    #[default]
+    Release,
+    Kernel,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn redox() -> String {
+    crate::build::TARGET.to_string()
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Install {
+    /// Binaries go to /boot: modules the kernel loads with itself (the
+    /// servers and drivers), not files in /bin.
+    #[serde(default)]
+    pub boot: bool,
+    /// Strip the installed programs (default: yes).
+    #[serde(default = "yes")]
+    pub strip: bool,
+    /// For a multi-call binary: one link in its directory per enabled
+    /// cargo feature, to the binary (coreutils).
+    #[serde(rename = "links-per-feature")]
+    pub links_per_feature: Option<String>,
+}
+
+/// A recipe and where it is.
+#[derive(Debug)]
+pub struct Found {
+    pub name: String,
+    pub dir: PathBuf,
+    pub recipe: Recipe,
+}
+
+impl Recipe {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let recipe: Recipe = toml::from_str(text).map_err(|e| e.to_string())?;
+        recipe.check()?;
+        Ok(recipe)
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if let Some(source) = &self.source {
+            let kinds = [&source.tar, &source.file, &source.git, &source.path]
+                .iter()
+                .filter(|k| k.is_some())
+                .count();
+            if kinds != 1 {
+                return Err("[source] needs exactly one of tar, file, git and path".into());
+            }
+            if (source.tar.is_some() || source.file.is_some()) && source.sha256.is_none() {
+                return Err("[source] tar and file need a sha256".into());
+            }
+            if source.git.is_some() && source.rev.is_none() {
+                return Err("[source] git needs a rev (a commit)".into());
+            }
+        }
+        match self.build.template {
+            Template::Script if self.build.script.is_none() => {
+                return Err("the script template needs a script".into());
+            }
+            Template::Cargo if self.build.cargo.is_none() => {
+                return Err("the cargo template needs a [build.cargo] section".into());
+            }
+            Template::None if self.source.is_some() => {
+                return Err("a package without a build template has no source".into());
+            }
+            _ => {}
+        }
+        if self.build.linking == Linking::Dynamic {
+            return Err("dynamic linking needs a dynamic loader, which Jarvis does not have yet".into());
+        }
+        if let Some(app) = &self.app {
+            // The same rules the system applies when it reads them.
+            let text = toml::to_string(app).map_err(|e| e.to_string())?;
+            check_app(&text)?;
+        }
+        Ok(())
+    }
+}
+
+/// An `[app]` section must be a valid program description.
+fn check_app(text: &str) -> Result<(), String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct App {
+        name: String,
+        #[serde(default)]
+        description: String,
+        #[serde(default)]
+        keywords: Vec<String>,
+        exec: String,
+        #[serde(default)]
+        window: bool,
+    }
+    toml::from_str::<App>(text)
+        .map(drop)
+        .map_err(|e| format!("[app]: {e}"))
+}
+
+/// Every recipe under `roots` (directories holding a `recipe.toml`), by
+/// name: its directory's name, which must be unique.
+pub fn find_all(roots: &[PathBuf]) -> Result<BTreeMap<String, Found>, String> {
+    let mut found: BTreeMap<String, Found> = BTreeMap::new();
+    let mut stack: Vec<PathBuf> = roots.iter().filter(|r| r.is_dir()).cloned().collect();
+    while let Some(dir) = stack.pop() {
+        let file = dir.join("recipe.toml");
+        if file.is_file() {
+            let name = name_of(&dir)?;
+            let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            let recipe = Recipe::parse(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+            if let Some(other) = found.get(&name) {
+                return Err(format!(
+                    "two recipes are named {name}: {} and {}",
+                    other.dir.display(),
+                    dir.display()
+                ));
+            }
+            found.insert(name.clone(), Found { name, dir: dir.clone(), recipe });
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let skip = path
+                .file_name()
+                .is_some_and(|n| n == "target" || n.to_string_lossy().starts_with('.'));
+            if path.is_dir() && !skip {
+                stack.push(path);
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn name_of(dir: &Path) -> Result<String, String> {
+    let name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("{}: not a usable recipe name", dir.display()))?;
+    let fine = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    if !fine {
+        return Err(format!("{name}: recipe names are lowercase letters, digits and dashes"));
+    }
+    Ok(name.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_recipe_is_read_and_checked() {
+        let recipe = Recipe::parse(
+            "[package]\nversion = \"1\"\n[source]\ntar = \"https://x/y.tar.gz\"\nsha256 = \"00\"\n\
+             [build]\ntemplate = \"configure\"\ndependencies = [\"openssl\"]\n",
+        )
+        .unwrap();
+        assert_eq!(recipe.build.template, Template::Configure);
+        assert_eq!(recipe.build.dependencies, ["openssl"]);
+        let fails = |text: &str| Recipe::parse(text).unwrap_err();
+        assert!(fails("[package]\nversion = \"1\"\nversoin = 2").contains("unknown field"));
+        assert!(fails("[package]\nversion=\"1\"\n[source]\ntar=\"x\"\n[build]\ntemplate=\"make\"").contains("sha256"));
+        assert!(fails("[package]\nversion=\"1\"\n[source]\ngit=\"x\"\n[build]\ntemplate=\"make\"").contains("rev"));
+        assert!(fails("[package]\nversion=\"1\"\n[source]\npath=\"a\"\ngit=\"b\"\nrev=\"c\"").contains("exactly one"));
+        assert!(fails("[package]\nversion=\"1\"\n[build]\ntemplate=\"cargo\"").contains("build.cargo"));
+        assert!(fails("[package]\nversion=\"1\"\n[app]\nname=\"A\"").contains("exec"));
+    }
+}

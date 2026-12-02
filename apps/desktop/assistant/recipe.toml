@@ -1,0 +1,18 @@
+[package]
+version = "0.0.1"
+description = "The assistant in a window"
+
+[build]
+template = "cargo"
+
+[build.cargo]
+package = "assistant"
+
+# How it is found and opened (see the appinfo library): installed as
+# /share/apps/assistant.toml.
+[app]
+name = "Assistant"
+description = "Ask Jarvis questions in a window and watch the answer being written"
+keywords = ["jarvis", "chat", "ai", "ask", "help", "questions"]
+exec = "assistant"
+window = true
