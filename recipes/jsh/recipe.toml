@@ -11,3 +11,12 @@ template = "cargo"
 
 [build.cargo]
 package = "jsh"
+
+# How it is found and opened (see the appinfo library): installed as
+# /share/apps/jsh.toml. Opened in a terminal window.
+[app]
+name = "Shell"
+description = "The command shell, in a terminal window: type commands and run programs"
+keywords = ["jsh", "sh", "command shell", "commands"]
+exec = "jsh"
+terminal = true

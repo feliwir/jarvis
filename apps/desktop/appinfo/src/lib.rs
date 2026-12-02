@@ -10,8 +10,12 @@
 //! description = "Ask Jarvis questions in a window"
 //! keywords = ["chat", "ai"]
 //! exec = "assistant"   # a program on the PATH, or a full path
-//! window = true        # opens a window, rather than running in a terminal
+//! window = true        # opens a window
 //! ```
+//!
+//! A program that works in a terminal (a shell, a full-screen program)
+//! says `terminal = true` instead: the desktop opens it in a terminal
+//! window. A description with neither runs only from a command line.
 //!
 //! No list is kept anywhere: a program is found because its description
 //! is installed. [`installed`] reads them all, [`pick`] finds the one
@@ -38,9 +42,12 @@ pub struct App {
     pub keywords: Vec<String>,
     /// The program to run: a name on the `PATH`, or a full path.
     pub exec: String,
-    /// Opens a window (needs a desktop), rather than running in a terminal.
+    /// Opens a window (needs a desktop).
     #[serde(default)]
     pub window: bool,
+    /// Runs in a terminal: the desktop opens it in a terminal window.
+    #[serde(default)]
+    pub terminal: bool,
 }
 
 impl App {
@@ -50,8 +57,17 @@ impl App {
         if app.name.trim().is_empty() || app.exec.trim().is_empty() {
             return Err("a description needs a name and exec".into());
         }
+        if app.window && app.terminal {
+            return Err("a program opens a window or runs in a terminal, not both".into());
+        }
         app.id = id.to_string();
         Ok(app)
+    }
+
+    /// Whether the desktop opens it: in a window of its own, or in a
+    /// terminal window.
+    pub fn opens(&self) -> bool {
+        self.window || self.terminal
     }
 
     /// The program file to run, found on `path` (a `PATH` value) if `exec`
@@ -156,7 +172,8 @@ pub fn pick<'a>(apps: &'a [App], wanted: &str) -> Result<&'a App, Vec<&'a App>> 
 /// stream socket). A request is one line, `open <id>`, naming an
 /// installed description; the answer is one line, `ok <name>` or
 /// `error <why>`. The desktop reads the description itself and opens
-/// only programs it says open a window.
+/// only programs it says open a window or run in a terminal (those in
+/// the `terminal` program).
 pub mod desktop {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
@@ -216,6 +233,15 @@ mod tests {
         assert!(app.window);
         assert!(App::parse("x", "name = \"X\"").is_err(), "exec is needed");
         assert!(App::parse("x", "name = \"X\"\nexec = \"x\"\nwindw = true").is_err());
+        let shell = App::parse("sh", "name = \"Shell\"\nexec = \"sh\"\nterminal = true").unwrap();
+        assert!(shell.terminal && shell.opens());
+        assert!(
+            App::parse(
+                "x",
+                "name = \"X\"\nexec = \"x\"\nwindow = true\nterminal = true"
+            )
+            .is_err()
+        );
     }
 
     #[test]

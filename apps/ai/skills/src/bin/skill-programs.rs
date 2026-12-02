@@ -6,7 +6,9 @@
 //! installed. Programs without one are still named, from the `PATH`. The
 //! skill sees the files through a read-only view of the root, and opens
 //! programs by asking the desktop (`appinfo::desktop`), which opens only
-//! described programs that open a window.
+//! described programs that open a window or run in a terminal (in a
+//! terminal window). Nothing else is run in a terminal: the assistant
+//! cannot type commands into one.
 //!
 //! Programs it runs itself get what it has, and nothing more: the
 //! read-only view of the files (they can read, not change, anything),
@@ -40,21 +42,27 @@ fn find_programs(arguments: &Value) -> Result<String, String> {
             || app.description.to_lowercase().contains(&query)
     };
     let mut text = String::new();
-    let windows: Vec<_> = apps.iter().filter(|app| app.window && fits(app)).collect();
+    let windows: Vec<_> = apps.iter().filter(|app| app.opens() && fits(app)).collect();
     if !windows.is_empty() {
-        text.push_str("Programs with a window (open_program opens these):\n");
+        text.push_str("Programs that open in a window (open_program opens these):\n");
         for app in &windows {
             text.push_str(&format!(
-                "- {}: {}. Also called: {}\n",
+                "- {}{}: {}. Also called: {}\n",
                 app.name,
+                if app.terminal { " (in a terminal)" } else { "" },
                 app.description,
                 app.keywords.join(", ")
             ));
         }
     }
-    let commands: Vec<_> = apps.iter().filter(|app| !app.window && fits(app)).collect();
+    let commands: Vec<_> = apps
+        .iter()
+        .filter(|app| !app.opens() && fits(app))
+        .collect();
     if !commands.is_empty() {
-        text.push_str("Command-line programs (they need a terminal, so they cannot be opened):\n");
+        text.push_str(
+            "Command-line programs (run_program runs these; the user can run them in a Terminal):\n",
+        );
         for app in &commands {
             text.push_str(&format!(
                 "- {} ({}): {}\n",
@@ -95,14 +103,14 @@ fn open_program(arguments: &Value) -> Result<String, String> {
     }
     let apps: Vec<_> = appinfo::installed()
         .into_iter()
-        .filter(|app| app.window)
+        .filter(|app| app.opens())
         .collect();
     let app = match appinfo::pick(&apps, wanted) {
         Ok(found) => found,
         Err(several) if several.is_empty() => {
             let names: Vec<_> = apps.iter().map(|app| app.name.as_str()).collect();
             return Err(format!(
-                "no program with a window fits \"{wanted}\". Programs with a window: {}",
+                "no program that opens in a window fits \"{wanted}\". Those that do: {}",
                 names.join(", ")
             ));
         }
@@ -337,7 +345,8 @@ fn main() {
         Tool {
             name: "open_program",
             description: "Opens an installed program in a new window on the desktop, by its name \
-                          or what it is called (find_programs lists them).",
+                          or what it is called (find_programs lists them), e.g. \"Terminal\" \
+                          for a terminal with a shell.",
             parameters: string_parameters(&[("program", "The program's name, like \"Assistant\"")]),
             run: open_program,
         },

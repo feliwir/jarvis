@@ -2,8 +2,8 @@
 //! assistant's skill that opens programs, say, and later a launcher.
 //!
 //! A request names an installed description (`appinfo`); only programs
-//! it says open a window are opened, so a request cannot run anything
-//! else.
+//! it says open a window, or run in a terminal (opened in the `terminal`
+//! program), are opened, so a request cannot run anything else.
 
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd};
@@ -12,6 +12,8 @@ use std::path::Path;
 
 /// Most a request may be.
 const LONGEST: usize = 4096;
+/// The terminal emulator programs that run in a terminal are opened in.
+const TERMINAL: &str = "terminal";
 
 pub struct Launcher {
     listener: Option<UnixListener>,
@@ -96,7 +98,7 @@ impl Launcher {
     }
 
     /// Opens the program described as `id`, if the description says it
-    /// opens a window.
+    /// opens a window or runs in a terminal.
     fn open(&self, id: &str) -> Result<String, String> {
         if id.is_empty() || id.contains('/') || id.starts_with('.') {
             return Err(format!("{id:?} is not a program's id"));
@@ -105,21 +107,35 @@ impl Launcher {
             .into_iter()
             .find(|app| app.id == id)
             .ok_or_else(|| format!("no program is described as {id}"))?;
-        if !app.window {
-            return Err(format!("{} does not open a window", app.name));
+        if !app.opens() {
+            return Err(format!(
+                "{} neither opens a window nor runs in a terminal",
+                app.name
+            ));
         }
         let path = std::env::var("PATH").unwrap_or_else(|_| "/bin".into());
         let program = app
             .program(&path)
             .ok_or_else(|| format!("{} is not installed ({})", app.name, app.exec))?;
-        start(
-            &program.to_string_lossy(),
-            &[],
-            &self.display,
-            &self.runtime,
-        )
-        .map_err(|e| format!("cannot start {}: {e}", app.name))?;
-        eprintln!("desktop: opened {} ({})", app.name, program.display());
+        let program = program.to_string_lossy();
+        let started = if app.terminal {
+            let terminal = path
+                .split(':')
+                .filter(|d| !d.is_empty())
+                .map(|d| Path::new(d).join(TERMINAL))
+                .find(|file| file.is_file())
+                .ok_or_else(|| format!("no terminal is installed to run {} in", app.name))?;
+            start(
+                &terminal.to_string_lossy(),
+                &["--", &program],
+                &self.display,
+                &self.runtime,
+            )
+        } else {
+            start(&program, &[], &self.display, &self.runtime)
+        };
+        started.map_err(|e| format!("cannot start {}: {e}", app.name))?;
+        eprintln!("desktop: opened {} ({program})", app.name);
         Ok(app.name)
     }
 }
