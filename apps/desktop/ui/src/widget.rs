@@ -936,6 +936,8 @@ impl<M: Clone + 'static> From<TextInput<M>> for Element<M> {
 }
 
 const INPUT_PADDING: f64 = SPACE_3;
+/// Room between the caret and the placeholder text after it.
+const PLACEHOLDER_GAP: f64 = 3.0;
 
 impl<M: Clone + 'static> Widget<M> for TextInput<M> {
     fn layout(&mut self, cx: &mut Context<M>, path: &Path, max: Size) -> Size {
@@ -983,16 +985,27 @@ impl<M: Clone + 'static> Widget<M> for TextInput<M> {
             } else {
                 TEXT
             };
+            // The placeholder leaves room for the caret in front of it:
+            // letters like "A" start right at their edge.
+            let at = if self.value.is_empty() {
+                origin + gfx::Vec2::new(PLACEHOLDER_GAP, 0.0)
+            } else {
+                origin
+            };
             canvas.push_clip(self.rect.inset(-1.0));
-            canvas.text(laid, origin, color);
+            canvas.text(laid, at, color);
             canvas.pop_clip();
         }
         if focused && crate::caret_visible() {
             // The caret: just before the character after it, so it does
             // not cover the first letter (of the text or the placeholder).
             let cursor = cx.state.get::<Editing>(path).cursor.min(self.value.len());
-            let before = cx.fonts.layout(&self.value[..cursor], &self.style, None);
-            let x = origin.x + before.size().width - 1.5;
+            let offset = match &self.laid {
+                Some(laid) if !self.value.is_empty() => laid.caret_x(cursor),
+                // Empty: at the start, before the placeholder.
+                _ => 0.0,
+            };
+            let x = origin.x + offset - 1.0;
             let line = (self.style.size * self.style.line_height) as f64;
             canvas.fill_rect(Rect::new(x, origin.y, x + 1.5, origin.y + line), ACCENT);
         }

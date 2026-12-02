@@ -60,6 +60,7 @@ impl App for Chat {
                     vec![
                         text_input(self.draft.clone(), "Ask Jarvis…", Message::Edit)
                             .on_submit(Message::Send)
+                            .autofocus()
                             .el()
                             .grow(1.0),
                         button("Send", (!self.draft.is_empty()).then_some(Message::Send))

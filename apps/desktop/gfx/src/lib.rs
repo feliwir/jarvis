@@ -217,6 +217,15 @@ impl Text {
         Size::new(self.layout.width() as f64, self.layout.height() as f64)
     }
 
+    /// Where a text cursor before byte `index` goes, from the left. (The
+    /// width of the text before it is not that: an empty text is as wide
+    /// as a space.)
+    pub fn caret_x(&self, index: usize) -> f64 {
+        parley::Cursor::from_byte_index(&self.layout, index, parley::Affinity::Downstream)
+            .geometry(&self.layout, 0.0)
+            .x0
+    }
+
     /// The distance from the top to the first line's baseline.
     pub fn baseline(&self) -> f64 {
         self.layout
