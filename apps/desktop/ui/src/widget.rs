@@ -987,11 +987,12 @@ impl<M: Clone + 'static> Widget<M> for TextInput<M> {
             canvas.text(laid, origin, color);
             canvas.pop_clip();
         }
-        if focused {
-            // The cursor: after the text before it.
+        if focused && crate::caret_visible() {
+            // The caret: just before the character after it, so it does
+            // not cover the first letter (of the text or the placeholder).
             let cursor = cx.state.get::<Editing>(path).cursor.min(self.value.len());
             let before = cx.fonts.layout(&self.value[..cursor], &self.style, None);
-            let x = origin.x + before.size().width;
+            let x = origin.x + before.size().width - 1.5;
             let line = (self.style.size * self.style.line_height) as f64;
             canvas.fill_rect(Rect::new(x, origin.y, x + 1.5, origin.y + line), ACCENT);
         }

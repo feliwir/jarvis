@@ -82,16 +82,58 @@ pub struct Desktop {
     /// A window being dragged: its surface, and the pointer's offset in it.
     drag: Option<(ObjectId, Point)>,
     pub serial: u32,
-    pub dirty: bool,
+    /// What must be drawn again: the box around everything that changed.
+    damage: Option<Rect>,
     started: Instant,
     /// Where new windows go, so they do not all land in the same place.
     cascade: f64,
     /// The keymap clients get (a memory file), and its size.
     pub keymap: Option<(OwnedFd, u32)>,
     pub input: input::Input,
+    /// The background (with its glow), drawn once for the screen's size:
+    /// blurring it every frame took most of a frame's time.
+    background: Option<Image>,
 }
 
+/// Room around a window for its shadow.
+pub const SHADOW_ROOM: f64 = 64.0;
+
 impl Desktop {
+    /// Marks `rect` to be drawn again.
+    pub fn damage(&mut self, rect: Rect) {
+        self.damage = Some(match self.damage {
+            Some(old) => old.union(rect),
+            None => rect,
+        });
+    }
+
+    /// Marks the whole screen to be drawn again.
+    pub fn damage_all(&mut self) {
+        let (width, height) = (self.screen.width as f64, self.screen.height as f64);
+        self.damage(Rect::new(0.0, 0.0, width, height));
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.damage.is_some()
+    }
+
+    /// Marks the top bar to be drawn again.
+    pub fn damage_bar(&mut self) {
+        self.damage(Rect::new(0.0, 0.0, self.screen.width as f64, BAR));
+    }
+
+    /// Marks `surface`'s window, with its shadow, to be drawn again.
+    pub fn damage_window(&mut self, surface: &ObjectId) {
+        let area = self
+            .windows
+            .iter()
+            .find(|w| &w.surface.id() == surface && w.mapped)
+            .map(|w| w.rect().inflate(SHADOW_ROOM, SHADOW_ROOM));
+        if let Some(area) = area {
+            self.damage(area);
+        }
+    }
+
     pub fn next_serial(&mut self) -> u32 {
         self.serial = self.serial.wrapping_add(1);
         self.serial
@@ -111,8 +153,8 @@ impl Desktop {
             (BAR + (height - BAR) / 2.0 - 240.0 + self.cascade).max(BAR + 16.0),
         );
         self.cascade = (self.cascade + 32.0) % 192.0;
+        // Shown, and so damaged, once it commits a buffer.
         self.windows.push(window);
-        self.dirty = true;
     }
 
     pub fn window_mut(&mut self, surface: &ObjectId) -> Option<&mut Window> {
@@ -121,6 +163,8 @@ impl Desktop {
 
     /// A surface is gone: its window goes with it.
     pub fn remove_surface(&mut self, surface: &ObjectId) {
+        self.damage_window(surface);
+        self.damage_bar();
         self.windows.retain(|w| &w.surface.id() != surface);
         self.callbacks.remove(surface);
         if self
@@ -144,7 +188,6 @@ impl Desktop {
         if self.drag.as_ref().is_some_and(|(s, _)| s == surface) {
             self.drag = None;
         }
-        self.dirty = true;
     }
 
     /// The topmost shown window under `at`.
@@ -160,6 +203,12 @@ impl Desktop {
             return;
         }
         let serial = self.next_serial();
+        // Both windows' shadows and borders change, and the bar's title.
+        if let Some(old) = self.keyboard_focus.clone() {
+            self.damage_window(&old.id());
+        }
+        self.damage_window(&surface.id());
+        self.damage_bar();
         if let Some(old) = self.keyboard_focus.take() {
             for keyboard in self.keyboards.iter().filter(|k| same_client(*k, &old)) {
                 keyboard.leave(serial, &old);
@@ -170,19 +219,22 @@ impl Desktop {
             keyboard.modifiers(serial, self.input.modifier_mask(), 0, 0, 0);
         }
         self.keyboard_focus = Some(surface.clone());
-        self.dirty = true;
     }
 
     /// The pointer moved to `at`.
     pub fn pointer_moved(&mut self, at: Point) {
         let (width, height) = (self.screen.width as f64, self.screen.height as f64);
         self.pointer = Point::new(at.x.clamp(0.0, width - 1.0), at.y.clamp(0.0, height - 1.0));
-        self.dirty = true;
+        // Only the pointer moves: no frame to draw.
+        self.screen
+            .move_cursor((self.pointer.x as i32, self.pointer.y as i32));
         if let Some((surface, offset)) = self.drag.clone() {
             let pointer = self.pointer;
+            self.damage_window(&surface);
             if let Some(window) = self.window_mut(&surface) {
                 window.position = Point::new(pointer.x - offset.x, (pointer.y - offset.y).max(BAR));
             }
+            self.damage_window(&surface);
             return;
         }
         let under = self
@@ -256,7 +308,6 @@ impl Desktop {
             pointer.button(serial, time, code, state);
             frame(pointer);
         }
-        self.dirty = true;
     }
 
     /// The wheel turned: `steps` notches, positive down.
@@ -296,25 +347,40 @@ impl Desktop {
         self.drag = Some((surface.id(), local));
     }
 
-    /// Draws the screen and answers frame callbacks.
+    /// Draws what was damaged and answers frame callbacks.
     fn render(&mut self) {
+        self.draw_damage();
+        let time = self.now();
+        for (_, callbacks) in self.callbacks.drain() {
+            for callback in callbacks {
+                callback.done(time);
+            }
+        }
+    }
+
+    /// Draws what was damaged.
+    fn draw_damage(&mut self) {
         let (width, height) = (self.screen.width as u16, self.screen.height as u16);
-        let canvas = &mut self.canvas;
-        canvas.begin(width, height);
         let screen = Rect::new(0.0, 0.0, width as f64, height as f64);
-        canvas.fill_rect(screen, BACKGROUND);
-        // A quiet glow behind the windows.
-        canvas.shadow(
-            Rect::new(
-                width as f64 * 0.25,
-                height as f64 * 0.3,
-                width as f64 * 0.75,
-                height as f64 * 0.8,
-            ),
-            200.0,
-            400.0,
-            VIOLET[9].alpha(0.35),
-        );
+        let Some(damage) = self.damage.take() else {
+            return;
+        };
+        // Whole pixels, on the screen.
+        let region = damage.intersect(screen).expand();
+        if region.is_zero_area() {
+            return;
+        }
+        if std::env::var_os("DESKTOP_DEBUG_DAMAGE").is_some() {
+            eprintln!("desktop: drawing {region:?}");
+        }
+        let background = self
+            .background
+            .get_or_insert_with(|| draw_background(width, height))
+            .clone();
+        let canvas = &mut self.canvas;
+        // Everything is drawn; only what falls in the region is rendered.
+        canvas.begin_region(region);
+        canvas.image(&background, Point::ORIGIN);
         let focused = self.keyboard_focus.clone();
         for window in self.windows.iter().filter(|w| w.mapped) {
             let Some(image) = &window.image else { continue };
@@ -341,15 +407,11 @@ impl Desktop {
                     .map(|w| w.title.clone())
             }),
         );
-        draw_pointer(canvas, self.pointer);
-        self.screen.present(canvas);
-        let time = self.now();
-        for (_, callbacks) in self.callbacks.drain() {
-            for callback in callbacks {
-                callback.done(time);
-            }
-        }
-        self.dirty = false;
+        self.screen.present_region(
+            canvas,
+            region,
+            (self.pointer.x as i32, self.pointer.y as i32),
+        );
     }
 }
 
@@ -412,6 +474,36 @@ fn clock_text() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     format!("{:02}:{:02}", seconds / 3600 % 24, seconds / 60 % 60)
+}
+
+/// The desktop's background: near black, with a quiet glow behind where
+/// the windows go.
+fn draw_background(width: u16, height: u16) -> Image {
+    let mut canvas = Canvas::new(width, height);
+    canvas.begin(width, height);
+    let (w, h) = (width as f64, height as f64);
+    canvas.fill_rect(Rect::new(0.0, 0.0, w, h), BACKGROUND);
+    canvas.shadow(
+        Rect::new(w * 0.25, h * 0.3, w * 0.75, h * 0.8),
+        200.0,
+        400.0,
+        VIOLET[9].alpha(0.35),
+    );
+    let mut pixels = vec![0; width as usize * height as usize * 4];
+    canvas.finish_bgra(&mut pixels, width as usize * 4);
+    Image::from_bgra(width, height, width as usize * 4, &pixels, true)
+}
+
+/// The pointer's picture: the arrow drawn once, its tip at (4, 2) so its
+/// shadow fits. Returns the pixels (premultiplied BGRA), size and tip.
+fn cursor_picture() -> (Vec<u8>, usize, usize, (i32, i32)) {
+    const SIZE: u16 = 24;
+    let mut canvas = Canvas::new(SIZE, SIZE);
+    canvas.begin(SIZE, SIZE);
+    draw_pointer(&mut canvas, Point::new(4.0, 2.0));
+    let mut pixels = vec![0; SIZE as usize * SIZE as usize * 4];
+    canvas.finish_bgra(&mut pixels, SIZE as usize * 4);
+    (pixels, SIZE as usize, SIZE as usize, (4, 2))
 }
 
 /// An arrow, its tip at `at`.
@@ -498,12 +590,19 @@ fn main() {
         keyboard_focus: None,
         drag: None,
         serial: 0,
-        dirty: true,
+        damage: None,
         started: Instant::now(),
         cascade: 0.0,
         keymap: make_keymap(),
         input: input::Input::open(),
+        background: None,
     };
+    let (cursor, cursor_width, cursor_height, hotspot) = cursor_picture();
+    desktop
+        .screen
+        .set_cursor(cursor, cursor_width, cursor_height, hotspot);
+    // The first frame: everything.
+    desktop.damage_all();
     eprintln!(
         "desktop: {width}x{height}, listening on {runtime}/{socket_name}, {} input devices",
         desktop.input.devices()
@@ -527,6 +626,12 @@ fn main() {
     let screenshot_after = std::env::var("DESKTOP_SCREENSHOT_AFTER")
         .ok()
         .and_then(|s| s.parse::<f64>().ok());
+    // DESKTOP_BENCH=n: once a window is up, time n frames of the window
+    // drawn again (with DESKTOP_BENCH_FULL: the whole screen) and end.
+    let bench = std::env::var("DESKTOP_BENCH")
+        .ok()
+        .and_then(|n| n.parse::<u32>().ok());
+    let full_frames = std::env::var("DESKTOP_BENCH_FULL").is_ok();
     let mut last_frame = Instant::now() - FRAME;
     let mut last_minute = clock_text();
     let debug = std::env::var("DESKTOP_DEBUG").is_ok();
@@ -543,7 +648,7 @@ fn main() {
             );
         }
         // Wait for clients, new connections or input.
-        let wait = if desktop.dirty {
+        let wait = if desktop.dirty() || !desktop.callbacks.is_empty() {
             FRAME.saturating_sub(last_frame.elapsed())
         } else {
             IDLE
@@ -589,16 +694,40 @@ fn main() {
         let minute = clock_text();
         if minute != last_minute {
             last_minute = minute;
-            desktop.dirty = true;
+            desktop.damage_bar();
         }
-        if desktop.dirty && last_frame.elapsed() >= FRAME {
+        // Frame callbacks are answered even when nothing changed on screen.
+        if (desktop.dirty() || !desktop.callbacks.is_empty()) && last_frame.elapsed() >= FRAME {
             last_frame = Instant::now();
             desktop.render();
         }
         let _ = display.flush_clients();
+        if let Some(frames) = bench
+            && desktop.windows.iter().any(|w| w.mapped)
+        {
+            // Frames as a pointer move makes them: everything drawn again.
+            let started = Instant::now();
+            for index in 0..frames {
+                let pointer = Point::new(400.0 + index as f64 * 3.0, 300.0);
+                desktop.pointer_moved(pointer);
+                if full_frames {
+                    desktop.damage_all();
+                } else {
+                    // As when a window's contents change.
+                    let surface = desktop.windows[0].surface.id();
+                    desktop.damage_window(&surface);
+                }
+                desktop.render();
+            }
+            let each = started.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+            let kind = if full_frames { "whole screen" } else { "a window" };
+            eprintln!("desktop: {frames} frames of {kind}, {each:.2} ms each");
+            std::process::exit(0);
+        }
         if let (Some(path), Some(after)) = (&screenshot, screenshot_after)
             && desktop.started.elapsed().as_secs_f64() > after
         {
+            desktop.damage_all();
             desktop.render();
             let _ = std::fs::write(path, desktop.screen.rgba());
             eprintln!("desktop: wrote {path}");

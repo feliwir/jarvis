@@ -66,6 +66,10 @@ struct Window<A: App> {
     memory: Option<(OwnedFd, *mut u8, usize)>,
     buffer_size: (u32, u32),
     canvas: Canvas,
+    /// The last frame drawn, and the one being drawn (BGRA): compared to
+    /// tell the desktop only what changed.
+    last: Vec<u8>,
+    next: Vec<u8>,
     fonts: Fonts,
     state: State,
     frame: Option<Frame<A::Message>>,
@@ -227,27 +231,55 @@ impl<A: App + 'static> Window<A> {
         let frame = self.frame.as_mut().expect("built above");
         self.canvas.begin(width as u16, height as u16);
         frame.paint(&mut self.canvas, &mut cx);
+        let stride = width as usize * 4;
+        let one = stride * height as usize;
+        self.next.resize(one, 0);
+        self.canvas.finish_bgra(&mut self.next, stride);
+        let changed = if self.last.len() == one {
+            changed_area(&self.last, &self.next, stride)
+        } else {
+            Some((0, 0, width as usize, height as usize))
+        };
+        std::mem::swap(&mut self.last, &mut self.next);
+        self.dirty = false;
+        self.repaint = false;
+        let Some((x, y, w, h)) = changed else {
+            // Nothing to show: no commit.
+            return Ok(());
+        };
         let (_, address, length) = self.memory.as_ref().expect("made with the buffers");
         // SAFETY: the mapping is `length` bytes; this buffer is not with
         // the compositor (not busy).
         let memory = unsafe { std::slice::from_raw_parts_mut(*address, *length) };
         let buffer = &mut self.buffers[index];
-        let one = width as usize * 4 * height as usize;
-        self.canvas.finish_bgra(
-            &mut memory[buffer.offset..buffer.offset + one],
-            width as usize * 4,
-        );
+        // The whole frame: this buffer holds an older one.
+        memory[buffer.offset..buffer.offset + one].copy_from_slice(&self.last);
         buffer.busy = true;
         let surface = self.surface.as_ref().expect("made at start");
         surface.attach(Some(&buffer.buffer), 0, 0);
-        surface.damage_buffer(0, 0, width as i32, height as i32);
+        surface.damage_buffer(x as i32, y as i32, w as i32, h as i32);
         surface.frame(qh, ());
         surface.commit();
         self.waiting_frame = true;
-        self.dirty = false;
-        self.repaint = false;
         Ok(())
     }
+}
+
+/// The box around the pixels that differ between two frames of `stride`
+/// bytes a row: `(x, y, width, height)`, or `None` if they are the same.
+fn changed_area(old: &[u8], new: &[u8], stride: usize) -> Option<(usize, usize, usize, usize)> {
+    let rows = || old.chunks_exact(stride).zip(new.chunks_exact(stride));
+    let top = rows().position(|(a, b)| a != b)?;
+    let bottom = rows().rposition(|(a, b)| a != b)?;
+    let (mut left, mut right) = (usize::MAX, 0);
+    for (a, b) in rows().skip(top).take(bottom - top + 1) {
+        let pixels = || a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0);
+        if let Some(first) = pixels().position(|(p, q)| p != q) {
+            left = left.min(first);
+            right = right.max(pixels().rposition(|(p, q)| p != q).unwrap_or(first));
+        }
+    }
+    Some((left, top, right - left + 1, bottom - top + 1))
 }
 
 /// A new, empty memory file for window contents.
@@ -298,6 +330,8 @@ pub fn run<A: App + 'static>(app: A) -> Result<(), Error> {
         memory: None,
         buffer_size: (0, 0),
         canvas: Canvas::new(1, 1),
+        last: Vec::new(),
+        next: Vec::new(),
         fonts: Fonts::new(),
         state: State::default(),
         frame: None,
@@ -338,6 +372,7 @@ pub fn run<A: App + 'static>(app: A) -> Result<(), Error> {
     window.toplevel = Some(toplevel);
 
     let mut last_tick = Instant::now();
+    let mut caret_shown = crate::caret_visible();
     while !window.closed {
         let drew = window.dirty || window.repaint;
         window.draw(&qh)?;
@@ -367,6 +402,12 @@ pub fn run<A: App + 'static>(app: A) -> Result<(), Error> {
             if window.app.tick() {
                 window.dirty = true;
             }
+            // A caret blinks: draw again when it turns.
+            let shown = crate::caret_visible();
+            if window.state.focus.is_some() && shown != caret_shown {
+                window.repaint = true;
+            }
+            caret_shown = shown;
         }
     }
     Ok(())
@@ -602,3 +643,20 @@ delegate_noop!(@<A: App + 'static> Window<A>: ignore wl_compositor::WlCompositor
 delegate_noop!(@<A: App + 'static> Window<A>: ignore wl_surface::WlSurface);
 delegate_noop!(@<A: App + 'static> Window<A>: ignore wl_shm::WlShm);
 delegate_noop!(@<A: App + 'static> Window<A>: ignore wl_shm_pool::WlShmPool);
+
+#[cfg(test)]
+mod tests {
+    use super::changed_area;
+
+    #[test]
+    fn the_changed_area_boxes_the_differences() {
+        let (width, height) = (8, 6);
+        let stride = width * 4;
+        let old = vec![0u8; stride * height];
+        assert_eq!(changed_area(&old, &old, stride), None);
+        let mut new = old.clone();
+        new[2 * stride + 3 * 4] = 1; // (3, 2)
+        new[4 * stride + 5 * 4 + 2] = 1; // (5, 4)
+        assert_eq!(changed_area(&old, &new, stride), Some((3, 2, 3, 3)));
+    }
+}

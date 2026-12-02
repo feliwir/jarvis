@@ -10,7 +10,7 @@
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Mutex;
 
-use gfx::Image;
+use gfx::{Image, Point, Rect};
 use wayland_protocols::xdg::shell::server::{
     xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
@@ -51,6 +51,8 @@ pub fn create_globals(handle: &DisplayHandle, screen: &Screen) {
 pub struct Pending {
     buffer: Option<Option<wl_buffer::WlBuffer>>,
     callbacks: Vec<wl_callback::WlCallback>,
+    /// What changed in the surface, in its own coordinates.
+    damage: Option<Rect>,
 }
 
 pub struct SurfaceData(Mutex<Pending>);
@@ -117,6 +119,27 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for Desktop {
         let mut pending = data.0.lock().unwrap();
         match request {
             wl_surface::Request::Attach { buffer, .. } => pending.buffer = Some(buffer),
+            // Surface and buffer coordinates are the same: no scaling.
+            wl_surface::Request::Damage {
+                x,
+                y,
+                width,
+                height,
+            }
+            | wl_surface::Request::DamageBuffer {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                let rect = Rect::new(
+                    x as f64,
+                    y as f64,
+                    x as f64 + width as f64,
+                    y as f64 + height as f64,
+                );
+                pending.damage = Some(pending.damage.map_or(rect, |d| d.union(rect)));
+            }
             wl_surface::Request::Frame { callback } => {
                 pending.callbacks.push(data_init.init(callback, ()));
             }
@@ -127,17 +150,43 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for Desktop {
                     .entry(surface.id())
                     .or_default()
                     .extend(callbacks);
+                let damage = pending.damage.take();
                 if let Some(buffer) = pending.buffer.take() {
                     let image = buffer.as_ref().and_then(read_buffer);
                     if let Some(buffer) = &buffer {
                         buffer.release();
                     }
+                    let before = desktop
+                        .window_mut(&surface.id())
+                        .filter(|w| w.mapped)
+                        .map(|w| w.rect());
                     if let Some(window) = desktop.window_mut(&surface.id()) {
                         window.mapped = image.is_some();
                         window.image = image;
                     }
+                    let after = desktop
+                        .window_mut(&surface.id())
+                        .filter(|w| w.mapped)
+                        .map(|w| w.rect());
+                    match (before, after, damage) {
+                        // Same place and size: only what the client changed.
+                        (Some(before), Some(after), Some(damage)) if before == after => {
+                            let changed = damage.intersect(Rect::from_origin_size(
+                                Point::ORIGIN,
+                                after.size(),
+                            ));
+                            if !changed.is_zero_area() {
+                                desktop.damage(changed + after.origin().to_vec2());
+                            }
+                        }
+                        // Where it was, and where it is now, with the shadow.
+                        _ => {
+                            for rect in before.into_iter().chain(after) {
+                                desktop.damage(rect.inflate(crate::SHADOW_ROOM, crate::SHADOW_ROOM));
+                            }
+                        }
+                    }
                 }
-                desktop.dirty = true;
             }
             wl_surface::Request::Destroy => desktop.remove_surface(&surface.id()),
             _ => {}
@@ -572,7 +621,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, wl_surface::WlSurface> for Desktop {
                 if let Some(window) = desktop.window_mut(&surface.id()) {
                     window.title = title;
                 }
-                desktop.dirty = true;
+                desktop.damage_bar();
             }
             xdg_toplevel::Request::Move { .. } => desktop.start_move(surface),
             xdg_toplevel::Request::Destroy => desktop.remove_surface(&surface.id()),

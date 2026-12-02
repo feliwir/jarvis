@@ -26,6 +26,17 @@ use std::collections::HashMap;
 pub use gfx::{Canvas, Color, Fonts, Point, Rect, Size, TextStyle};
 pub use widget::*;
 
+/// How long the text caret is shown, then hidden.
+pub const CARET_BLINK: std::time::Duration = std::time::Duration::from_millis(530);
+
+/// Whether the caret is in its shown half of the blink now.
+pub fn caret_visible() -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    (now.as_millis() / CARET_BLINK.as_millis()).is_multiple_of(2)
+}
+
 /// What a user did, as a widget sees it: positions are in the window.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {

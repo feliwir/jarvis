@@ -261,6 +261,18 @@ impl Canvas {
         }
     }
 
+    /// Starts a frame of only `region` of a larger picture: drawing uses
+    /// the larger picture's coordinates, and only what falls inside the
+    /// region is rendered. The rendered pixels belong at `region`'s
+    /// origin (see [`Self::finish_bgra`]).
+    pub fn begin_region(&mut self, region: Rect) {
+        let width = region.width().ceil().max(1.0) as u16;
+        let height = region.height().ceil().max(1.0) as u16;
+        self.begin(width, height);
+        self.context
+            .set_transform(Affine::translate(-region.origin().to_vec2()));
+    }
+
     pub fn fill_rect(&mut self, rect: Rect, color: Color) {
         self.context.set_paint(color.paint());
         self.context.fill_rect(&rect);
@@ -324,6 +336,8 @@ impl Canvas {
                 .with_quality(vello_cpu::peniko::ImageQuality::Low),
         };
         self.context.set_paint(brush);
+        // The paint is placed in the drawing's own coordinates; the frame's
+        // transform (see `begin_region`) moves it with the shape.
         self.context
             .set_paint_transform(Affine::translate(origin.to_vec2()));
         self.context

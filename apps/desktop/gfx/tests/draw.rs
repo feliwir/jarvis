@@ -77,3 +77,43 @@ fn a_window_with_text() {
             .unwrap();
     }
 }
+
+/// Rendering only a region gives the same pixels as rendering everything,
+/// shapes, images and text alike.
+#[test]
+fn a_region_matches_the_whole() {
+    let (width, height) = (200u16, 120u16);
+    let mut fonts = Fonts::new();
+    let picture = {
+        let mut pixels = vec![0u8; 40 * 30 * 4];
+        for (index, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *pixel = [(index % 40 * 6) as u8, (index / 40 * 8) as u8, 200, 255];
+        }
+        gfx::Image::from_bgra(40, 30, 40 * 4, &pixels, true)
+    };
+    let label = fonts.layout("Region", &TextStyle::sans(BODY), None);
+    let draw = |canvas: &mut Canvas| {
+        canvas.fill_rect(Rect::new(0.0, 0.0, 200.0, 120.0), BACKGROUND);
+        canvas.fill_rounded(Rect::new(20.0, 20.0, 150.0, 100.0), RADIUS_WINDOW, SURFACE);
+        canvas.image(&picture, Point::new(70.0, 40.0));
+        canvas.text(&label, Point::new(30.0, 30.0), TEXT);
+    };
+    let mut whole = Canvas::new(width, height);
+    whole.begin(width, height);
+    draw(&mut whole);
+    let mut full = vec![0u8; width as usize * height as usize * 4];
+    whole.finish_bgra(&mut full, width as usize * 4);
+    // The region, written where it belongs in a copy of the full frame
+    // that was cleared there first.
+    let region = Rect::new(25.0, 25.0, 125.0, 85.0);
+    let mut partial = full.clone();
+    let stride = width as usize * 4;
+    for y in 25..85 {
+        partial[y * stride + 25 * 4..y * stride + 125 * 4].fill(0);
+    }
+    let mut part = Canvas::new(1, 1);
+    part.begin_region(region);
+    draw(&mut part);
+    part.finish_bgra(&mut partial[25 * stride + 25 * 4..], stride);
+    assert!(full == partial, "the region's pixels differ from the whole frame's");
+}
