@@ -1,0 +1,22 @@
+[package]
+version = "0.0.1"
+description = "A terminal in a window"
+
+[source]
+# Jarvis's own: built from this repository.
+path = "apps/desktop/terminal"
+
+[build]
+template = "cargo"
+
+[build.cargo]
+package = "terminal"
+
+# How it is found and opened (see the appinfo library): installed as
+# /share/apps/terminal.toml.
+[app]
+name = "Terminal"
+description = "A shell in a window, for typing commands and running programs that work in a terminal"
+keywords = ["terminal", "shell", "console", "command line", "jsh", "prompt"]
+exec = "terminal"
+window = true
