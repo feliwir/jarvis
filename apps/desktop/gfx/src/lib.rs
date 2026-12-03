@@ -329,6 +329,74 @@ impl Text {
     }
 }
 
+/// The screen, when the GPU drives it: canvases are shown on it without
+/// their pixels passing through memory. Only the screen's owner (the
+/// desktop) can open it.
+pub struct Display {
+    #[cfg(feature = "gpu")]
+    inner: gpu::Display,
+    #[cfg(not(feature = "gpu"))]
+    never: std::convert::Infallible,
+}
+
+impl Display {
+    /// The screen, or why it cannot be shown on through the GPU: then
+    /// canvases are rendered into memory the screen shows.
+    pub fn open() -> Result<Self, String> {
+        #[cfg(feature = "gpu")]
+        {
+            let gpu = gpu::shared().ok_or("no GPU")?;
+            gpu::Display::open(gpu).map(|inner| Self { inner })
+        }
+        #[cfg(not(feature = "gpu"))]
+        Err("built without the GPU".into())
+    }
+
+    pub fn width(&self) -> u16 {
+        #[cfg(feature = "gpu")]
+        return self.inner.width.min(u16::MAX.into()) as u16;
+        #[cfg(not(feature = "gpu"))]
+        match self.never {}
+    }
+
+    pub fn height(&self) -> u16 {
+        #[cfg(feature = "gpu")]
+        return self.inner.height.min(u16::MAX.into()) as u16;
+        #[cfg(not(feature = "gpu"))]
+        match self.never {}
+    }
+
+    /// Renders `canvas` and shows it with its top left corner at `x`,
+    /// `y`; the rest of the screen stays. The canvas must draw on the GPU
+    /// (see [`Canvas::gpu`]).
+    pub fn show(&mut self, canvas: &mut Canvas, x: u16, y: u16) -> Result<(), String> {
+        #[cfg(feature = "gpu")]
+        match &mut canvas.backend {
+            Backend::Gpu(frame) => self.inner.show(frame, x.into(), y.into()),
+            Backend::Cpu(_) => Err("the canvas draws on the CPU".into()),
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            let _ = (canvas, x, y);
+            match self.never {}
+        }
+    }
+
+    /// What is on the screen, as premultiplied RGBA.
+    pub fn rgba(&self) -> Result<Vec<u8>, String> {
+        #[cfg(feature = "gpu")]
+        {
+            let mut pixels = self.inner.bgra()?;
+            for pixel in pixels.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+            }
+            Ok(pixels)
+        }
+        #[cfg(not(feature = "gpu"))]
+        match self.never {}
+    }
+}
+
 /// One frame's drawing, rendered into pixels.
 pub struct Canvas {
     backend: Backend,

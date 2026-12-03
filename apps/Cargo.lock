@@ -616,6 +616,7 @@ dependencies = [
  "ui",
  "wayland-protocols",
  "wayland-server",
+ "wgpu-hal",
 ]
 
 [[package]]
@@ -1033,6 +1034,7 @@ dependencies = [
 name = "gfx"
 version = "0.0.1"
 dependencies = [
+ "ash",
  "parley",
  "png 0.17.16",
  "pollster",

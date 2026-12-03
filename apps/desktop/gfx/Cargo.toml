@@ -16,12 +16,15 @@ wgpu = { version = "30", default-features = false, features = ["vulkan", "wgsl",
 # backend to go with it.
 wgpu-hal = { version = "30", default-features = false, features = ["vulkan"], optional = true }
 pollster = { version = "0.4", optional = true }
+# The screen (VK_KHR_display) and its swapchain, which wgpu has no surface
+# for without DRM.
+ash = { version = "0.38", default-features = false, features = ["std"], optional = true }
 
 [features]
 # Rendering on the GPU when there is one (vello on wgpu), else on the CPU.
 # Only for programs linked dynamically: Vulkan's loader is loaded at run
 # time.
-gpu = ["dep:vello", "dep:wgpu", "dep:wgpu-hal", "dep:pollster"]
+gpu = ["dep:vello", "dep:wgpu", "dep:wgpu-hal", "dep:pollster", "dep:ash"]
 
 [dev-dependencies]
 png = "0.17"
