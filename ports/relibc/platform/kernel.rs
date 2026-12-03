@@ -116,6 +116,12 @@ pub fn map(memory: CapId, address: u64, writable: bool, executable: bool) -> Res
     check(sc::MAP, [memory.to_raw(), address, flags, 0, 0, 0]).map(drop)
 }
 
+/// [`map`] with the kernel's own flags (`MAP_WRITE`, and for device
+/// memory how it is cached).
+pub fn map_flags(memory: CapId, address: u64, flags: u64) -> Result<()> {
+    check(sc::MAP, [memory.to_raw(), address, flags, 0, 0, 0]).map(drop)
+}
+
 pub fn unmap(address: u64) {
     let _ = raw(sc::UNMAP, [address, 0, 0, 0, 0, 0]);
 }

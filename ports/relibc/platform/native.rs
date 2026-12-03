@@ -6,7 +6,7 @@
 
 use jarvis_abi::syscall::NO_CAP;
 
-use super::{fd::STATE, ipc, kernel, process};
+use super::{fd::STATE, ipc, kernel, process, vm};
 
 /// The handle of the capability the process was started with in `slot`
 /// (see `jarvis_proto::process`), or `u64::MAX`.
@@ -60,4 +60,75 @@ pub unsafe extern "C" fn jarvis_syscall(number: u64, args: *const u64, values: *
     // SAFETY: as above.
     unsafe { core::ptr::copy_nonoverlapping(output.as_ptr(), values, 6) };
     status
+}
+
+/// Calls the endpoint `endpoint` and waits for the answer. `words` holds
+/// the four words of the message and then those of the answer; `length`
+/// bytes at `data` go along (at most a page), and up to `capacity` bytes
+/// of the answer's data come back at `reply`. A capability in the answer
+/// is stored in `cap` (`u64::MAX` for none), or deleted if `cap` is null.
+/// Returns the length of the answer's data, or -1 if the call failed.
+///
+/// # Safety
+/// `words` must be valid for four `u64`s, `data` for `length` bytes,
+/// `reply` for `capacity` bytes, and `cap` null or valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jarvis_call(
+    endpoint: u64,
+    words: *mut u64,
+    data: *const u8,
+    length: usize,
+    reply: *mut u8,
+    capacity: usize,
+    cap: *mut u64,
+) -> isize {
+    // SAFETY: forwarded to the caller.
+    let request = unsafe { core::slice::from_raw_parts(words, 4) };
+    let sent: &[u8] = if length == 0 {
+        &[]
+    } else {
+        // SAFETY: as above.
+        unsafe { core::slice::from_raw_parts(data, length) }
+    };
+    let op = request[0];
+    let args = [request[1], request[2], request[3]];
+    let Ok(answer) = ipc::call_raw(kernel::handle(endpoint), op, args, sent, None) else {
+        return -1;
+    };
+    // SAFETY: as above.
+    unsafe { core::ptr::copy_nonoverlapping(answer.words.as_ptr(), words, 4) };
+    let received = answer.data();
+    let copied = received.len().min(capacity);
+    if copied > 0 {
+        // SAFETY: as above.
+        unsafe { core::ptr::copy_nonoverlapping(received.as_ptr(), reply, copied) };
+    }
+    if cap.is_null() {
+        if let Some(extra) = answer.cap {
+            kernel::cap_delete(extra);
+        }
+    } else {
+        // SAFETY: as above.
+        unsafe { *cap = answer.cap.map_or(NO_CAP, |cap| cap.to_raw()) };
+    }
+    received.len() as isize
+}
+
+/// Maps the memory object `memory` (`length` bytes) at a free address
+/// with the kernel's map `flags` (`MAP_WRITE` is 1; for device memory 4
+/// is write-combining and 8 cached) and returns the address, or null.
+/// The mapping owns the capability from then on: `munmap` of the whole
+/// range unmaps it and deletes the capability.
+#[unsafe(no_mangle)]
+pub extern "C" fn jarvis_map(memory: u64, length: usize, flags: u64) -> *mut core::ffi::c_void {
+    match vm::map_memory_flags(kernel::handle(memory), length, flags) {
+        Ok(address) => address as *mut core::ffi::c_void,
+        Err(_) => core::ptr::null_mut(),
+    }
+}
+
+/// Deletes the process's capability `cap`.
+#[unsafe(no_mangle)]
+pub extern "C" fn jarvis_cap_delete(cap: u64) {
+    kernel::cap_delete(kernel::handle(cap));
 }

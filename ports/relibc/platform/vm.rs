@@ -136,11 +136,17 @@ fn map_new(memory: CapId, pages: u64, fixed: Option<u64>) -> Result<u64> {
 /// address, and returns it. The mapping owns the capability from then on;
 /// [`unmap`] deletes it.
 pub fn map_memory(memory: CapId, len: usize) -> Result<u64> {
-    let pages = len.div_ceil(PAGE) as u64;
-    with_budget(|| map_existing(memory, pages))
+    map_memory_flags(memory, len, jarvis_abi::syscall::MAP_WRITE)
 }
 
-fn map_existing(memory: CapId, pages: u64) -> Result<u64> {
+/// [`map_memory`] with the kernel's map flags: for device memory, which
+/// can be mapped write-combining or cached.
+pub fn map_memory_flags(memory: CapId, len: usize, flags: u64) -> Result<u64> {
+    let pages = len.div_ceil(PAGE) as u64;
+    with_budget(|| map_existing(memory, pages, flags))
+}
+
+fn map_existing(memory: CapId, pages: u64, flags: u64) -> Result<u64> {
     with_space(|space| {
         let slot = space
             .mappings
@@ -148,7 +154,7 @@ fn map_existing(memory: CapId, pages: u64) -> Result<u64> {
             .position(Option::is_none)
             .ok_or(Errno(ENOMEM))?;
         let start = space.reserve(pages).ok_or(Errno(ENOMEM))?;
-        if let Err(error) = kernel::map(memory, start, true, false) {
+        if let Err(error) = kernel::map_flags(memory, start, flags) {
             space.release(start, pages);
             return Err(error);
         }
