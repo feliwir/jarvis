@@ -1,0 +1,49 @@
+diff a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -136,7 +136,7 @@
+     if (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+         target_compile_definitions(platform_wsi INTERFACE VK_USE_PLATFORM_MACOS_MVK)
+     endif()
+-elseif(CMAKE_SYSTEM_NAME MATCHES "Linux|BSD|DragonFly|GNU|CYGWIN")
++elseif(CMAKE_SYSTEM_NAME MATCHES "Linux|BSD|DragonFly|GNU|CYGWIN|Jarvis")
+     option(BUILD_WSI_XCB_SUPPORT "Build XCB WSI support" ON)
+     option(BUILD_WSI_XLIB_SUPPORT "Build Xlib WSI support" ON)
+     option(BUILD_WSI_XLIB_XRANDR_SUPPORT "Build X11 Xrandr WSI support" ON)
+diff a/loader/CMakeLists.txt b/loader/CMakeLists.txt
+--- a/loader/CMakeLists.txt
++++ b/loader/CMakeLists.txt
+@@ -101,7 +101,7 @@
+ 
+ if(WIN32)
+     list(APPEND NORMAL_LOADER_SRCS loader_windows.c dirent_on_windows.c)
+-elseif(CMAKE_SYSTEM_NAME MATCHES "Linux|BSD|DragonFly|GNU")
++elseif(CMAKE_SYSTEM_NAME MATCHES "Linux|BSD|DragonFly|GNU|Jarvis")
+     list(APPEND NORMAL_LOADER_SRCS loader_linux.c)
+     target_compile_definitions(loader_specific_options INTERFACE LOADER_ENABLE_LINUX_SORT)
+ endif()
+diff a/loader/vk_loader_platform.c b/loader/vk_loader_platform.c
+--- a/loader/vk_loader_platform.c
++++ b/loader/vk_loader_platform.c
+@@ -133,7 +133,7 @@
+ 
+     return buffer;
+ }
+-#elif defined(__Fuchsia__) || defined(__OpenBSD__)
++#elif defined(__Fuchsia__) || defined(__OpenBSD__) || defined(__redox__)
+ char* loader_platform_executable_path(const struct loader_instance* inst, bool* oom) {
+     (void)inst;
+     (void)oom;
+diff a/loader/vk_loader_platform.h b/loader/vk_loader_platform.h
+--- a/loader/vk_loader_platform.h
++++ b/loader/vk_loader_platform.h
+@@ -44,7 +44,8 @@
+ 
+ // Set of platforms with a common set of functionality which is queried throughout the program
+ #if defined(__linux__) || defined(__APPLE__) || defined(__Fuchsia__) || defined(__QNX__) || defined(__FreeBSD__) || \
+-    defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__) || defined(__GNU__) || defined(__CYGWIN__)
++    defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__) || defined(__GNU__) || defined(__CYGWIN__) || \
++    defined(__redox__)
+ #define COMMON_UNIX_PLATFORMS 1
+ #else
+ #define COMMON_UNIX_PLATFORMS 0

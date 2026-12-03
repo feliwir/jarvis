@@ -2,8 +2,8 @@
  * A Vulkan test program for the boot checks: asks the GPU to fill a
  * buffer and reads it back.
  *
- * That takes every part of the way to the host's GPU: the Vulkan driver
- * (Mesa's Venus, linked in), a context of the virtio-gpu driver, the
+ * That takes every part of the way to the host's GPU: the Vulkan loader,
+ * the driver it loads (Mesa's Venus), a context of the virtio-gpu driver, the
  * rings shared with the host's renderer, memory of the host mapped here,
  * a submission to the GPU's queue and the wait for it.
  *

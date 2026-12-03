@@ -2860,8 +2860,9 @@ fn check_dynamic(
 }
 
 /// On a machine with the host's Vulkan (and an image with the test
-/// program): a program asks the GPU to fill a buffer through its Vulkan
-/// driver and finds it filled.
+/// programs): a C program asks the GPU to fill a buffer through the
+/// Vulkan loader and its driver and finds it filled, and a Rust program
+/// loads the loader at run time and finds the GPU.
 fn check_vulkan(
     buffer: &mut MessageBuffer,
     manager: jarvis_user::process::Manager,
@@ -2873,27 +2874,32 @@ fn check_vulkan(
     if RENDER.load(core::sync::atomic::Ordering::Relaxed) == u64::MAX {
         return;
     }
-    match root.open(buffer, "bin/vulkan-check", READ_ACCESS, 0) {
-        Ok(program) => program.close(),
-        Err(_) => return,
+    for (program, what) in [
+        (
+            "vulkan-check",
+            "the host's GPU fills a buffer for a Vulkan program",
+        ),
+        (
+            "vulkan-rust",
+            "a Rust program loads the Vulkan loader and finds the GPU",
+        ),
+    ] {
+        match root.open(buffer, &bin_path(program), READ_ACCESS, 0) {
+            Ok(file) => file.close(),
+            Err(_) => continue,
+        }
+        let mut output = [0u8; 4096];
+        let (n, status) = run_program(buffer, manager, root, pipes, &[program], b"", &mut output);
+        for line in core::str::from_utf8(&output[..n]).unwrap_or("").lines() {
+            let _ = println!(checks.console, "{line}");
+        }
+        checks.check(
+            status.is_ok_and(|status| {
+                status.how == jarvis_user::process::EXITED && status.value == 0
+            }),
+            what,
+        );
     }
-    let mut output = [0u8; 4096];
-    let (n, status) = run_program(
-        buffer,
-        manager,
-        root,
-        pipes,
-        &["vulkan-check"],
-        b"",
-        &mut output,
-    );
-    for line in core::str::from_utf8(&output[..n]).unwrap_or("").lines() {
-        let _ = println!(checks.console, "{line}");
-    }
-    checks.check(
-        status.is_ok_and(|status| status.how == jarvis_user::process::EXITED && status.value == 0),
-        "the host's GPU fills a buffer for a Vulkan program",
-    );
 }
 
 /// Runs `args` (a program in /bin and its arguments) as root with `input`

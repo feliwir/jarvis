@@ -1,0 +1,9 @@
+[package]
+name = "vulkan-rust"
+description = "Checks that a Rust program finds the GPU through the Vulkan loader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ash = "0.38"

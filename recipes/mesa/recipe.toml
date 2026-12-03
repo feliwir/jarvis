@@ -2,9 +2,8 @@
 # encodes a program's Vulkan commands and Jarvis's virtio-gpu driver
 # carries them to the host's renderer (see crates/drivers/virtio-gpu).
 #
-# Nothing else of Mesa is built. Programs are linked statically, so the
-# driver is a library (libvulkan.a) and takes the Vulkan loader's place:
-# a program calls vkGetInstanceProcAddr and gets the driver's functions.
+# Nothing else of Mesa is built. The driver is a shared library with its
+# manifest in /share/vulkan/icd.d, where the Vulkan loader finds it.
 #
 # The build needs meson, ninja and Python's mako and yaml modules on the
 # host; where the modules are missing they are installed into the build
@@ -18,13 +17,14 @@ license = "MIT"
 tar = "https://archive.mesa3d.org/mesa-26.3.1.tar.xz"
 sha256 = "4e4e438eac7b840a9383988cbb7c08dad8041da544b9319fc26d319fa7348961"
 # Jarvis as a system Mesa knows (through relibc, which says __redox__),
-# the driver as a static library, and its renderer backend for Jarvis
+# and the driver's renderer backend for Jarvis
 # (src/virtio/vulkan/vn_renderer_jarvis.c) in place of Linux's DRM one.
 patches = ["jarvis.patch"]
 
 [build]
 template = "script"
 dependencies = ["venus-protocol"]
+linking = "dynamic"
 script = """
 if ! python3 -c 'import mako, yaml, packaging' 2>/dev/null; then
     python3 -m venv python
@@ -38,7 +38,7 @@ cp -a "$SYSROOT/share/venus-protocol" "$SOURCE/subprojects/venus-protocol-1.1.3"
 cat > c++ <<CXX
 #!/bin/sh
 resource="\\$(clang -print-resource-dir)"
-flags="--target=x86_64-unknown-linux-gnu -nostdinc -nostdinc++ -isystem \\$resource/include -isystem $ROOT/target/sysroot/include -U__linux__ -D__redox__ -fno-pic"
+flags="--target=x86_64-unknown-linux-gnu -nostdinc -nostdinc++ -isystem \\$resource/include -isystem $ROOT/target/sysroot/include -U__linux__ -D__redox__ -fPIC"
 for arg in "\\$@"; do
     case \\$arg in -c|-E|-S|-M|-MM) exec clang++ \\$flags "\\$@" ;; esac
 done
@@ -71,27 +71,10 @@ meson setup mesa "$SOURCE" --cross-file cross.ini --wrap-mode=nodownload \
     -Dzstd=disabled -Dexpat=disabled -Dxmlconfig=disabled \
     -Dshader-cache=disabled -Dvalgrind=disabled -Dlibunwind=disabled \
     -Dbuild-tests=false > setup.log || { tail -n 40 setup.log >&2; exit 1; }
-ninja -C mesa -j "$JOBS" src/virtio/vulkan/libvulkan_virtio.a > build.log \
+ninja -C mesa -j "$JOBS" src/virtio/vulkan/libvulkan_virtio.so \
+    src/virtio/vulkan/virtio_icd.x86_64.json > build.log \
     || { tail -n 60 build.log >&2; exit 1; }
-# One object of all of them: the driver's tables name its functions
-# weakly (one that is not written stays null), and from a library of
-# separate objects the linker would not fetch any for a weak name.
-ld -r --whole-archive mesa/src/virtio/vulkan/libvulkan_virtio.a -o vulkan.o
-rm -f libvulkan.a
-ar rcs libvulkan.a vulkan.o
-install -D -m 644 libvulkan.a "$STAGE/lib/libvulkan.a"
-mkdir -p "$STAGE/include"
-cp -a "$SOURCE/include/vulkan" "$SOURCE/include/vk_video" "$STAGE/include/"
-mkdir -p "$STAGE/lib/pkgconfig"
-cat > "$STAGE/lib/pkgconfig/vulkan.pc" <<PC
-prefix=/
-libdir=\\${prefix}lib
-includedir=\\${prefix}include
-
-Name: vulkan
-Description: Vulkan on the host's GPU (Mesa's Venus driver)
-Version: 26.3.1
-Libs: -L\\${libdir} -lvulkan -Wl,--gc-sections
-Cflags: -I\\${includedir}
-PC
+install -D -m 755 mesa/src/virtio/vulkan/libvulkan_virtio.so "$STAGE/lib/libvulkan_virtio.so"
+install -D -m 644 mesa/src/virtio/vulkan/virtio_icd.x86_64.json \
+    "$STAGE/share/vulkan/icd.d/virtio_icd.x86_64.json"
 """

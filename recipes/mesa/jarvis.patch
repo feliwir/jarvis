@@ -129,18 +129,6 @@ diff a/src/util/u_debug.c b/src/util/u_debug.c
  
  #ifdef _WIN32
  #include <windows.h>
-diff a/src/util/u_dl.c b/src/util/u_dl.c
---- a/src/util/u_dl.c
-+++ b/src/util/u_dl.c
-@@ -70,7 +70,7 @@
- char *
- util_dl_get_path_from_proc(const void *func_proc)
- {
--#if defined(HAVE_DLADDR)
-+#if defined(HAVE_DLADDR) && !DETECT_OS_JARVIS
-    Dl_info info;
-    if (dladdr(func_proc, &info) == 0) {
-       return NULL;
 diff a/src/virtio/vulkan/meson.build b/src/virtio/vulkan/meson.build
 --- a/src/virtio/vulkan/meson.build
 +++ b/src/virtio/vulkan/meson.build
@@ -150,26 +138,11 @@ diff a/src/virtio/vulkan/meson.build b/src/virtio/vulkan/meson.build
  
 -if not with_platform_windows
 +if host_machine.system() == 'jarvis'
-+  libvn_files += files('vn_jarvis.c', 'vn_renderer_jarvis.c')
++  libvn_files += files('vn_renderer_jarvis.c')
 +elif not with_platform_windows
    libvn_files += files('vn_renderer_vtest.c')
  endif
  
-@@ -156,9 +158,13 @@
-   vn_deps += [dep_android, idep_u_gralloc]
- endif
- 
--libvulkan_virtio = shared_library(
-+# Jarvis links programs statically: the driver is a library of objects,
-+# and its entry points stay visible to the program it is linked into.
-+libvulkan_virtio = (host_machine.system() == 'jarvis' ? 'static_library' : 'shared_library')
-+libvulkan_virtio = build_target(
-   'vulkan_virtio',
-   [libvn_files, vn_entrypoints, vn_drirc, sha1_h],
-+  target_type : libvulkan_virtio,
-   include_directories : vn_incs,
-   link_with : vn_libs,
-   dependencies : vn_deps,
 diff a/src/virtio/vulkan/vn_common.h b/src/virtio/vulkan/vn_common.h
 --- a/src/virtio/vulkan/vn_common.h
 +++ b/src/virtio/vulkan/vn_common.h
@@ -183,89 +156,6 @@ diff a/src/virtio/vulkan/vn_common.h b/src/virtio/vulkan/vn_common.h
  #else
     return syscall(SYS_gettid);
  #endif
-diff a/src/virtio/vulkan/vn_jarvis.c b/src/virtio/vulkan/vn_jarvis.c
---- a/src/virtio/vulkan/vn_jarvis.c
-+++ b/src/virtio/vulkan/vn_jarvis.c
-@@ -0,0 +1,79 @@
-+/*
-+ * Copyright 2026 The Jarvis authors
-+ * SPDX-License-Identifier: MIT
-+ */
-+
-+/*
-+ * The driver as a program on Jarvis sees it. Programs are linked
-+ * statically there, the driver with them, and no loader comes between:
-+ * what a program would ask the loader, it asks here.
-+ */
-+
-+#include <stdbool.h>
-+#include <stdlib.h>
-+
-+#include "util/u_call_once.h"
-+
-+#include "vn_icd.h"
-+
-+static void
-+vn_jarvis_negotiate(void)
-+{
-+   /* as a loader does first: the driver then takes any API version */
-+   uint32_t version = 7;
-+   vk_icdNegotiateLoaderICDInterfaceVersion(&version);
-+}
-+
-+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
-+vkGetInstanceProcAddr(VkInstance instance, const char *pName);
-+
-+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
-+vkGetInstanceProcAddr(VkInstance instance, const char *pName)
-+{
-+   static util_once_flag once = UTIL_ONCE_FLAG_INIT;
-+   util_call_once(&once, vn_jarvis_negotiate);
-+
-+   return vk_icdGetInstanceProcAddr(instance, pName);
-+}
-+
-+/*
-+ * The Vulkan runtime's helper for drivers that compile SPIR-V themselves
-+ * names these; the linker drops it from a shared driver. Venus hands
-+ * SPIR-V to the host and never gets there.
-+ */
-+struct nir_spirv_specialization;
-+
-+struct nir_spirv_specialization *
-+vtn_alloc_specialization(uint32_t num_entries);
-+bool
-+vtn_add_specialization_entry(struct nir_spirv_specialization *spec,
-+                             uint32_t slot,
-+                             uint32_t entry_id,
-+                             uint32_t entry_size,
-+                             const void *entry_data,
-+                             bool defined_on_module);
-+void
-+vtn_free_specialization(struct nir_spirv_specialization *spec);
-+
-+struct nir_spirv_specialization *
-+vtn_alloc_specialization(uint32_t num_entries)
-+{
-+   abort();
-+}
-+
-+bool
-+vtn_add_specialization_entry(struct nir_spirv_specialization *spec,
-+                             uint32_t slot,
-+                             uint32_t entry_id,
-+                             uint32_t entry_size,
-+                             const void *entry_data,
-+                             bool defined_on_module)
-+{
-+   abort();
-+}
-+
-+void
-+vtn_free_specialization(struct nir_spirv_specialization *spec)
-+{
-+   abort();
-+}
 diff a/src/virtio/vulkan/vn_renderer.h b/src/virtio/vulkan/vn_renderer.h
 --- a/src/virtio/vulkan/vn_renderer.h
 +++ b/src/virtio/vulkan/vn_renderer.h

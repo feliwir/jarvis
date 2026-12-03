@@ -1,0 +1,38 @@
+# The Khronos Vulkan loader (libvulkan.so.1): what a Vulkan program links
+# against or loads. It finds the drivers through their manifests in
+# /share/vulkan/icd.d (Mesa's Venus driver, on the host's GPU) and loads
+# them with dlopen.
+[package]
+version = "1.4.369"
+description = "The Vulkan loader"
+license = "Apache-2.0"
+
+[source]
+tar = "https://github.com/KhronosGroup/Vulkan-Loader/archive/refs/tags/v1.4.369.tar.gz"
+sha256 = "26e41e25d45005eb1b818b941b5877b5b41d05190dd18743948c954fdb47b280"
+# Jarvis as a Unix the loader knows (CMake's Jarvis platform, relibc's
+# __redox__), without a way to name the running program.
+patches = ["jarvis.patch"]
+
+[build]
+template = "cmake"
+dependencies = ["vulkan-headers"]
+linking = "dynamic"
+args = [
+    "-DBUILD_SHARED_LIBS=ON",
+    "-DVulkanHeaders_DIR=${SYSROOT}/share/cmake/VulkanHeaders",
+    "-DUPDATE_DEPS=OFF",
+    "-DBUILD_TESTS=OFF",
+    "-DBUILD_WSI_XCB_SUPPORT=OFF",
+    "-DBUILD_WSI_XLIB_SUPPORT=OFF",
+    "-DBUILD_WSI_WAYLAND_SUPPORT=OFF",
+    "-DBUILD_WSI_DIRECTFB_SUPPORT=OFF",
+    "-DFALLBACK_DATA_DIRS=/share",
+    "-DFALLBACK_CONFIG_DIRS=/etc",
+    "-DSYSCONFDIR=/etc",
+]
+# Programs build against the headers the loader was made with.
+post = """
+mkdir -p "$STAGE/include"
+cp -a "$SYSROOT/include/vulkan" "$SYSROOT/include/vk_video" "$STAGE/include/"
+"""

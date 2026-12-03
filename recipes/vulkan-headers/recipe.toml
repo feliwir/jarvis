@@ -1,0 +1,21 @@
+# The Vulkan headers and their CMake package, for building the Vulkan
+# loader. Only a build dependency: programs get the headers from the
+# loader's dev part.
+[package]
+version = "1.4.369"
+description = "Vulkan headers, for building the Vulkan loader"
+license = "Apache-2.0 OR MIT"
+
+[source]
+tar = "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.369.tar.gz"
+sha256 = "a63c6efc6f611e46aa83d65947398d548a718d3a32075e7b2238a930b3a42ced"
+
+[build]
+# Nothing to compile: installed with the stage as prefix, so the CMake
+# package names the headers next to it, wherever the sysroot is.
+template = "script"
+script = """
+cmake -S "$SOURCE" -B . -DCMAKE_INSTALL_PREFIX="$STAGE" \
+    -DCMAKE_INSTALL_INCLUDEDIR=include -DCMAKE_INSTALL_DATADIR=share > setup.log
+cmake --install . > install.log
+"""

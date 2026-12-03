@@ -1,0 +1,19 @@
+# vulkan-rust: a Rust program that loads the Vulkan loader at run time
+# and names the GPUs, for the boot checks on machines with the host's
+# Vulkan (JARVIS_GPU=venus).
+[package]
+version = "0.0.1"
+description = "A Rust Vulkan test program for the boot checks"
+# The loader, and the driver it loads.
+dependencies = ["vulkan-loader", "mesa"]
+
+[source]
+# Jarvis's own: built from this repository.
+path = "apps/tests/vulkan-rust"
+
+[build]
+template = "cargo"
+linking = "dynamic"
+
+[build.cargo]
+package = "vulkan-rust"
