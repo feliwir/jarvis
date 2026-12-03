@@ -114,11 +114,15 @@ jobs:
           if [ -e /dev/udmabuf ]; then sudo chmod 666 /dev/udmabuf; fi
       - name: Install what C builds need
         # cook's templates build C programs (curl, zlib, mandoc) with
-        # clang, CMake and perl; Mesa with meson and ninja, and Python
-        # modules the recipe installs into a virtual environment. Mesa
-        # needs a newer meson than Ubuntu has.
+        # clang, CMake and perl; C++ with compiler-rt's builtins; Mesa
+        # and Wayland with meson and ninja, and Python modules the recipe
+        # installs into a virtual environment. Wayland's own scanner is
+        # built for the runner (with expat); other recipes generate
+        # protocol code with the runner's. Mesa needs a newer meson than
+        # Ubuntu has.
         run: |
-          sudo apt-get install --yes --no-install-recommends clang cmake perl ninja-build python3-venv
+          sudo apt-get install --yes --no-install-recommends clang libclang-rt-dev cmake perl \
+              ninja-build python3-venv pkgconf libexpat1-dev libwayland-dev
           pipx install meson==1.12.1
       - name: Let the runner use KVM
         # Without it QEMU emulates the CPU, which works but takes far
