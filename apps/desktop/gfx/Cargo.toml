@@ -1,13 +1,27 @@
 [package]
 name = "gfx"
-description = "Jarvis's 2D drawing: shapes, shadows and text on the CPU (vello_cpu, parley)"
+description = "Jarvis's 2D drawing: shapes, shadows and text on the GPU or the CPU (vello, vello_cpu, parley)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-vello_cpu = { version = "0.3", default-features = false, features = ["std", "text", "u8_pipeline", "multithreading"] }
+vello_cpu = { version = "0.4", default-features = false, features = ["std", "text", "u8_pipeline", "multithreading"] }
 parley = { version = "0.12", default-features = false, features = ["std"] }
+# The GPU renderer (the `gpu` feature): vello on wgpu, over Vulkan.
+vello = { version = "0.12", default-features = false, features = ["wgpu"], optional = true }
+wgpu = { version = "30", default-features = false, features = ["vulkan", "wgsl", "std"], optional = true }
+# wgpu turns its Vulkan backend on only for systems it knows; on Jarvis the
+# program's recipe passes `--cfg vulkan`, and this gives wgpu-hal the
+# backend to go with it.
+wgpu-hal = { version = "30", default-features = false, features = ["vulkan"], optional = true }
+pollster = { version = "0.4", optional = true }
+
+[features]
+# Rendering on the GPU when there is one (vello on wgpu), else on the CPU.
+# Only for programs linked dynamically: Vulkan's loader is loaded at run
+# time.
+gpu = ["dep:vello", "dep:wgpu", "dep:wgpu-hal", "dep:pollster"]
 
 [dev-dependencies]
 png = "0.17"

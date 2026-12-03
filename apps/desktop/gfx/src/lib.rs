@@ -1,10 +1,11 @@
-//! Jarvis's 2D drawing, on the CPU.
+//! Jarvis's 2D drawing, on the GPU or the CPU.
 //!
 //! A [`Canvas`] takes shapes, shadows, clips and text for one frame and
-//! renders them into a pixel buffer, with Linebender's vello_cpu doing the
-//! rasterising and parley the text layout (shaping, line breaking). The
-//! renderer's types stay behind this API, so a GPU renderer can replace it
-//! later (vello_hybrid draws the same scenes).
+//! renders them into a pixel buffer. Linebender's vello does the
+//! rasterising on the GPU (with the `gpu` feature, when the process finds
+//! one), vello_cpu on the CPU otherwise; parley lays text out (shaping,
+//! line breaking). Which one draws stays behind this API: programs draw
+//! the same way on either.
 //!
 //! Colours follow the design tokens in [`palette`]; text uses the fonts
 //! bundled here (Inter, and DejaVu Sans Mono for code), through [`Fonts`].
@@ -17,9 +18,13 @@ use parley::{
 };
 use vello_cpu::kurbo::Shape;
 pub use vello_cpu::kurbo::{Affine, BezPath, Point, Rect, RoundedRect, Size, Vec2};
+use vello_cpu::kurbo::{Cap, Stroke};
+use vello_cpu::peniko::FontData;
 use vello_cpu::peniko::color::AlphaColor;
 use vello_cpu::{Glyph, Pixmap, PixmapMut, RenderContext, Resources};
 
+#[cfg(feature = "gpu")]
+mod gpu;
 pub mod palette;
 
 /// A colour, straight (not premultiplied) 8-bit sRGB with alpha.
@@ -176,52 +181,72 @@ impl Fonts {
 }
 
 /// A picture to draw: premultiplied BGRA pixels, which is what the
-/// renderer draws with here (see [`Color::paint`]).
+/// renderer draws with here (see [`Color::paint`]). On the GPU when the
+/// canvases are.
 #[derive(Clone)]
 pub struct Image {
-    pixmap: Arc<Pixmap>,
+    pixels: Pixels,
+    width: u16,
+    height: u16,
+    opaque: bool,
+}
+
+#[derive(Clone)]
+enum Pixels {
+    Cpu(Arc<Pixmap>),
+    #[cfg(feature = "gpu")]
+    Gpu(Arc<gpu::Picture>),
 }
 
 impl Image {
     /// From premultiplied BGRA pixels (Wayland's ARGB8888), `stride` bytes
     /// per line. `opaque` says every pixel is (XRGB8888: alpha ignored).
     pub fn from_bgra(width: u16, height: u16, stride: usize, bgra: &[u8], opaque: bool) -> Self {
-        let row = width as usize * 4;
-        let mut pixels = Vec::with_capacity(row * height as usize);
-        for y in 0..height as usize {
-            pixels.extend_from_slice(&bgra[y * stride..y * stride + row]);
-        }
-        if opaque {
-            for pixel in pixels.as_chunks_mut::<4>().0 {
-                pixel[3] = 255;
-            }
+        let mut pixels = lines(bgra, stride, 0..width as usize, 0..height as usize, opaque);
+        pixels.resize(width as usize * 4 * height as usize, 0);
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = gpu::shared() {
+            let picture = gpu::Picture::new(gpu, width, height);
+            picture.write(0, 0, width.into(), height.into(), &pixels);
+            return Self {
+                pixels: Pixels::Gpu(Arc::new(picture)),
+                width,
+                height,
+                opaque,
+            };
         }
         let metadata = vello_cpu::PixelMetadata {
             may_have_transparency: !opaque,
             alpha_type: vello_cpu::peniko::ImageAlphaType::AlphaPremultiplied,
         };
         Self {
-            pixmap: Arc::new(Pixmap::from_parts(pixels, width, height, metadata)),
+            pixels: Pixels::Cpu(Arc::new(Pixmap::from_parts(
+                pixels, width, height, metadata,
+            ))),
+            width,
+            height,
+            opaque,
         }
     }
 
     pub fn size(&self) -> Size {
-        Size::new(self.pixmap.width() as f64, self.pixmap.height() as f64)
+        Size::new(self.width as f64, self.height as f64)
     }
 
     /// Whether every pixel is opaque, as [`Self::from_bgra`] was told.
     pub fn opaque(&self) -> bool {
-        !self.pixmap.may_have_transparency()
+        self.opaque
     }
 
     /// Takes the pixels inside `area` again from `bgra`, a buffer like the
     /// one the picture was made from (its size, `stride` bytes per line,
     /// as opaque or not). The rest stays.
     ///
-    /// In place if nothing else holds the picture; a canvas does from
-    /// drawing it until [`Canvas::forget`] or its next frame.
+    /// On the CPU, in place if nothing else holds the picture; a canvas
+    /// does from drawing it until [`Canvas::forget`] or its next frame. On
+    /// the GPU, always in place: copies of the picture change with it.
     pub fn update_bgra(&mut self, stride: usize, bgra: &[u8], area: Rect) {
-        let (width, height) = (self.pixmap.width() as usize, self.pixmap.height() as usize);
+        let (width, height) = (self.width as usize, self.height as usize);
         let x0 = (area.x0.floor().max(0.0) as usize).min(width);
         let y0 = (area.y0.floor().max(0.0) as usize).min(height);
         let x1 = (area.x1.ceil().max(0.0) as usize).min(width);
@@ -229,21 +254,51 @@ impl Image {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
-        let opaque = self.opaque();
-        let pixels = Arc::make_mut(&mut self.pixmap).data_as_u8_slice_mut();
-        for y in y0..y1 {
-            let Some(from) = bgra.get(y * stride + x0 * 4..y * stride + x1 * 4) else {
-                break;
-            };
-            let to = &mut pixels[(y * width + x0) * 4..(y * width + x1) * 4];
-            to.copy_from_slice(from);
-            if opaque {
-                for pixel in to.as_chunks_mut::<4>().0 {
-                    pixel[3] = 255;
+        let pixels = lines(bgra, stride, x0..x1, y0..y1, self.opaque);
+        let row = (x1 - x0) * 4;
+        match &mut self.pixels {
+            Pixels::Cpu(pixmap) => {
+                let to = Arc::make_mut(pixmap).data_as_u8_slice_mut();
+                for (y, line) in (y0..).zip(pixels.chunks_exact(row)) {
+                    to[(y * width + x0) * 4..(y * width + x1) * 4].copy_from_slice(line);
                 }
             }
+            #[cfg(feature = "gpu")]
+            Pixels::Gpu(picture) => picture.write(
+                x0 as u32,
+                y0 as u32,
+                (x1 - x0) as u32,
+                (pixels.len() / row) as u32,
+                &pixels,
+            ),
         }
     }
+}
+
+/// The pixels of `columns` and `rows` of `bgra` (`stride` bytes per
+/// line), line after line, as far as `bgra` goes; with alpha set if
+/// `opaque`.
+fn lines(
+    bgra: &[u8],
+    stride: usize,
+    columns: std::ops::Range<usize>,
+    rows: std::ops::Range<usize>,
+    opaque: bool,
+) -> Vec<u8> {
+    let mut pixels = Vec::with_capacity(columns.len() * 4 * rows.len());
+    for y in rows {
+        let Some(line) = bgra.get(y * stride + columns.start * 4..y * stride + columns.end * 4)
+        else {
+            break;
+        };
+        pixels.extend_from_slice(line);
+    }
+    if opaque {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel[3] = 255;
+        }
+    }
+    pixels
 }
 
 /// Text laid out, ready to draw.
@@ -276,6 +331,18 @@ impl Text {
 
 /// One frame's drawing, rendered into pixels.
 pub struct Canvas {
+    backend: Backend,
+    /// Where the frame's drawing goes (see [`Self::begin_region`]).
+    transform: Affine,
+}
+
+enum Backend {
+    Cpu(Box<Cpu>),
+    #[cfg(feature = "gpu")]
+    Gpu(Box<gpu::Canvas>),
+}
+
+struct Cpu {
     context: RenderContext,
     resources: Resources,
     pixmap: Pixmap,
@@ -287,78 +354,122 @@ impl Canvas {
     }
 
     /// A canvas that renders with `workers` more threads beside the
-    /// caller's (none: all on the caller's). They stay for the canvas's
-    /// life, so this is for the one canvas a program draws large frames
-    /// with.
+    /// caller's (none: all on the caller's) when it draws on the CPU.
+    /// They stay for the canvas's life, so this is for the one canvas a
+    /// program draws large frames with.
     pub fn threaded(width: u16, height: u16, workers: u16) -> Self {
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = gpu::shared() {
+            return Self {
+                backend: Backend::Gpu(Box::new(gpu::Canvas::new(gpu, width, height))),
+                transform: Affine::IDENTITY,
+            };
+        }
         let settings = vello_cpu::RenderSettings {
             num_threads: workers,
             ..Default::default()
         };
         Self {
-            context: RenderContext::new_with(width, height, settings),
-            resources: Resources::new(),
-            pixmap: Pixmap::new(width, height),
+            backend: Backend::Cpu(Box::new(Cpu {
+                context: RenderContext::new_with(width, height, settings),
+                resources: Resources::new(),
+                pixmap: Pixmap::new(width, height),
+            })),
+            transform: Affine::IDENTITY,
+        }
+    }
+
+    /// What draws: the GPU's name, or `None` for the CPU.
+    pub fn gpu(&self) -> Option<&str> {
+        match &self.backend {
+            Backend::Cpu(_) => None,
+            #[cfg(feature = "gpu")]
+            Backend::Gpu(canvas) => Some(canvas.gpu.name()),
         }
     }
 
     pub fn width(&self) -> u16 {
-        self.context.width()
+        match &self.backend {
+            Backend::Cpu(cpu) => cpu.context.width(),
+            #[cfg(feature = "gpu")]
+            Backend::Gpu(canvas) => canvas.width,
+        }
     }
 
     pub fn height(&self) -> u16 {
-        self.context.height()
+        match &self.backend {
+            Backend::Cpu(cpu) => cpu.context.height(),
+            #[cfg(feature = "gpu")]
+            Backend::Gpu(canvas) => canvas.height,
+        }
     }
 
     /// Starts a new frame, at a new size if it changed. Everything is
     /// transparent until drawn.
     pub fn begin(&mut self, width: u16, height: u16) {
-        if width != self.width() || height != self.height() {
-            self.context.reset_and_resize(width, height);
-            self.pixmap = Pixmap::new(width, height);
-        } else {
-            self.context.reset();
+        self.transform = Affine::IDENTITY;
+        match &mut self.backend {
+            Backend::Cpu(cpu) => {
+                if width != cpu.context.width() || height != cpu.context.height() {
+                    cpu.context.reset_and_resize(width, height);
+                    cpu.pixmap = Pixmap::new(width, height);
+                } else {
+                    cpu.context.reset();
+                }
+            }
+            #[cfg(feature = "gpu")]
+            Backend::Gpu(canvas) => {
+                canvas.scene.reset();
+                canvas.width = width;
+                canvas.height = height;
+            }
         }
     }
 
     /// Drops the frame's drawing, once it is rendered: the canvas no
     /// longer holds the pictures drawn (see [`Image::update_bgra`]).
     pub fn forget(&mut self) {
-        self.context.reset();
+        match &mut self.backend {
+            Backend::Cpu(cpu) => cpu.context.reset(),
+            #[cfg(feature = "gpu")]
+            Backend::Gpu(canvas) => canvas.scene.reset(),
+        }
     }
 
     /// Starts a frame of only `region` of a larger picture: drawing uses
     /// the larger picture's coordinates, and only what falls inside the
     /// region is rendered. The rendered pixels belong at `region`'s
     /// origin (see [`Self::finish_bgra`]).
+    #[allow(irrefutable_let_patterns)] // Without the `gpu` feature.
     pub fn begin_region(&mut self, region: Rect) {
         let width = region.width().ceil().max(1.0) as u16;
         let height = region.height().ceil().max(1.0) as u16;
         self.begin(width, height);
-        self.context
-            .set_transform(Affine::translate(-region.origin().to_vec2()));
+        self.transform = Affine::translate(-region.origin().to_vec2());
+        if let Backend::Cpu(cpu) = &mut self.backend {
+            cpu.context.set_transform(self.transform);
+        }
     }
 
+    #[allow(irrefutable_let_patterns)] // Without the `gpu` feature.
     pub fn fill_rect(&mut self, rect: Rect, color: Color) {
-        self.context.set_paint(color.paint());
-        self.context.fill_rect(&rect);
+        if let Backend::Cpu(cpu) = &mut self.backend {
+            cpu.context.set_paint(color.paint());
+            cpu.context.fill_rect(&rect);
+            return;
+        }
+        self.fill(&rect, color);
     }
 
     pub fn fill_rounded(&mut self, rect: Rect, radius: f64, color: Color) {
-        self.context.set_paint(color.paint());
-        self.context
-            .fill_path(&RoundedRect::from_rect(rect, radius).to_path(0.1));
+        self.fill(&RoundedRect::from_rect(rect, radius), color);
     }
 
     /// A line of `width` along the inside of the rounded rectangle.
     pub fn stroke_rounded(&mut self, rect: Rect, radius: f64, width: f64, color: Color) {
         let inset = rect.inset(-width / 2.0);
-        self.context.set_paint(color.paint());
-        self.context
-            .set_stroke(vello_cpu::kurbo::Stroke::new(width));
-        self.context.stroke_path(
-            &RoundedRect::from_rect(inset, (radius - width / 2.0).max(0.0)).to_path(0.1),
-        );
+        let shape = RoundedRect::from_rect(inset, (radius - width / 2.0).max(0.0));
+        self.stroke(&shape, Stroke::new(width), color);
     }
 
     /// A straight line of `width`, with round ends.
@@ -366,54 +477,128 @@ impl Canvas {
         let mut path = BezPath::new();
         path.move_to(from);
         path.line_to(to);
-        self.context.set_paint(color.paint());
-        self.context.set_stroke(
-            vello_cpu::kurbo::Stroke::new(width).with_caps(vello_cpu::kurbo::Cap::Round),
-        );
-        self.context.stroke_path(&path);
+        self.stroke(&path, Stroke::new(width).with_caps(Cap::Round), color);
     }
 
     pub fn fill_path(&mut self, path: &BezPath, color: Color) {
-        self.context.set_paint(color.paint());
-        self.context.fill_path(path);
+        self.fill(path, color);
+    }
+
+    fn fill(&mut self, shape: &impl Shape, color: Color) {
+        match &mut self.backend {
+            Backend::Cpu(cpu) => {
+                cpu.context.set_paint(color.paint());
+                cpu.context.fill_path(&shape.to_path(0.1));
+            }
+            #[cfg(feature = "gpu")]
+            Backend::Gpu(canvas) => canvas.scene.fill(
+                vello::peniko::Fill::NonZero,
+                self.transform,
+                color.paint(),
+                None,
+                shape,
+            ),
+        }
+    }
+
+    fn stroke(&mut self, shape: &impl Shape, stroke: Stroke, color: Color) {
+        match &mut self.backend {
+            Backend::Cpu(cpu) => {
+                cpu.context.set_paint(color.paint());
+                cpu.context.set_stroke(stroke);
+                cpu.context.stroke_path(&shape.to_path(0.1));
+            }
+            #[cfg(feature = "gpu")]
+            Backend::Gpu(canvas) => {
+                canvas
+                    .scene
+                    .stroke(&stroke, self.transform, color.paint(), None, shape)
+            }
+        }
     }
 
     /// A soft shadow under a rounded rectangle: `blur` is how far it fades.
     pub fn shadow(&mut self, rect: Rect, radius: f64, blur: f64, color: Color) {
-        self.context.set_paint(color.paint());
-        self.context
-            .fill_blurred_rounded_rect(&rect, radius as f32, (blur / 2.0) as f32, false);
+        match &mut self.backend {
+            Backend::Cpu(cpu) => {
+                cpu.context.set_paint(color.paint());
+                cpu.context
+                    .fill_blurred_rounded_rect(&rect, radius as f32, (blur / 2.0) as f32);
+            }
+            #[cfg(feature = "gpu")]
+            Backend::Gpu(canvas) => canvas.scene.draw_blurred_rounded_rect(
+                self.transform,
+                rect,
+                color.paint(),
+                radius,
+                blur / 2.0,
+            ),
+        }
     }
 
     /// Only what falls inside `rect` is drawn until [`Self::pop_clip`].
     pub fn push_clip(&mut self, rect: Rect) {
-        self.context.push_clip_rect(&rect);
+        match &mut self.backend {
+            Backend::Cpu(cpu) => cpu.context.push_clip_rect(&rect),
+            #[cfg(feature = "gpu")]
+            Backend::Gpu(canvas) => {
+                canvas
+                    .scene
+                    .push_clip_layer(vello::peniko::Fill::NonZero, self.transform, &rect)
+            }
+        }
     }
 
     pub fn pop_clip(&mut self) {
-        self.context.pop_clip();
+        match &mut self.backend {
+            Backend::Cpu(cpu) => cpu.context.pop_clip(),
+            #[cfg(feature = "gpu")]
+            Backend::Gpu(canvas) => canvas.scene.pop_layer(),
+        }
     }
 
     /// Draws `image` with its top left corner at `origin`, pixel for pixel.
     pub fn image(&mut self, image: &Image, origin: Point) {
-        let brush = vello_cpu::peniko::ImageBrush {
-            image: vello_cpu::ImageSource::Pixmap(image.pixmap.clone()),
-            sampler: vello_cpu::peniko::ImageSampler::new()
-                .with_quality(vello_cpu::peniko::ImageQuality::Low),
-        };
-        self.context.set_paint(brush);
+        let rect = Rect::from_origin_size(origin, image.size());
         // The paint is placed in the drawing's own coordinates; the frame's
         // transform (see `begin_region`) moves it with the shape.
-        self.context
-            .set_paint_transform(Affine::translate(origin.to_vec2()));
-        self.context
-            .fill_rect(&Rect::from_origin_size(origin, image.size()));
-        self.context.reset_paint_transform();
+        let placed = Affine::translate(origin.to_vec2());
+        match (&mut self.backend, &image.pixels) {
+            (Backend::Cpu(cpu), Pixels::Cpu(pixmap)) => {
+                let brush = vello_cpu::peniko::ImageBrush {
+                    image: vello_cpu::ImageSource::Pixmap(pixmap.clone()),
+                    sampler: vello_cpu::peniko::ImageSampler::new()
+                        .with_quality(vello_cpu::peniko::ImageQuality::Low),
+                };
+                cpu.context.set_paint(brush);
+                cpu.context.set_paint_transform(placed);
+                cpu.context.fill_rect(&rect);
+                cpu.context.reset_paint_transform();
+            }
+            #[cfg(feature = "gpu")]
+            (Backend::Gpu(canvas), Pixels::Gpu(picture)) => {
+                let brush = vello::peniko::ImageBrush {
+                    image: picture.data.clone(),
+                    sampler: vello::peniko::ImageSampler::new()
+                        .with_quality(vello::peniko::ImageQuality::Low),
+                };
+                canvas.scene.fill(
+                    vello::peniko::Fill::NonZero,
+                    self.transform,
+                    &brush,
+                    Some(placed),
+                    &rect,
+                );
+            }
+            // A picture made where the canvas does not draw: the process
+            // has one or the other.
+            #[cfg(feature = "gpu")]
+            _ => {}
+        }
     }
 
     /// Draws `text` with its top left corner at `origin`.
     pub fn text(&mut self, text: &Text, origin: Point, color: Color) {
-        self.context.set_paint(color.paint());
         for line in text.layout.lines() {
             for item in line.items() {
                 let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
@@ -422,46 +607,84 @@ impl Canvas {
                 let run = glyph_run.run();
                 let baseline = glyph_run.baseline();
                 let mut x = glyph_run.offset();
-                let glyphs: Vec<Glyph> = glyph_run
-                    .glyphs()
-                    .map(|glyph| {
-                        let placed = Glyph {
-                            id: glyph.id,
-                            x: origin.x as f32 + x + glyph.x,
-                            y: origin.y as f32 + baseline - glyph.y,
-                        };
-                        x += glyph.advance;
-                        placed
-                    })
-                    .collect();
-                let _ = self
-                    .context
-                    .glyph_run(&mut self.resources, run.font())
-                    // The bundled fonts are not variable: no coordinates.
-                    .font_size(run.font_size())
-                    .hint(true)
-                    .fill_glyphs(glyphs.into_iter());
+                let glyphs = glyph_run.glyphs().map(|glyph| {
+                    let placed = (
+                        glyph.id,
+                        origin.x as f32 + x + glyph.x,
+                        origin.y as f32 + baseline - glyph.y,
+                    );
+                    x += glyph.advance;
+                    placed
+                });
+                self.glyphs(run.font(), run.font_size(), glyphs, color);
             }
+        }
+    }
+
+    /// Draws glyphs of `font` at `size`: (id, x, y), at the baseline.
+    fn glyphs(
+        &mut self,
+        font: &FontData,
+        size: f32,
+        glyphs: impl Iterator<Item = (u32, f32, f32)>,
+        color: Color,
+    ) {
+        match &mut self.backend {
+            Backend::Cpu(cpu) => {
+                cpu.context.set_paint(color.paint());
+                // vello_cpu goes over the glyphs more than once.
+                let glyphs: Vec<_> = glyphs.collect();
+                let _ = cpu
+                    .context
+                    .glyph_run(&mut cpu.resources, font)
+                    // The bundled fonts are not variable: no coordinates.
+                    .font_size(size)
+                    .hint(true)
+                    .fill_glyphs(glyphs.into_iter().map(|(id, x, y)| Glyph { id, x, y }));
+            }
+            #[cfg(feature = "gpu")]
+            Backend::Gpu(canvas) => canvas
+                .scene
+                .draw_glyphs(font)
+                .transform(self.transform)
+                .font_size(size)
+                .hint(true)
+                .brush(color.paint())
+                .draw(
+                    vello::peniko::Fill::NonZero,
+                    glyphs.map(|(id, x, y)| vello::Glyph { id, x, y }),
+                ),
         }
     }
 
     /// Renders the frame into `out`, `stride` bytes per line, as
     /// premultiplied BGRA (what Wayland's ARGB8888 and the framebuffer
     /// take). Only the part inside both sizes is written.
+    #[allow(clippy::infallible_destructuring_match)] // Without `gpu`.
     pub fn finish_bgra(&mut self, out: &mut [u8], stride: usize) {
-        self.context.flush();
-        let (width, height) = (self.pixmap.width(), self.pixmap.height());
+        let cpu = match &mut self.backend {
+            Backend::Cpu(cpu) => cpu,
+            #[cfg(feature = "gpu")]
+            Backend::Gpu(canvas) => {
+                if let Err(why) = canvas.render(out, stride) {
+                    eprintln!("gfx: the GPU did not draw the frame: {why}");
+                }
+                return;
+            }
+        };
+        cpu.context.flush();
+        let (width, height) = (cpu.pixmap.width(), cpu.pixmap.height());
         let row = width as usize * 4;
         // Lines that follow each other in `out`: rendered in place.
         if stride == row
             && let Some(out) = out.get_mut(..row * height as usize)
             && let Some(target) = PixmapMut::new(width, height, out)
         {
-            self.context.render(target, &mut self.resources);
+            cpu.context.render(target, &mut cpu.resources);
             return;
         }
-        self.render();
-        let pixels = self.pixmap.data_as_u8_slice();
+        cpu.render();
+        let pixels = cpu.pixmap.data_as_u8_slice();
         for (y, line) in pixels.chunks_exact(row).enumerate() {
             let length = row.min(stride);
             let Some(target) = out.get_mut(y * stride..y * stride + length) else {
@@ -473,15 +696,17 @@ impl Canvas {
 
     /// The rendered frame as premultiplied RGBA, for tests.
     pub fn finish_rgba(&mut self) -> Vec<u8> {
-        self.context.flush();
-        self.render();
-        let mut pixels = self.pixmap.data_as_u8_slice().to_vec();
+        let row = self.width() as usize * 4;
+        let mut pixels = vec![0; row * self.height() as usize];
+        self.finish_bgra(&mut pixels, row);
         for pixel in pixels.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
         }
         pixels
     }
+}
 
+impl Cpu {
     /// Renders the frame into the canvas's own pixels.
     fn render(&mut self) {
         let (width, height) = (self.pixmap.width(), self.pixmap.height());
@@ -505,9 +730,14 @@ mod tests {
             canvas.begin(2, 2);
             canvas.image(&picture, Point::ORIGIN);
             canvas.finish_bgra(&mut [0; 16], 8);
-            assert!(Arc::strong_count(&picture.pixmap) > 1);
+            // On the GPU, pictures are never copied.
+            #[allow(irrefutable_let_patterns)]
+            let Pixels::Cpu(pixmap) = &picture.pixels else {
+                return;
+            };
+            assert!(Arc::strong_count(pixmap) > 1);
             canvas.forget();
-            assert_eq!(Arc::strong_count(&picture.pixmap), 1, "{workers} workers");
+            assert_eq!(Arc::strong_count(pixmap), 1, "{workers} workers");
         }
     }
 }
