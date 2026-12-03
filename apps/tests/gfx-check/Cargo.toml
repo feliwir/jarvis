@@ -1,0 +1,13 @@
+[package]
+name = "gfx-check"
+description = "Checks that gfx draws on the GPU through vello, wgpu and Vulkan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gfx = { path = "../../desktop/gfx", features = ["gpu"] }
+# wgpu turns its Vulkan backend on only for systems it knows; the recipe
+# passes `--cfg vulkan`, and this gives wgpu-hal the backend to go with
+# it.
+wgpu-hal = { version = "30", default-features = false, features = ["vulkan"] }
