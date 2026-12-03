@@ -129,6 +129,8 @@ ln -sfn libc.so "$lib/ld64.so.1"
 cc -c -O2 -ffreestanding -fno-stack-protector -o "$out/unwind.o" "$port/unwind.c"
 rm -f "$lib/libgcc_eh.a"
 ar rcs "$lib/libgcc_eh.a" "$out/unwind.o"
+# Rust programs linked dynamically ask for libgcc_s instead.
+ln -sfn libgcc_eh.a "$lib/libgcc_s.a"
 # Compiler support routines come from Rust's compiler-builtins; math is in
 # libc. These are empty so that `-lgcc`, `-lm` and friends resolve.
 for empty in gcc m pthread dl rt; do

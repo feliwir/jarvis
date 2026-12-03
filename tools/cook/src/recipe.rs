@@ -231,6 +231,15 @@ impl Recipe {
             }
             _ => {}
         }
+        if self.build.linking == Linking::Dynamic
+            && let Some(cargo) = &self.build.cargo
+            && cargo.target != crate::build::TARGET
+        {
+            return Err(format!(
+                "only Unix programs ({}) link dynamically",
+                crate::build::TARGET
+            ));
+        }
         if let Some(app) = &self.app {
             // The same rules the system applies when it reads them.
             let text = toml::to_string(app).map_err(|e| e.to_string())?;

@@ -29,6 +29,10 @@ fn base_rustflags(target: &str) -> &'static [&'static str] {
     }
 }
 
+/// Jarvis's Unix programs linked dynamically: position-independent (the
+/// target's default), against libc.so.
+const DYNAMIC_RUSTFLAGS: &[&str] = &["-C", "target-feature=-crt-static"];
+
 /// A recipe's directories in `target/cook/<name>`.
 pub struct Dirs {
     pub work: PathBuf,
@@ -371,10 +375,14 @@ impl Context<'_> {
             Profile::Default => foreign || self.cook.dist,
             Profile::Kernel => self.cook.kernel_profile == "release",
         };
+        let dynamic = self.found.recipe.build.linking == Linking::Dynamic;
         let target_dir = match (&cargo.target_dir, source::identity(self.found)) {
             (Some(dir), _) => Some(self.cook.root.join(dir)),
-            // Foreign sources are unpacked afresh: their build is kept apart.
+            // Foreign sources are unpacked afresh, and programs linked
+            // dynamically are built with other flags: their builds are
+            // kept apart.
             (None, Some(_)) => Some(self.dirs.work.join("cargo-target")),
+            (None, None) if dynamic => Some(self.dirs.work.join("cargo-target")),
             (None, None) => None,
         };
         let base = |command: &mut Command| {
@@ -391,11 +399,13 @@ impl Context<'_> {
                 "CARGO_TARGET_X86_64_UNKNOWN_REDOX_LINKER",
                 self.cook.root.join("tools/jarvis-ld.sh"),
             );
-            if !cargo.rustflags.is_empty() || source::identity(self.found).is_some() {
-                let mut flags: Vec<String> = base_rustflags(&cargo.target)
-                    .iter()
-                    .map(|f| f.to_string())
-                    .collect();
+            if !cargo.rustflags.is_empty() || source::identity(self.found).is_some() || dynamic {
+                let base = if dynamic {
+                    DYNAMIC_RUSTFLAGS
+                } else {
+                    base_rustflags(&cargo.target)
+                };
+                let mut flags: Vec<String> = base.iter().map(|f| f.to_string()).collect();
                 flags.extend(cargo.rustflags.iter().cloned());
                 command.env("RUSTFLAGS", flags.join(" "));
             }

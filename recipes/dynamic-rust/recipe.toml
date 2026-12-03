@@ -1,0 +1,18 @@
+# dynamic-rust: a Rust program linked dynamically, for the boot checks:
+# std on libc.so, threads with thread-locals, and the C check's plugin
+# loaded with dlopen.
+[package]
+version = "0.0.1"
+description = "A dynamically linked Rust test program for the boot checks"
+dependencies = ["relibc", "dynamic-check"]
+
+[source]
+# Jarvis's own: built from this repository.
+path = "apps/tests/dynamic-rust"
+
+[build]
+template = "cargo"
+linking = "dynamic"
+
+[build.cargo]
+package = "dynamic-rust"

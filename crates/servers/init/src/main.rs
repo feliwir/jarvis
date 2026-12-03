@@ -2821,9 +2821,10 @@ fn index_manuals(
     checks.check(indexed, "index the manual pages");
 }
 
-/// A C program linked dynamically: the dynamic linker loads the C
-/// library and the program's library, runs their constructors, makes
-/// thread-locals for each thread, and loads a plugin with `dlopen`.
+/// Programs linked dynamically, in C and in Rust: the dynamic linker
+/// loads the C library and the program's library, runs their
+/// constructors, makes thread-locals for each thread, and loads a plugin
+/// with `dlopen`.
 fn check_dynamic(
     buffer: &mut MessageBuffer,
     manager: jarvis_user::process::Manager,
@@ -2831,29 +2832,31 @@ fn check_dynamic(
     pipes: File,
     checks: &mut Checks,
 ) {
-    let mut output = [0u8; 1024];
-    let (n, status) = run_program(
-        buffer,
-        manager,
-        root,
-        pipes,
-        &["dynamic-check"],
-        b"",
-        &mut output,
-    );
-    let printed = core::str::from_utf8(&output[..n]).unwrap_or("(not text)");
-    let passed =
-        status.is_ok_and(|status| status.how == jarvis_user::process::EXITED && status.value == 0);
-    if !passed {
-        let _ = println!(checks.console, "dynamic-check: {status:?}");
-        for line in printed.lines() {
-            let _ = println!(checks.console, "{line}");
+    for (program, what) in [
+        (
+            "dynamic-check",
+            "a C program linked dynamically loads its libraries and a plugin",
+        ),
+        (
+            "dynamic-rust",
+            "a Rust program linked dynamically runs threads and loads a plugin",
+        ),
+    ] {
+        let mut output = [0u8; 1024];
+        let (n, status) = run_program(buffer, manager, root, pipes, &[program], b"", &mut output);
+        let printed = core::str::from_utf8(&output[..n]).unwrap_or("(not text)");
+        let passed = status
+            .is_ok_and(|status| status.how == jarvis_user::process::EXITED && status.value == 0);
+        if !passed {
+            let _ = println!(checks.console, "{program}: {status:?}");
+            for line in printed.lines() {
+                let _ = println!(checks.console, "{line}");
+            }
         }
+        let mut done = alloc_path::Long::new(program);
+        done.push(": ok\n");
+        checks.check(passed && printed.ends_with(&*done), what);
     }
-    checks.check(
-        passed && printed.ends_with("dynamic-check: ok\n"),
-        "a program linked dynamically loads its libraries and a plugin",
-    );
 }
 
 /// On a machine with the host's Vulkan (and an image with the test

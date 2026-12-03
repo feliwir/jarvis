@@ -1,0 +1,9 @@
+[package]
+name = "dynamic-rust"
+description = "Checks that a Rust program linked dynamically works on Jarvis"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc = "0.2"
