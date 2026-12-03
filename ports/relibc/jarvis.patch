@@ -318,6 +318,35 @@ index ca94be2e..a6e00361 100644
  const _: () = {
      use core::mem::{offset_of, size_of};
      use syscall::dirent::DirentHeader;
+diff --git a/src/header/dlfcn/mod.rs b/src/header/dlfcn/mod.rs
+index 7968202d..b29108e3 100644
+--- a/src/header/dlfcn/mod.rs
++++ b/src/header/dlfcn/mod.rs
+@@ -206,10 +206,20 @@ pub unsafe extern "C" fn dlclose(handle: *mut c_void) -> c_int {
+         return -1;
+     }
+ 
+-    let mut linker = unsafe { (*tcb.linker_ptr).lock() };
+-    let obj = unsafe { Arc::from_raw(handle.cast::<DSO>()) };
+-    linker.unload(obj);
+-    0
++    // Jarvis keeps libraries loaded, as musl does: a library may leave
++    // code behind that runs after its last dlclose (atexit handlers,
++    // thread-local destructors, threads it started). Opening it again
++    // finds it loaded.
++    #[cfg(target_os = "jarvis")]
++    return 0;
++
++    #[cfg(not(target_os = "jarvis"))]
++    {
++        let mut linker = unsafe { (*tcb.linker_ptr).lock() };
++        let obj = unsafe { Arc::from_raw(handle.cast::<DSO>()) };
++        linker.unload(obj);
++        0
++    }
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/dlerror.html>.
 diff --git a/src/header/fcntl/mod.rs b/src/header/fcntl/mod.rs
 index 4abdb6ba..fac77fa9 100644
 --- a/src/header/fcntl/mod.rs
