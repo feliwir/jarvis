@@ -86,7 +86,7 @@ jobs:
             gpu: none
           # virtio-gpu without 3D: the desktop draws on the CPU.
           - name: desktop on the CPU
-            gpu: ""
+            gpu: 2d
           # Venus on the host's Vulkan, which is lavapipe (Mesa's Vulkan
           # on the CPU): Vulkan programs, gfx and the desktop on the GPU,
           # shown through the display WSI. QEMU needs a display with

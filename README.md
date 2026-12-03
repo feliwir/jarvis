@@ -356,7 +356,9 @@ emulating); the machine gets 12 GiB (`JARVIS_MEMORY`).
 [Vulkan](#vulkan-on-the-hosts-gpu)): it needs a QEMU built with
 virglrenderer's Venus (QEMU 9.2 or newer) and a Vulkan driver on the
 host. `JARVIS_HOSTMEM` sets how much of the host's GPU memory programs
-can map (4G). `JARVIS_GPU=none` boots without a screen: the console only,
+can map (4G). `cargo run-x86 -- desktop` uses Venus by itself where QEMU
+has it and the host has a Vulkan driver (`JARVIS_GPU=2d` for the GPU
+without 3D). `JARVIS_GPU=none` boots without a screen: the console only,
 and the desktop's check is skipped.
 
 Without a GPU on the host, Mesa's lavapipe serves as the host's Vulkan

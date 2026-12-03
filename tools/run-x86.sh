@@ -24,9 +24,10 @@
 #   JARVIS_DISK, JARVIS_SCRATCH  other image files for the data and scratch
 #               disks, e.g. to run a second machine next to one in use
 #   JARVIS_DISPLAY  QEMU's display (default: none, or gtk for the desktop)
-#   JARVIS_GPU  the screen: unset for virtio-gpu (2D), venus for one with
-#               the host's Vulkan, none for no screen at all (the console
-#               only; the desktop is not started)
+#   JARVIS_GPU  the screen: 2d for virtio-gpu without 3D, venus for one
+#               with the host's Vulkan, none for no screen at all (the
+#               console only; the desktop is not started). Unset: venus
+#               for the desktop where QEMU and the host have it, else 2d
 #   JARVIS_IMAGE  the image to boot: images/<name>.toml (default: default)
 #   JARVIS_DIST  1 to build Jarvis's programs for distribution (link-time
 #               optimised: smaller, slower to build)
@@ -214,16 +215,32 @@ if [ -n "${JARVIS_DISPLAY:-}" ]; then display=(-display "$JARVIS_DISPLAY"); fi
 # a window of host memory for what the GPU maps (hostmem), and a display
 # with OpenGL.
 memory=${JARVIS_MEMORY:-12G}
+gpu_mode=${JARVIS_GPU:-}
+if [ -z "$gpu_mode" ]; then
+    gpu_mode=2d
+    # The desktop draws on the GPU where it can: QEMU has Venus and the
+    # host a Vulkan driver.
+    case " $command_line " in
+        *" desktop "*)
+            if "$qemu" -device virtio-vga-gl,help 2>/dev/null | grep -q 'venus=' \
+                && { compgen -G '/usr/share/vulkan/icd.d/*.json' >/dev/null \
+                    || compgen -G '/etc/vulkan/icd.d/*.json' >/dev/null; }; then
+                gpu_mode=venus
+                echo "run-x86: the desktop on the host's GPU (Venus); JARVIS_GPU=2d for without" >&2
+            fi
+            ;;
+    esac
+fi
 machine=(-machine q35)
 gpu=(-device virtio-vga)
-if [ "${JARVIS_GPU:-}" = venus ]; then
+if [ "$gpu_mode" = venus ]; then
     machine=(-object "memory-backend-memfd,id=ram,size=$memory" -machine q35,memory-backend=ram)
     gpu=(-device "virtio-vga-gl,blob=on,venus=on,hostmem=${JARVIS_HOSTMEM:-4G}")
     case "${display[1]}" in
         none) display=(-display egl-headless) ;;
         gtk*) display=(-display "${display[1]},gl=on") ;;
     esac
-elif [ "${JARVIS_GPU:-}" = none ]; then
+elif [ "$gpu_mode" = none ]; then
     gpu=()
 fi
 
