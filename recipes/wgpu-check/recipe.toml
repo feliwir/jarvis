@@ -1,0 +1,22 @@
+# wgpu-check: runs a compute shader through wgpu, for the boot checks on
+# machines with the host's Vulkan (JARVIS_GPU=venus): what vello's
+# renderer needs of the GPU.
+[package]
+version = "0.0.1"
+description = "A wgpu test program for the boot checks"
+# The loader, and the driver it loads.
+dependencies = ["vulkan-loader", "mesa"]
+
+[source]
+# Jarvis's own: built from this repository.
+path = "apps/tests/wgpu-check"
+
+[build]
+template = "cargo"
+linking = "dynamic"
+
+[build.cargo]
+package = "wgpu-check"
+# wgpu's Vulkan backend, which wgpu's build scripts turn on only for
+# systems they know (Windows, Linux, Android, FreeBSD).
+rustflags = ["--cfg", "vulkan"]

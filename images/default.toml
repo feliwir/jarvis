@@ -1,4 +1,4 @@
 # What `cargo run-x86` boots (JARVIS_IMAGE=<name> picks another file in
 # images/). Packages' runtime dependencies come along.
 description = "the full system"
-packages = ["base", "desktop-session", "vulkan-check", "vulkan-rust"]
+packages = ["base", "desktop-session", "vulkan-check", "vulkan-rust", "wgpu-check"]
