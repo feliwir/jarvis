@@ -163,6 +163,9 @@ pub struct Process {
     pub exit: Option<Exit>,
     /// Threads waiting for this process to exit.
     waiters: Vec<Tid>,
+    /// May make memory executable: map it so, or change it with
+    /// `PROTECT` (`syscall::PROCESS_CODE`).
+    code: bool,
 }
 
 impl Process {
@@ -196,11 +199,40 @@ struct Mapping {
     start: u64,
     pages: u64,
     object: ObjectId,
-    /// What the pages were mapped with; pages filled in later get the same.
+    /// What the pages were mapped with; pages filled in later get the
+    /// same, unless `protection` says otherwise.
     flags: arch::MapFlags,
+    /// What each page allows ([`PAGE_WRITE`], [`PAGE_EXECUTE`]) once
+    /// `PROTECT` changed any of them; empty until then.
+    protection: Vec<u8>,
+    /// Counted among its memory's writers: mapped writable, so its pages
+    /// may be written.
+    writer: bool,
+    /// Counted among its memory's runners: some of its pages are or were
+    /// executable.
+    runner: bool,
     /// The capability the mapping was made with. `None` for the program
     /// image and stack the kernel set up.
     cap: Option<CapId>,
+}
+
+/// [`Mapping::protection`]: the page may be written.
+const PAGE_WRITE: u8 = 1;
+/// [`Mapping::protection`]: the page may be executed.
+const PAGE_EXECUTE: u8 = 2;
+
+impl Mapping {
+    /// What the mapping's page `index` is mapped with.
+    fn page_flags(&self, index: u64) -> arch::MapFlags {
+        match self.protection.get(index as usize) {
+            None => self.flags,
+            Some(&bits) => arch::MapFlags {
+                writable: bits & PAGE_WRITE != 0,
+                executable: bits & PAGE_EXECUTE != 0,
+                ..self.flags
+            },
+        }
+    }
 }
 
 struct Thread {
@@ -325,6 +357,11 @@ struct Memory {
     frames: Vec<u64>,
     charged_to: Option<Pid>,
     mappings: u32,
+    /// Its mappings that are writable ([`Mapping::writer`]) and that are
+    /// executable ([`Mapping::runner`]). Memory is never writable through
+    /// one mapping while executable through another.
+    writers: u32,
+    runners: u32,
     /// Device registers, not RAM: never freed, mapped uncached.
     device: bool,
 }
@@ -531,6 +568,8 @@ impl System {
             frames,
             charged_to: None,
             mappings: 0,
+            writers: 0,
+            runners: 0,
             device: false,
         })))
     }
@@ -894,6 +933,8 @@ impl System {
             frames,
             charged_to: Some(pid),
             mappings: 0,
+            writers: 0,
+            runners: 0,
             device: false,
         })))
     }
@@ -955,22 +996,20 @@ impl System {
             .mappings
             .iter()
             .find(|m| m.start <= address && address < m.start + m.pages * PAGE_SIZE);
-        let Some(&Mapping {
-            start,
-            pages,
-            object,
-            flags,
-            ..
-        }) = found
-        else {
+        let Some(mapping) = found else {
             return false;
         };
-        if write && !flags.writable {
+        let (start, pages, object) = (mapping.start, mapping.pages, mapping.object);
+        let page = (address - start) / PAGE_SIZE;
+        if write && !mapping.page_flags(page).writable {
             return false;
         }
-        let page = (address - start) / PAGE_SIZE;
         let first = page - page % Self::FAULT_AROUND;
         let last = (first + Self::FAULT_AROUND).min(pages);
+        let mut flags = [mapping.flags; Self::FAULT_AROUND as usize];
+        for (slot, index) in flags.iter_mut().zip(first..last) {
+            *slot = mapping.page_flags(index);
+        }
         for index in first..last {
             let Ok(frame) = self.populate(object, index as usize) else {
                 // Out of frames: the neighbours can wait.
@@ -986,6 +1025,7 @@ impl System {
             // SAFETY: the frame belongs to the object the mapping maps, at
             // this offset. A page mapped already (by another thread's
             // fault) is left as it is.
+            let flags = flags[(index - first) as usize];
             match unsafe { space.map_page(start + index * PAGE_SIZE, frame, flags) } {
                 Ok(()) | Err(arch::MapError::AlreadyMapped) => {}
                 Err(_) if index == page => return false,
@@ -1012,7 +1052,15 @@ impl System {
         cap: Option<CapId>,
     ) -> Result<(), SysError> {
         let frames = self.frames_of(object)?;
-        let device = self.memory(object).device;
+        let memory = self.memory(object);
+        let device = memory.device;
+        // Never writable here while executable elsewhere: what one
+        // mapping writes another would run. Device memory never runs.
+        if (flags.writable && memory.runners > 0)
+            || (flags.executable && (memory.writers > 0 || device))
+        {
+            return Err(SysError::Denied);
+        }
         let flags = arch::MapFlags {
             device,
             write_combining: flags.write_combining && device,
@@ -1090,9 +1138,15 @@ impl System {
             pages,
             object,
             flags,
+            protection: Vec::new(),
+            writer: flags.writable,
+            runner: flags.executable,
             cap,
         });
-        self.memory_mut(object).mappings += 1;
+        let memory = self.memory_mut(object);
+        memory.mappings += 1;
+        memory.writers += flags.writable as u32;
+        memory.runners += flags.executable as u32;
         Ok(())
     }
 
@@ -1110,7 +1164,10 @@ impl System {
         }
         // Before the frames can be freed with the object.
         self.flush_process(pid);
-        self.memory_mut(mapping.object).mappings -= 1;
+        let memory = self.memory_mut(mapping.object);
+        memory.mappings -= 1;
+        memory.writers -= mapping.writer as u32;
+        memory.runners -= mapping.runner as u32;
         self.collect(mapping.object);
     }
 

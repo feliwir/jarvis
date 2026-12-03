@@ -27,7 +27,7 @@ use crate::mm;
 
 /// Simulated memory: 128 MiB.
 const FRAMES: usize = 32768;
-const LAST_SYSCALL: u64 = sc::CLOCK_SET;
+const LAST_SYSCALL: u64 = sc::PROTECT;
 
 struct Random(u64);
 
@@ -313,6 +313,17 @@ impl Harness {
                 args[0] = self
                     .random
                     .pick(&[0, 4, 48, 64, 64, 200, 200, 2000, u64::MAX]);
+                args[1] = self.random.pick(&[0, 0, sc::PROCESS_CODE, 2]);
+            }
+            sc::PROTECT => {
+                args = [
+                    self.address(),
+                    self.random.pick(&[0, 1, 1, 2, 3, 512, u64::MAX]),
+                    self.random.below(4),
+                    0,
+                    0,
+                    0,
+                ];
             }
             sc::PROCESS_MEMORY => {
                 args = [h, self.random.pick(&[0, 1, 2, 8, 40, 1 << 40]), 0, 0, 0, 0];
@@ -426,7 +437,8 @@ impl Harness {
     /// that processes are also left half made.
     fn start_process(&mut self, system: &mut System, tid: Tid, pid: Pid) {
         let budget = self.random.pick(&[48, 64, 64, 200, 200, 2000]);
-        let Some(process) = self.call(system, tid, sc::PROCESS_CREATE, [budget, 0, 0, 0, 0, 0])
+        let code = self.random.pick(&[0, sc::PROCESS_CODE]);
+        let Some(process) = self.call(system, tid, sc::PROCESS_CREATE, [budget, code, 0, 0, 0, 0])
         else {
             return;
         };
@@ -645,6 +657,7 @@ fn random_system_calls_keep_the_invariants() {
         sc::PROCESS_START,
         sc::MAP,
         sc::UNMAP,
+        sc::PROTECT,
         sc::MEMORY_CREATE,
         sc::ENDPOINT_CREATE,
         sc::CAP_DERIVE,

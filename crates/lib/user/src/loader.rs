@@ -9,9 +9,9 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use jarvis_abi::elf::{Elf, MACHINE_X86_64, Segment};
 
-use crate::syscall::{MAP_EXECUTE, MAP_WRITE};
+use crate::syscall::{MAP_EXECUTE, MAP_WRITE, PROCESS_CODE};
 use crate::{
-    CapId, Rights, SysError, cap_delete, map, memory_size, process_create, process_map,
+    CapId, Rights, SysError, cap_delete, map, memory_size, process_create_with, process_map,
     process_memory, process_start, unmap, yield_now,
 };
 
@@ -44,7 +44,22 @@ pub fn spawn(
     arg: u64,
     caps: [Option<(CapId, Rights)>; 2],
 ) -> Result<CapId, SysError> {
-    let process = process_create(budget)?;
+    spawn_with_code(image, length, budget, arg, caps, false)
+}
+
+/// [`spawn`], and with `code` the program may make memory executable:
+/// load programs and libraries, or compile code (see
+/// [`PROCESS_CODE`]). This process must be allowed that itself.
+pub fn spawn_with_code(
+    image: CapId,
+    length: u64,
+    budget: u64,
+    arg: u64,
+    caps: [Option<(CapId, Rights)>; 2],
+    code: bool,
+) -> Result<CapId, SysError> {
+    let flags = if code { PROCESS_CODE } else { 0 };
+    let process = process_create_with(budget, flags)?;
     let started = load(process, image, length)
         .and_then(|entry| process_start(process, entry, STACK_TOP, arg, caps));
     match started {

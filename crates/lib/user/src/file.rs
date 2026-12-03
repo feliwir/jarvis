@@ -363,7 +363,7 @@ impl File {
 /// Starts the program stored in `file`. The image is read into a memory
 /// object mapped at `scratch` (which must be free for the file's size),
 /// handed to the kernel, and released again; the new process runs from
-/// its own copy. Arguments are as for [`crate::spawn`].
+/// its own copy. Arguments are as for [`crate::spawn_with_code`].
 pub fn spawn_file(
     buffer: &mut MessageBuffer,
     file: File,
@@ -371,6 +371,7 @@ pub fn spawn_file(
     budget: u64,
     arg: u64,
     caps: [Option<(CapId, Rights)>; 2],
+    code: bool,
 ) -> Result<CapId, Error> {
     let stat = file.stat(buffer)?;
     if stat.kind != Kind::File as u32 || stat.size == 0 {
@@ -389,7 +390,9 @@ pub fn spawn_file(
         if read? != size as usize {
             return Err(Error::File(FileError::BadRequest));
         }
-        Ok(crate::spawn(memory, size, budget, arg, caps)?)
+        Ok(crate::spawn_with_code(
+            memory, size, budget, arg, caps, code,
+        )?)
     })();
     let _ = crate::cap_delete(memory);
     loaded

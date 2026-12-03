@@ -41,7 +41,8 @@ impl System {
         command_line: &str,
         framebuffer: boot::Framebuffer,
     ) -> Result<Pid, SysError> {
-        let pid = self.create_process(Name::new("init"), None, budget)?;
+        // Init loads the system's programs: it may make code.
+        let pid = self.create_process(Name::new("init"), None, budget, true)?;
         let result = (|| {
             let entry = self.load(pid, image)?;
             let mut table = BootTable {
@@ -98,6 +99,7 @@ impl System {
         name: Name,
         parent: Option<Pid>,
         budget: u64,
+        code: bool,
     ) -> Result<Pid, SysError> {
         let space = AddressSpace::new_user().ok_or(SysError::OutOfMemory)?;
         let flags = MapFlags {
@@ -141,6 +143,7 @@ impl System {
             ending: false,
             exit: None,
             waiters: Vec::new(),
+            code,
         };
         self.processes.insert(pid, process);
         Ok(pid)

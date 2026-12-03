@@ -13,7 +13,7 @@ use super::{
     CAPS_PER_PROCESS, Endpoint, Exit, Irq, Message, Name, Notification, Object, Pid, State, System,
     Tid, cap_error,
 };
-use crate::arch::{self, Context, MapFlags};
+use crate::arch::{self, Context, MapFlags, PAGE_SIZE};
 use crate::{kprintln, mm};
 
 /// What a system call leaves for the dispatcher to do.
@@ -80,6 +80,7 @@ impl System {
             sc::MEMORY_SIZE => self.memory_size(pid, args[0]),
             sc::MAP => self.map_call(pid, args[0], args[1], args[2]),
             sc::UNMAP => self.unmap_call(pid, args[0]),
+            sc::PROTECT => self.protect(pid, args[0], args[1], args[2]),
             sc::THREAD_CREATE => self.thread_create(pid, args[0], args[1], args[2]),
             sc::THREAD_EXIT => self.thread_exit(tid, pid, args[0]),
             sc::SET_TLS => self.set_tls(tid, args[0]),
@@ -93,7 +94,7 @@ impl System {
                 }
             }
             sc::FUTEX_WAKE => self.futex_wake_call(pid, args[0], args[1]),
-            sc::PROCESS_CREATE => self.process_create(pid, args[0]),
+            sc::PROCESS_CREATE => self.process_create(pid, args[0], args[1]),
             sc::PROCESS_MEMORY => self.process_memory(pid, args[0], args[1]),
             sc::PROCESS_MAP => self.process_map(pid, args[0], args[1], args[2], args[3]),
             sc::PROCESS_START => self.process_start(pid, args),
@@ -523,6 +524,10 @@ impl System {
             Rights::READ
         };
         let cap = self.lookup(pid, handle, ObjectKind::Memory, rights)?;
+        if executable && !self.processes[&pid].code {
+            self.audit(pid, AuditKind::CapDenied, cap.object, sc::MAP_EXECUTE);
+            return Err(SysError::Denied);
+        }
         let flags = MapFlags {
             writable,
             executable,
@@ -544,6 +549,88 @@ impl System {
     ) -> Result<Flow, SysError> {
         let (cap, flags) = self.mappable(pid, handle, flags)?;
         self.map(pid, cap.object, address, flags, CapId::from_raw(handle))?;
+        DONE
+    }
+
+    /// Changes what `pages` pages at `address`, all in one mapping of
+    /// `pid`, allow. See `syscall::PROTECT`.
+    fn protect(
+        &mut self,
+        pid: Pid,
+        address: u64,
+        pages: u64,
+        flags: u64,
+    ) -> Result<Flow, SysError> {
+        let writable = flags & sc::MAP_WRITE != 0;
+        let executable = flags & sc::MAP_EXECUTE != 0;
+        if flags & !(sc::MAP_WRITE | sc::MAP_EXECUTE) != 0
+            || (writable && executable)
+            || pages == 0
+            || !address.is_multiple_of(PAGE_SIZE)
+        {
+            return Err(SysError::InvalidArgument);
+        }
+        let end = pages
+            .checked_mul(PAGE_SIZE)
+            .and_then(|length| address.checked_add(length))
+            .ok_or(SysError::BadAddress)?;
+        let process = &self.processes[&pid];
+        let index = process
+            .mappings
+            .iter()
+            .position(|m| m.start <= address && end <= m.start + m.pages * PAGE_SIZE)
+            .ok_or(SysError::BadAddress)?;
+        let mapping = &process.mappings[index];
+        let object = mapping.object;
+        if writable && !mapping.writer {
+            self.audit(pid, AuditKind::CapDenied, object, sc::MAP_WRITE);
+            return Err(SysError::Denied);
+        }
+        if executable {
+            let memory = self.memory(object);
+            // The permission, and no other mapping that could write what
+            // this one runs.
+            if !process.code || memory.device || memory.writers > mapping.writer as u32 {
+                self.audit(pid, AuditKind::CapDenied, object, sc::MAP_EXECUTE);
+                return Err(SysError::Denied);
+            }
+        }
+        let made_code = executable && mapping.writer;
+        let became_runner = executable && !mapping.runner;
+        let first = (address - mapping.start) / PAGE_SIZE;
+        let process = self.processes.get_mut(&pid).expect("live process");
+        let mapping = &mut process.mappings[index];
+        if mapping.protection.is_empty() {
+            let mut protection = Vec::new();
+            protection
+                .try_reserve_exact(mapping.pages as usize)
+                .map_err(|_| SysError::OutOfMemory)?;
+            let bits = |flags: MapFlags| {
+                (flags.writable as u8 * super::PAGE_WRITE)
+                    | (flags.executable as u8 * super::PAGE_EXECUTE)
+            };
+            protection.resize(mapping.pages as usize, bits(mapping.flags));
+            mapping.protection = protection;
+        }
+        let bits = (writable as u8 * super::PAGE_WRITE) | (executable as u8 * super::PAGE_EXECUTE);
+        mapping.protection[first as usize..(first + pages) as usize].fill(bits);
+        mapping.runner |= executable;
+        let space = process
+            .space
+            .as_ref()
+            .expect("live process has an address space");
+        for page in 0..pages {
+            // SAFETY: only the permissions of the process's own page change.
+            unsafe { space.protect_page(address + page * PAGE_SIZE, writable, executable) };
+        }
+        if became_runner {
+            self.memory_mut(object).runners += 1;
+        }
+        // No processor may keep writing or running with the old ones.
+        self.flush_process(pid);
+        if made_code {
+            self.audit(pid, AuditKind::CodeMade, object, address);
+        }
         DONE
     }
 
@@ -652,7 +739,16 @@ impl System {
         Ok(target)
     }
 
-    fn process_create(&mut self, pid: Pid, budget: u64) -> Result<Flow, SysError> {
+    fn process_create(&mut self, pid: Pid, budget: u64, flags: u64) -> Result<Flow, SysError> {
+        if flags & !sc::PROCESS_CODE != 0 {
+            return Err(SysError::InvalidArgument);
+        }
+        // Only a process that may make code can give the permission.
+        let code = flags & sc::PROCESS_CODE != 0;
+        if code && !self.processes[&pid].code {
+            self.audit(pid, AuditKind::CapDenied, ObjectId::NONE, sc::PROCESS_CODE);
+            return Err(SysError::Denied);
+        }
         // Room for the handle the caller gets back.
         if self.caps.count(pid) >= CAPS_PER_PROCESS {
             return Err(SysError::CapSpaceFull);
@@ -662,7 +758,7 @@ impl System {
             return Err(SysError::OutOfMemory);
         }
         parent.budget -= budget;
-        let child = match self.create_process(Name::new("child"), Some(pid), budget) {
+        let child = match self.create_process(Name::new("child"), Some(pid), budget, code) {
             Ok(child) => child,
             Err(error) => {
                 self.processes.get_mut(&pid).expect("live process").budget += budget;
@@ -965,6 +1061,8 @@ impl System {
             frames,
             charged_to: None,
             mappings: 0,
+            writers: 0,
+            runners: 0,
             device: true,
         }));
         let handle = self.insert_root(pid, object, Rights::READ | Rights::WRITE | Rights::GRANT)?;

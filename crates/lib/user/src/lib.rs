@@ -14,7 +14,7 @@ pub mod server;
 pub mod shared;
 pub mod watch;
 
-pub use loader::spawn;
+pub use loader::{spawn, spawn_with_code};
 
 use core::fmt;
 
@@ -385,6 +385,13 @@ pub fn unmap(address: u64) -> Result<(), SysError> {
     call(syscall::UNMAP, [address, 0, 0, 0, 0, 0]).map(drop)
 }
 
+/// Changes what `pages` pages at `address`, all in one mapping, allow:
+/// [`MAP_WRITE`](syscall::MAP_WRITE), [`MAP_EXECUTE`](syscall::MAP_EXECUTE)
+/// or neither (see [`syscall::PROTECT`]).
+pub fn protect(address: u64, pages: u64, flags: u64) -> Result<(), SysError> {
+    call(syscall::PROTECT, [address, pages, flags, 0, 0, 0]).map(drop)
+}
+
 // ---- threads ----
 
 /// Starts a thread at `entry` with `stack_top` as its stack and `arg` as
@@ -466,7 +473,14 @@ pub enum Exit {
 /// `budget` frames out of this process's own. Until [`process_start`], it
 /// ends when its last capability goes.
 pub fn process_create(budget: u64) -> Result<CapId, SysError> {
-    call(syscall::PROCESS_CREATE, [budget, 0, 0, 0, 0, 0]).map(|v| handle(v[0]))
+    process_create_with(budget, 0)
+}
+
+/// [`process_create`] with flags: [`PROCESS_CODE`](syscall::PROCESS_CODE)
+/// lets the process make memory executable, which this process must be
+/// allowed itself.
+pub fn process_create_with(budget: u64, flags: u64) -> Result<CapId, SysError> {
+    call(syscall::PROCESS_CREATE, [budget, flags, 0, 0, 0, 0]).map(|v| handle(v[0]))
 }
 
 /// Creates a zero-filled memory object of `pages` pages charged to

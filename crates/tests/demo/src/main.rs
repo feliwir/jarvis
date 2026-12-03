@@ -10,12 +10,12 @@ use core::arch::asm;
 use core::hint::black_box;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use jarvis_user::syscall::{MAP_EXECUTE, MAP_WRITE};
+use jarvis_user::syscall::{MAP_EXECUTE, MAP_WRITE, PROCESS_CODE};
 use jarvis_user::{
     CapId, Exit, Rights, SysError, call_endpoint, cap_delete, cap_derive, cap_revoke, debug_write,
     exit, futex_wait, futex_wake, irq_wait, map, memory_create, port_in, port_out, println,
-    raw_syscall, recv, reply_recv, send, set_name, set_thread_pointer, spawn, syscall,
-    thread_create, thread_exit, unmap, wait, yield_now,
+    process_create_with, protect, raw_syscall, recv, reply_recv, send, set_name,
+    set_thread_pointer, spawn, syscall, thread_create, thread_exit, unmap, wait, yield_now,
 };
 
 mod role {
@@ -36,6 +36,7 @@ mod role {
     pub const PIPE_CLIENT: u64 = 14;
     pub const EDGE: u64 = 15;
     pub const HOARDER: u64 = 16;
+    pub const NO_CODE: u64 = 17;
 }
 
 const PAGE: u64 = 4096;
@@ -80,6 +81,7 @@ extern "C" fn _start(arg: u64, first: u64, second: u64) -> ! {
         role::PIPE_CLIENT => "pipe-client",
         role::EDGE => "edge",
         role::HOARDER => "hoarder",
+        role::NO_CODE => "no-code",
         _ => "intruder",
     };
     check(set_name(name).is_ok(), 99);
@@ -109,6 +111,7 @@ extern "C" fn _start(arg: u64, first: u64, second: u64) -> ! {
         }
         role::EDGE => edge(),
         role::HOARDER => hoarder(detail),
+        role::NO_CODE => no_code(),
         _ => intruder(),
     }
     exit(0)
@@ -448,7 +451,11 @@ fn launcher(image: Option<CapId>, console: Option<CapId>, image_pages: u64) {
     );
     check(wait(old_entry) == Ok(Exit::Fault(13)), 21);
 
-    let edge = expect(spawn(image, length, budget, role::EDGE, [None, None]), 22);
+    // It writes the instruction it runs: it needs the code permission.
+    let edge = expect(
+        jarvis_user::spawn_with_code(image, length, budget, role::EDGE, [None, None], true),
+        22,
+    );
     check(wait(edge) == Ok(Exit::Fault(13)), 23);
 
     for kind in 0..3 {
@@ -489,6 +496,70 @@ fn launcher(image: Option<CapId>, console: Option<CapId>, image_pages: u64) {
         11,
     );
     check(println!(console, "children ended as expected").is_ok(), 12);
+
+    // The launcher may make code (it loads programs); its children may
+    // not unless it says so.
+    make_code();
+    let plain = expect(
+        spawn(image, length, budget, role::NO_CODE, [None, None]),
+        30,
+    );
+    check(wait(plain) == Ok(Exit::Code(0)), 31);
+    check(println!(console, "code made at run time ran").is_ok(), 32);
+}
+
+// ---- code made at run time ----
+
+/// Where code is written and run.
+const CODE: u64 = 0x5000_0000;
+/// Where the same memory is mapped a second time.
+const CODE_AGAIN: u64 = 0x5100_0000;
+
+/// Writes a function, makes it executable and calls it, the way a
+/// dynamic linker or a compiler does; then changes it and runs it again.
+fn make_code() {
+    let memory = expect(memory_create(1), 40);
+    check(map(memory, CODE, MAP_WRITE).is_ok(), 41);
+    // mov eax, 42; ret
+    let function = [0xb8u8, 42, 0, 0, 0, 0xc3];
+    // SAFETY: the page was just mapped writable.
+    unsafe { core::ptr::copy_nonoverlapping(function.as_ptr(), CODE as *mut u8, function.len()) };
+    // Never writable and executable at once.
+    check(
+        protect(CODE, 1, MAP_WRITE | MAP_EXECUTE) == Err(SysError::InvalidArgument),
+        42,
+    );
+    check(protect(CODE, 1, MAP_EXECUTE).is_ok(), 43);
+    // Nor writable through another mapping while it runs here.
+    check(
+        map(memory, CODE_AGAIN, MAP_WRITE) == Err(SysError::Denied),
+        44,
+    );
+    // SAFETY: the page holds a complete function with this signature.
+    let run: extern "C" fn() -> u32 = unsafe { core::mem::transmute(CODE as usize) };
+    check(black_box(run)() == 42, 45);
+    // Back to writable (and so not executable), changed, and run again.
+    check(protect(CODE, 1, MAP_WRITE).is_ok(), 46);
+    // SAFETY: writable again.
+    unsafe { ((CODE + 1) as *mut u8).write_volatile(43) };
+    check(protect(CODE, 1, MAP_EXECUTE).is_ok(), 47);
+    check(black_box(run)() == 43, 48);
+    check(unmap(CODE).is_ok(), 49);
+    check(cap_delete(memory).is_ok(), 50);
+}
+
+/// A process without the code permission: nothing it can map or change
+/// becomes executable, and it cannot give the permission either.
+fn no_code() {
+    let memory = expect(memory_create(1), 1);
+    check(map(memory, CODE, MAP_EXECUTE) == Err(SysError::Denied), 2);
+    check(map(memory, CODE, MAP_WRITE).is_ok(), 3);
+    check(protect(CODE, 1, MAP_EXECUTE) == Err(SysError::Denied), 4);
+    check(protect(CODE, 1, 0).is_ok(), 5);
+    check(
+        process_create_with(64, PROCESS_CODE) == Err(SysError::Denied),
+        6,
+    );
 }
 
 // ---- worker: threads, futexes, thread pointers, memory ----

@@ -29,7 +29,8 @@ pub const SPAWN_BLOCK: u64 = 2;
 /// those rights (the bits of `Rights`; 0 for send and grant, as files
 /// have).
 pub const SPAWN_FILE: u64 = 3;
-/// `[flags, memory]` ([`REPLACE`]; memory in pages, 0 for the default),
+/// `[flags, memory]` ([`REPLACE`], [`NO_CODE`]; memory in pages, 0 for
+/// the default),
 /// capability: the program file (read access) → `[process id]`.
 pub const SPAWN_START: u64 = 4;
 /// `[exit code]` → `[process id]`: a child that has already exited with
@@ -44,6 +45,10 @@ pub const SPAWN_IDS: u64 = 6;
 /// [`SPAWN_START`] flag: the new program replaces the caller, keeping its
 /// process id; the caller ends once the new program runs (`exec`).
 pub const REPLACE: u64 = 1;
+/// [`SPAWN_START`] flag: the new program may not make memory executable,
+/// so it cannot load libraries or compile code. Without the flag it may
+/// if the caller may: programs started by the manager inherit it.
+pub const NO_CODE: u64 = 2;
 
 // ---- a new process starting ----
 

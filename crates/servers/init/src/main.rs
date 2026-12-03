@@ -63,7 +63,7 @@ const RTC_PORTS: (u16, u16) = (0x70, 2);
 /// Processes the launcher starts: a worker, a crasher, one using the old
 /// system-call gate, one calling from the edge of user memory, three
 /// that hoard, and two that exit right away.
-const LAUNCHED: usize = 9;
+const LAUNCHED: usize = 10;
 const LAUNCHED_FAULTS: usize = 3;
 
 /// How a process is expected to end.
@@ -272,7 +272,16 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
         ];
         let mut started = [None; 7];
         for (slot, role) in started.iter_mut().zip(&roles) {
-            match spawn(image, image_size, role.budget, role.arg, role.caps) {
+            // The launcher loads programs: it may make code.
+            let code = role.arg & 0xff == role::LAUNCHER;
+            match jarvis_user::spawn_with_code(
+                image,
+                image_size,
+                role.budget,
+                role.arg,
+                role.caps,
+                code,
+            ) {
                 Ok(process) => *slot = Some(process),
                 Err(error) => {
                     let _ = println!(console, "starting {}: {error:?}", role.name);
@@ -1641,7 +1650,7 @@ fn check_messages(buffer: &mut MessageBuffer, image: CapId, image_size: u64, che
 /// Reads everything the audit stream holds and checks it against what the
 /// roles did.
 fn check_audit(audit: CapId, roles: usize, role_faults: usize, checks: &mut Checks) {
-    let mut counts = [0usize; 8];
+    let mut counts = [0usize; AuditKind::COUNT];
     let mut next_seq = 0;
     let mut gaps = 0;
     while let Ok(event) = audit_read(audit, false) {
@@ -1654,7 +1663,7 @@ fn check_audit(audit: CapId, roles: usize, role_faults: usize, checks: &mut Chec
     let count = |kind: AuditKind| counts[kind as usize];
     let _ = println!(
         checks.console,
-        "audit: {} spawns, {} exits, {} faults, {} sends, {} receives, {} grants, {} revocations, {} refusals",
+        "audit: {} spawns, {} exits, {} faults, {} sends, {} receives, {} grants, {} revocations, {} refusals, {} code made",
         count(AuditKind::TaskSpawn),
         count(AuditKind::TaskExit),
         count(AuditKind::TaskFault),
@@ -1663,6 +1672,7 @@ fn check_audit(audit: CapId, roles: usize, role_faults: usize, checks: &mut Chec
         count(AuditKind::CapDerive),
         count(AuditKind::CapRevoke),
         count(AuditKind::CapDenied),
+        count(AuditKind::CodeMade),
     );
     checks.check(gaps == 0, "no audit events were lost");
     // Init itself, the roles (with the extra spinners), and what the
@@ -1948,8 +1958,15 @@ fn check_files(
     let quick = root
         .open(buffer, "bin/jarvis-demo", READ_ACCESS, 0)
         .and_then(|file| {
-            let started =
-                jarvis_user::file::spawn_file(buffer, file, SCRATCH, 64, role::QUICK, [None, None]);
+            let started = jarvis_user::file::spawn_file(
+                buffer,
+                file,
+                SCRATCH,
+                64,
+                role::QUICK,
+                [None, None],
+                false,
+            );
             file.close();
             started
         });
@@ -2152,7 +2169,12 @@ fn check_processes(
     ];
     // Unix programs, the assistant and its model included, live on this.
     let budget = system_info().free_frames / 4 * 3;
-    require(spawn(server_image, server_size, budget, 0, caps), 162);
+    // It loads programs, and gives them the permission to load
+    // libraries: it may make code.
+    require(
+        jarvis_user::spawn_with_code(server_image, server_size, budget, 0, caps, true),
+        162,
+    );
     let _ = cap_delete(endpoint);
 
     if !checking() {

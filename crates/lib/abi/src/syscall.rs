@@ -88,9 +88,23 @@ pub const MEMORY_CREATE: u64 = 12;
 /// Map a whole memory object into the caller's address space. Arguments:
 /// handle ([`Rights::READ`], plus [`Rights::WRITE`] for a writable mapping),
 /// page-aligned address, [`MAP_WRITE`] and/or [`MAP_EXECUTE`] (not both).
+///
+/// Only a process with the code permission ([`PROCESS_CODE`]) may map
+/// anything executable. A memory object is never writable through one
+/// mapping while executable through another: such a mapping is
+/// [`SysError::Denied`](crate::SysError::Denied).
 pub const MAP: u64 = 13;
 /// Remove the mapping that starts at this address.
 pub const UNMAP: u64 = 14;
+/// Change what pages of a mapping allow. Arguments: page-aligned address,
+/// pages (all in one mapping), and [`MAP_WRITE`] or [`MAP_EXECUTE`] (not
+/// both; neither for read-only). Writing needs a mapping made writable;
+/// executing needs the code permission ([`PROCESS_CODE`]) and no other
+/// writable mapping of the memory. Making pages of a mapping that was
+/// writable executable is recorded as
+/// [`AuditKind::CodeMade`](crate::AuditKind::CodeMade). When the call
+/// returns, no processor uses the old permissions any more.
+pub const PROTECT: u64 = 48;
 
 // ---- threads ----
 
@@ -119,11 +133,15 @@ pub const FUTEX_WAKE: u64 = 19;
 // what a program looks like; the runtime library's loader does. (Number 20
 // was a single call that did all of it in the kernel.)
 
-/// Create a process with an empty address space and no thread. Argument:
-/// frame budget to hand over. Value: process handle with read, write and
-/// grant rights. Until started, the process ends when the last capability
-/// to it goes.
+/// Create a process with an empty address space and no thread. Arguments:
+/// frame budget to hand over, and [`PROCESS_CODE`] or 0. Value: process
+/// handle with read, write and grant rights. Until started, the process
+/// ends when the last capability to it goes.
 pub const PROCESS_CREATE: u64 = 43;
+/// [`PROCESS_CREATE`] flag: the process may make memory executable (map
+/// it so, or with [`PROTECT`]): load programs and libraries, or compile
+/// code. Only a process that has the permission can give it.
+pub const PROCESS_CODE: u64 = 1;
 /// Create a zero-filled memory object charged to a process not yet
 /// started. Arguments: process ([`Rights::WRITE`]), pages. Value: memory
 /// handle, in the caller, with read, write and grant rights.

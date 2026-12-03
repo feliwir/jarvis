@@ -206,23 +206,75 @@ impl System {
         }
     }
 
-    /// A memory object knows how many mappings keep it alive.
+    /// A memory object knows how many mappings keep it alive, and how
+    /// many of them write and run it; it is never written through one
+    /// mapping while run through another. No page is writable and
+    /// executable at once.
     fn check_memory(&self) {
-        let mut mapped: BTreeMap<u64, u32> = BTreeMap::new();
+        // Per object: mappings, writers, runners, and whether one mapping
+        // is both (the only way it may have both).
+        let mut mapped: BTreeMap<u64, (u32, u32, u32, bool)> = BTreeMap::new();
         for process in self.processes.values() {
             for mapping in &process.mappings {
-                *mapped.entry(mapping.object.0).or_default() += 1;
+                let entry = mapped.entry(mapping.object.0).or_default();
+                entry.0 += 1;
+                entry.1 += mapping.writer as u32;
+                entry.2 += mapping.runner as u32;
+                entry.3 |= mapping.writer && mapping.runner;
+                rule!(
+                    mapping.writer == mapping.flags.writable,
+                    "mapping at {:#x} is a writer {} but mapped writable {}",
+                    mapping.start,
+                    mapping.writer,
+                    mapping.flags.writable
+                );
+                rule!(
+                    mapping.protection.is_empty()
+                        || mapping.protection.len() as u64 == mapping.pages,
+                    "mapping at {:#x} protects {} of {} pages",
+                    mapping.start,
+                    mapping.protection.len(),
+                    mapping.pages
+                );
+                for page in 0..mapping.pages {
+                    let flags = mapping.page_flags(page);
+                    rule!(
+                        !(flags.writable && flags.executable),
+                        "page {page} of the mapping at {:#x} is writable and executable",
+                        mapping.start
+                    );
+                    rule!(
+                        !flags.writable || mapping.writer,
+                        "page {page} of the mapping at {:#x} is writable in a mapping that is not",
+                        mapping.start
+                    );
+                    rule!(
+                        !flags.executable || mapping.runner,
+                        "page {page} of the mapping at {:#x} runs in a mapping not counted as running",
+                        mapping.start
+                    );
+                }
             }
         }
         for (&id, object) in &self.objects {
             let Object::Memory(memory) = object else {
                 continue;
             };
-            let counted = mapped.get(&id).copied().unwrap_or(0);
+            let (counted, writers, runners, both) = mapped.get(&id).copied().unwrap_or_default();
             rule!(
                 memory.mappings == counted,
                 "memory object {id} counts {} mappings but has {counted}",
                 memory.mappings
+            );
+            rule!(
+                memory.writers == writers && memory.runners == runners,
+                "memory object {id} counts {} writers and {} runners but has {writers} and {runners}",
+                memory.writers,
+                memory.runners
+            );
+            rule!(
+                writers == 0 || runners == 0 || (both && writers == 1 && runners == 1),
+                "memory object {id} is written by one mapping and run by another"
             );
         }
     }

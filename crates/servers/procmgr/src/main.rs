@@ -100,12 +100,16 @@ struct Process {
     /// The program's name: its first argument, without directories.
     name: Vec<u8>,
     ids: Ids,
+    /// May make memory executable (load libraries, compile code), and
+    /// so give that to the programs it starts.
+    code: bool,
 }
 
 impl Process {
-    fn new(parent: Pid, group: Pid, session: Pid, ids: Ids) -> Self {
+    fn new(parent: Pid, group: Pid, session: Pid, ids: Ids, code: bool) -> Self {
         Self {
             ids,
+            code,
             parent,
             group,
             session,
@@ -256,7 +260,8 @@ impl Manager {
             proto::SPAWN_START => {
                 let program = request.cap.ok_or(Error::BadRequest)?;
                 let budget = if b == 0 { CHILD_BUDGET } else { b };
-                self.start(buffer, pid, program, a & proto::REPLACE != 0, budget)
+                let code = a & proto::NO_CODE == 0;
+                self.start(buffer, pid, program, a & proto::REPLACE != 0, code, budget)
             }
             proto::SPAWN_EXITED => {
                 let pid = self.next_pid;
@@ -265,7 +270,7 @@ impl Manager {
                     let process = self.process(pid_of_caller(request));
                     (process.group, process.session, process.ids)
                 };
-                let mut child = Process::new(request.badge, group, session, ids);
+                let mut child = Process::new(request.badge, group, session, ids, false);
                 child.state = State::Ended(proto::EXITED, a & 0xff);
                 self.processes.insert(pid, child);
                 done([pid, 0, 0])
@@ -377,8 +382,11 @@ impl Manager {
         parent: Pid,
         program: CapId,
         replace: bool,
+        code: bool,
         budget: u64,
     ) -> Outcome {
+        // Only what the parent may itself.
+        let code = code && self.process(parent).code;
         let startup = self
             .process(parent)
             .building
@@ -412,6 +420,7 @@ impl Manager {
             budget,
             pid | proto::STARTED,
             caps,
+            code,
         );
         let _ = cap_delete(program);
         // The child holds its own copy now; this one would keep the badge
@@ -434,6 +443,7 @@ impl Manager {
             let process = self.process(parent);
             process.name = name;
             process.ids = ids;
+            process.code = code;
             let old = process.task.replace(task);
             if let Some(old_startup) = process.startup.replace(startup) {
                 old_startup.release();
@@ -450,7 +460,7 @@ impl Manager {
             let parent = self.process(parent);
             (parent.group, parent.session)
         };
-        let mut process = Process::new(parent, group, session, ids);
+        let mut process = Process::new(parent, group, session, ids, code);
         process.task = Some(task);
         process.name = name;
         process.startup = Some(startup);
@@ -605,7 +615,8 @@ extern "C" fn _start(_arg: u64, endpoint: u64, console: u64) -> ! {
     };
     manager
         .processes
-        .insert(INIT, Process::new(NO_PARENT, INIT, INIT, Ids::ROOT));
+        // Init may make code; so may what it starts, unless it says not.
+        .insert(INIT, Process::new(NO_PARENT, INIT, INIT, Ids::ROOT, true));
     manager.process(INIT).name = b"init".to_vec();
     if let Some(console) = CapId::from_raw(console) {
         let _ = jarvis_user::println!(console, "managing processes");

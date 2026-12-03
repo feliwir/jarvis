@@ -51,7 +51,7 @@ const RECENT: usize = 64;
 /// What the audit stream showed since the daemon started.
 #[derive(Default)]
 struct Observations {
-    counts: [u64; 8],
+    counts: [u64; AuditKind::COUNT],
     recent: VecDeque<jarvis_native::AuditEvent>,
     /// Events lost because the stream overflowed before they were read.
     lost: u64,
@@ -82,11 +82,13 @@ fn audit_summary(observations: &Mutex<Observations>) -> String {
     let count = |kind: AuditKind| seen.counts[kind as usize];
     let mut text = format!(
         "Since the assistant started, the kernel recorded {} program starts, {} exits, \
-         {} programs stopped for faults, and {} refused operations.",
+         {} programs stopped for faults, {} refused operations, and {} times a program \
+         made code to run (a dynamic linker or a compiler).",
         count(AuditKind::TaskSpawn),
         count(AuditKind::TaskExit),
         count(AuditKind::TaskFault),
-        count(AuditKind::CapDenied)
+        count(AuditKind::CapDenied),
+        count(AuditKind::CodeMade)
     );
     if seen.lost > 0 {
         text.push_str(&format!(" {} events were missed.", seen.lost));

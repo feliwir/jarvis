@@ -316,6 +316,35 @@ impl AddressSpace {
         }
     }
 
+    /// Sets whether the page at `virt`, if it is mapped, may be written
+    /// and executed. This processor's cached translation goes; others'
+    /// are the caller's to flush. Returns whether the page was mapped.
+    ///
+    /// # Safety
+    /// Nothing may rely on the page's old permissions. See also [`walk`].
+    pub unsafe fn protect_page(&self, virt: u64, writable: bool, executable: bool) -> bool {
+        // SAFETY: forwarded to the caller.
+        let Some(entry) = unsafe { self.walk(virt, false) }.ok().flatten() else {
+            return false;
+        };
+        // SAFETY: `walk` returned a pointer into a live table.
+        unsafe {
+            if *entry & PRESENT == 0 {
+                return false;
+            }
+            let mut bits = *entry & !(WRITABLE | NO_EXECUTE);
+            if writable {
+                bits |= WRITABLE;
+            }
+            if !executable {
+                bits |= NO_EXECUTE;
+            }
+            *entry = bits;
+            mmu::invalidate(virt);
+        }
+        true
+    }
+
     /// The physical address `virt` is mapped to, if any.
     pub fn translate(&self, virt: u64) -> Option<u64> {
         self.lookup(virt, 0).map(|(phys, _)| phys)

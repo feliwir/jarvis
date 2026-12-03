@@ -172,10 +172,14 @@ pub enum AuditKind {
     /// The kernel stopped a task that misbehaved. `detail` is the
     /// architecture's fault number.
     TaskFault = 7,
+    /// Memory a task could write became executable (with `PROTECT`):
+    /// it made code at run time, as a dynamic linker or a compiler does.
+    /// `detail` is the address.
+    CodeMade = 8,
 }
 
 impl AuditKind {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::TaskSpawn,
         Self::TaskExit,
         Self::IpcSend,
@@ -184,7 +188,11 @@ impl AuditKind {
         Self::CapRevoke,
         Self::CapDenied,
         Self::TaskFault,
+        Self::CodeMade,
     ];
+
+    /// How many kinds there are: their numbers are below it.
+    pub const COUNT: usize = Self::ALL.len();
 
     /// The kind with this number, as the kernel reports it.
     pub fn from_raw(raw: u64) -> Option<Self> {
