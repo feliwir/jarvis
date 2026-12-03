@@ -1,0 +1,22 @@
+[package]
+version = "0.0.1"
+description = "A file explorer in a window"
+
+[source]
+# Jarvis's own: built from this repository.
+path = "apps/desktop/files"
+
+[build]
+template = "cargo"
+
+[build.cargo]
+package = "files"
+
+# How it is found and opened (see the appinfo library): installed as
+# /share/apps/files.toml.
+[app]
+name = "Files"
+description = "Browse folders and files, see their size, date and contents, and search for files by name"
+keywords = ["files", "folders", "file explorer", "file manager", "browse", "find file", "directory"]
+exec = "files"
+window = true

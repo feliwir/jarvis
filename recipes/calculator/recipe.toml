@@ -1,0 +1,22 @@
+[package]
+version = "0.0.1"
+description = "A calculator in a window"
+
+[source]
+# Jarvis's own: built from this repository.
+path = "apps/desktop/calculator"
+
+[build]
+template = "cargo"
+
+[build.cargo]
+package = "calculator"
+
+# How it is found and opened (see the appinfo library): installed as
+# /share/apps/calculator.toml.
+[app]
+name = "Calculator"
+description = "Add, subtract, multiply and divide, with brackets and percent"
+keywords = ["calculator", "calculate", "arithmetic", "maths", "math", "sum", "percent"]
+exec = "calculator"
+window = true

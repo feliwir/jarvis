@@ -1,0 +1,22 @@
+[package]
+version = "0.0.1"
+description = "A clock and stopwatch in a window"
+
+[source]
+# Jarvis's own: built from this repository.
+path = "apps/desktop/clock"
+
+[build]
+template = "cargo"
+
+[build.cargo]
+package = "clock"
+
+# How it is found and opened (see the appinfo library): installed as
+# /share/apps/clock.toml.
+[app]
+name = "Clock"
+description = "The time and date on a clock face, and a stopwatch with laps"
+keywords = ["clock", "time", "date", "stopwatch", "timer", "watch"]
+exec = "clock"
+window = true

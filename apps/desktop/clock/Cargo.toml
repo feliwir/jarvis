@@ -1,0 +1,19 @@
+[package]
+name = "clock"
+description = "A clock in a window: the time on a dial and in digits, the date, and a stopwatch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+gfx = { path = "../gfx" }
+ui = { path = "../ui" }
+libc = "0.2"
+
+[dev-dependencies]
+png = "0.17"
+
+[build-dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+clap_mangen = "0.3.4"

@@ -1,0 +1,710 @@
+//! A file explorer in a window.
+//!
+//! Places on the left, the folder's files and folders in the middle, the
+//! selected one's details and the start of its text on the right. The
+//! path can be typed; a search looks for names under the folder. See
+//! `cli.rs` for how it is started, also by the assistant (the recipe's
+//! `[app]` actions).
+
+mod cli;
+mod listing;
+
+use std::path::{Path, PathBuf};
+
+use clap::Parser;
+use gfx::TextStyle;
+use gfx::palette::*;
+use ui::*;
+
+use listing::Entry;
+
+#[derive(Clone, Debug)]
+enum Message {
+    /// Show a folder (or a file's folder, with the file selected).
+    Go(PathBuf),
+    Select(usize),
+    Back,
+    Forward,
+    Up,
+    EditPath(String),
+    GoToTyped,
+    EditQuery(String),
+    Search,
+    EndSearch,
+    ToggleHidden,
+    /// The arrows: one down (+1) or up (−1).
+    Move(i32),
+    OpenSelected,
+}
+
+/// A search's results.
+struct Search {
+    text: String,
+    results: Vec<Entry>,
+    more: bool,
+}
+
+struct Files {
+    folder: PathBuf,
+    entries: Vec<Entry>,
+    /// Why the folder could not be read.
+    problem: Option<String>,
+    selected: Option<usize>,
+    /// The selected file's start, if it is text.
+    preview: Option<String>,
+    back: Vec<PathBuf>,
+    forward: Vec<PathBuf>,
+    typed_path: String,
+    query: String,
+    search: Option<Search>,
+    hidden: bool,
+}
+
+/// Where people usually go.
+fn places() -> Vec<(&'static str, PathBuf)> {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+    [
+        ("Home", PathBuf::from(home)),
+        ("Computer", PathBuf::from("/")),
+        ("Data disk", PathBuf::from("/mnt/data")),
+        ("Programs", PathBuf::from("/bin")),
+        ("Temporary", PathBuf::from("/tmp")),
+    ]
+    .into_iter()
+    .filter(|(_, path)| path.is_dir())
+    .collect()
+}
+
+impl Files {
+    fn new(start: &Path) -> Self {
+        let mut files = Files {
+            folder: PathBuf::new(),
+            entries: Vec::new(),
+            problem: None,
+            selected: None,
+            preview: None,
+            back: Vec::new(),
+            forward: Vec::new(),
+            typed_path: String::new(),
+            query: String::new(),
+            search: None,
+            hidden: false,
+        };
+        files.go(start);
+        files.back.clear();
+        files
+    }
+
+    /// What the list shows: the search's results, or the folder's
+    /// entries (without hidden ones unless asked).
+    fn shown(&self) -> Vec<&Entry> {
+        match &self.search {
+            Some(search) => search.results.iter().collect(),
+            None => self
+                .entries
+                .iter()
+                .filter(|entry| self.hidden || !entry.hidden())
+                .collect(),
+        }
+    }
+
+    /// Shows `path`: a folder, or a file in its folder, selected.
+    fn go(&mut self, path: &Path) {
+        let path = if path.is_relative() {
+            self.folder.join(path)
+        } else {
+            path.to_path_buf()
+        };
+        let (folder, file) = if path.is_dir() {
+            (path.clone(), None)
+        } else {
+            match path.parent() {
+                Some(parent) if parent.is_dir() => (parent.to_path_buf(), Some(path.clone())),
+                _ => (path.clone(), None),
+            }
+        };
+        if !self.folder.as_os_str().is_empty() && self.folder != folder {
+            self.back.push(self.folder.clone());
+            self.forward.clear();
+        }
+        self.show_folder(folder);
+        if let Some(file) = file {
+            self.hidden |= file
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with('.'));
+            let index = self.shown().iter().position(|entry| entry.path == file);
+            if let Some(index) = index {
+                self.select(index);
+            }
+        }
+    }
+
+    fn show_folder(&mut self, folder: PathBuf) {
+        self.search = None;
+        self.selected = None;
+        self.preview = None;
+        match listing::list(&folder) {
+            Ok(entries) => {
+                self.entries = entries;
+                self.problem = None;
+            }
+            Err(problem) => {
+                self.entries.clear();
+                self.problem = Some(problem);
+            }
+        }
+        self.typed_path = folder.display().to_string();
+        self.folder = folder;
+    }
+
+    fn select(&mut self, index: usize) {
+        let entry = self.shown().get(index).map(|entry| (*entry).clone());
+        self.selected = entry.as_ref().map(|_| index);
+        self.preview = entry
+            .filter(|entry| !entry.folder)
+            .and_then(|entry| listing::preview(&entry.path, 40));
+    }
+
+    fn open(&mut self, index: usize) {
+        let Some(entry) = self.shown().get(index).map(|entry| (*entry).clone()) else {
+            return;
+        };
+        if entry.folder {
+            self.go(&entry.path);
+        } else if self.search.is_some() {
+            // A file found: shown in its folder.
+            self.go(&entry.path);
+        } else {
+            self.select(index);
+        }
+    }
+
+    fn search_for(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            self.search = None;
+            return;
+        }
+        let (results, more) = listing::search(&self.folder, text, self.hidden);
+        self.query = text.to_string();
+        self.search = Some(Search {
+            text: text.to_string(),
+            results,
+            more,
+        });
+        self.selected = None;
+        self.preview = None;
+    }
+}
+
+impl App for Files {
+    type Message = Message;
+
+    fn title(&self) -> String {
+        match &self.search {
+            Some(search) => format!("“{}” in {}", search.text, folder_name(&self.folder)),
+            None => folder_name(&self.folder),
+        }
+    }
+
+    fn size(&self) -> (u32, u32) {
+        (920, 580)
+    }
+
+    fn update(&mut self, message: Message) {
+        match message {
+            Message::Go(path) => self.go(&path),
+            Message::Select(index) => {
+                if self.selected == Some(index) {
+                    self.open(index);
+                } else {
+                    let folder = self.shown().get(index).is_some_and(|entry| entry.folder);
+                    if folder && self.search.is_none() {
+                        self.open(index);
+                    } else {
+                        self.select(index);
+                    }
+                }
+            }
+            Message::Back => {
+                if let Some(folder) = self.back.pop() {
+                    self.forward.push(self.folder.clone());
+                    self.show_folder(folder);
+                }
+            }
+            Message::Forward => {
+                if let Some(folder) = self.forward.pop() {
+                    self.back.push(self.folder.clone());
+                    self.show_folder(folder);
+                }
+            }
+            Message::Up => {
+                if self.search.is_some() {
+                    self.search = None;
+                } else if let Some(parent) = self.folder.parent().map(Path::to_path_buf) {
+                    let from = self.folder.clone();
+                    self.go(&parent);
+                    // The folder we came from stays selected.
+                    if let Some(index) = self.shown().iter().position(|e| e.path == from) {
+                        self.select(index);
+                    }
+                }
+            }
+            Message::EditPath(text) => self.typed_path = text,
+            Message::GoToTyped => {
+                let typed = PathBuf::from(self.typed_path.trim());
+                self.go(&typed);
+            }
+            Message::EditQuery(text) => {
+                if text.is_empty() {
+                    self.search = None;
+                }
+                self.query = text;
+            }
+            Message::Search => {
+                let text = self.query.clone();
+                self.search_for(&text);
+            }
+            Message::EndSearch => {
+                self.search = None;
+                self.query.clear();
+                self.selected = None;
+                self.preview = None;
+            }
+            Message::ToggleHidden => {
+                self.hidden = !self.hidden;
+                self.selected = None;
+                self.preview = None;
+            }
+            Message::Move(step) => {
+                let count = self.shown().len();
+                if count == 0 {
+                    return;
+                }
+                let next = match self.selected {
+                    Some(index) => (index as i64 + step as i64).clamp(0, count as i64 - 1),
+                    None if step > 0 => 0,
+                    None => count as i64 - 1,
+                };
+                self.select(next as usize);
+            }
+            Message::OpenSelected => {
+                if let Some(index) = self.selected {
+                    self.open(index);
+                }
+            }
+        }
+    }
+
+    fn view(&self) -> Element<Message> {
+        let body = row(
+            0.0,
+            vec![
+                self.sidebar(),
+                self.list().grow(1.0),
+                if self.selected.is_some() {
+                    self.details()
+                } else {
+                    spacer::<Message>().width(0.0)
+                },
+            ],
+        )
+        .cross(Cross::Stretch)
+        .el()
+        .grow(1.0);
+        on_keys(
+            column(
+                0.0,
+                vec![title_bar(self.title()), self.toolbar(), body, self.status()],
+            )
+            .el(),
+            |event| match event {
+                Event::Key(Key::Down) => Some(Message::Move(1)),
+                Event::Key(Key::Up) => Some(Message::Move(-1)),
+                Event::Key(Key::Enter) => Some(Message::OpenSelected),
+                Event::Key(Key::Backspace) => Some(Message::Up),
+                Event::Key(Key::Escape) => Some(Message::EndSearch),
+                Event::Chord {
+                    modifiers,
+                    character,
+                } if modifiers.alt && matches!(character, 'h' | 'H') => Some(Message::ToggleHidden),
+                _ => None,
+            },
+        )
+    }
+}
+
+fn folder_name(folder: &Path) -> String {
+    folder.file_name().map_or_else(
+        || folder.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+impl Files {
+    fn toolbar(&self) -> Element<Message> {
+        let tool = |text: &str, message: Option<Message>| {
+            button(text, message).kind(ButtonKind::Subtle).el()
+        };
+        row(
+            SPACE_2,
+            vec![
+                tool("←", (!self.back.is_empty()).then_some(Message::Back)),
+                tool("→", (!self.forward.is_empty()).then_some(Message::Forward)),
+                tool(
+                    "↑",
+                    (self.folder.parent().is_some() || self.search.is_some())
+                        .then_some(Message::Up),
+                ),
+                text_input(self.typed_path.clone(), "Path", Message::EditPath)
+                    .on_submit(Message::GoToTyped)
+                    .el()
+                    .grow(1.0),
+                text_input(self.query.clone(), "Search names…", Message::EditQuery)
+                    .on_submit(Message::Search)
+                    .el()
+                    .width(220.0),
+                button(
+                    if self.hidden {
+                        "Hide hidden"
+                    } else {
+                        "Show hidden"
+                    },
+                    Some(Message::ToggleHidden),
+                )
+                .kind(ButtonKind::Subtle)
+                .el(),
+            ],
+        )
+        .el()
+        .padding_xy(SPACE_3, SPACE_2)
+    }
+
+    fn sidebar(&self) -> Element<Message> {
+        let mut items = vec![
+            text_styled("Places", TextStyle::sans(LABEL).semibold(), TEXT_MUTED)
+                .padding_xy(SPACE_2, SPACE_1),
+        ];
+        for (name, path) in places() {
+            let here = self.search.is_none() && self.folder == path;
+            items.push(
+                pressable(
+                    row(
+                        SPACE_2,
+                        vec![
+                            icon(true, false),
+                            text_styled(name, TextStyle::sans(BODY), TEXT),
+                        ],
+                    )
+                    .el()
+                    .padding_xy(SPACE_2, 6.0),
+                    Some(Message::Go(path)),
+                )
+                .selected(here)
+                .el(),
+            );
+        }
+        // Down to the bottom, so its background does.
+        items.push(spacer());
+        column(2.0, items)
+            .el()
+            .padding(SPACE_2)
+            .width(180.0)
+            .background(SURFACE)
+            .el()
+    }
+
+    fn list(&self) -> Element<Message> {
+        let shown = self.shown();
+        let header = row(
+            SPACE_3,
+            vec![
+                text_styled("Name", TextStyle::sans(LABEL).semibold(), TEXT_MUTED).grow(1.0),
+                text_styled("Size", TextStyle::sans(LABEL).semibold(), TEXT_MUTED)
+                    .align_x(1.0)
+                    .width(80.0),
+                text_styled("Modified", TextStyle::sans(LABEL).semibold(), TEXT_MUTED).width(140.0),
+            ],
+        )
+        .el()
+        .padding_xy(SPACE_4, SPACE_2);
+        let mut rows: Vec<Element<Message>> = Vec::new();
+        if let Some(problem) = &self.problem {
+            rows.push(
+                text_styled(
+                    format!("Cannot open this folder: {problem}"),
+                    TextStyle::sans(BODY),
+                    RED[4],
+                )
+                .padding(SPACE_4),
+            );
+        } else if shown.is_empty() {
+            let text = match &self.search {
+                Some(search) => format!("Nothing here is called “{}”.", search.text),
+                None => "This folder is empty.".to_string(),
+            };
+            rows.push(text_styled(text, TextStyle::sans(BODY), TEXT_MUTED).padding(SPACE_4));
+        }
+        let searching = self.search.is_some();
+        for (index, entry) in shown.iter().enumerate() {
+            // Search results show where they are.
+            let name = if searching {
+                let place = entry
+                    .path
+                    .parent()
+                    .and_then(|p| p.strip_prefix(&self.folder).ok())
+                    .map(|p| p.display().to_string())
+                    .filter(|p| !p.is_empty());
+                match place {
+                    Some(place) => format!("{}  ·  {place}", entry.name),
+                    None => entry.name.clone(),
+                }
+            } else {
+                entry.name.clone()
+            };
+            let muted = if entry.hidden() { TEXT_MUTED } else { TEXT };
+            rows.push(
+                pressable(
+                    row(
+                        SPACE_3,
+                        vec![
+                            icon(entry.folder, entry.mode & 0o111 != 0),
+                            text_styled(name, TextStyle::sans(BODY), muted).grow(1.0),
+                            text_styled(
+                                if entry.folder {
+                                    String::new()
+                                } else {
+                                    listing::size_text(entry.size)
+                                },
+                                TextStyle::sans(BODY),
+                                TEXT_MUTED,
+                            )
+                            .align_x(1.0)
+                            .width(80.0),
+                            text_styled(
+                                entry.modified.map(listing::time_text).unwrap_or_default(),
+                                TextStyle::sans(BODY),
+                                TEXT_MUTED,
+                            )
+                            .width(140.0),
+                        ],
+                    )
+                    .el()
+                    .padding_xy(SPACE_2, 6.0),
+                    Some(Message::Select(index)),
+                )
+                .selected(self.selected == Some(index))
+                .el(),
+            );
+        }
+        column(
+            0.0,
+            vec![
+                header,
+                scroll(column(1.0, rows).el().padding_xy(SPACE_2, 0.0))
+                    .el()
+                    .grow(1.0),
+            ],
+        )
+        .el()
+    }
+
+    fn details(&self) -> Element<Message> {
+        let shown = self.shown();
+        let Some(entry) = self.selected.and_then(|index| shown.get(index)) else {
+            return spacer();
+        };
+        let fact = |label: &str, value: String| {
+            row(
+                SPACE_2,
+                vec![
+                    text_styled(label, TextStyle::sans(LABEL), TEXT_MUTED).width(72.0),
+                    text_styled(value, TextStyle::sans(LABEL), TEXT).grow(1.0),
+                ],
+            )
+            .el()
+        };
+        let mut parts = vec![
+            text_line(entry.name.clone(), TextStyle::sans(TITLE).semibold(), TEXT),
+            fact("Kind", entry.kind().into()),
+        ];
+        if !entry.folder {
+            parts.push(fact(
+                "Size",
+                format!("{} ({} bytes)", listing::size_text(entry.size), entry.size),
+            ));
+        }
+        if let Some(modified) = entry.modified {
+            parts.push(fact("Modified", listing::time_text(modified)));
+        }
+        parts.push(fact("Access", listing::mode_text(entry.mode)));
+        parts.push(fact("Where", entry.path.display().to_string()));
+        if entry.folder {
+            parts.push(
+                button("Open", Some(Message::Go(entry.path.clone())))
+                    .kind(ButtonKind::Primary)
+                    .el(),
+            );
+        }
+        if let Some(preview) = &self.preview {
+            parts.push(
+                text_styled(preview.clone(), TextStyle::mono(LABEL), TEXT)
+                    .padding(SPACE_2)
+                    .background(BACKGROUND)
+                    .radius(RADIUS_SMALL)
+                    .border(BORDER)
+                    .el(),
+            );
+        }
+        scroll(column(SPACE_2, parts).el().padding(SPACE_4))
+            .el()
+            .width(280.0)
+            .background(SURFACE)
+            .el()
+    }
+
+    fn status(&self) -> Element<Message> {
+        let count = self.shown().len();
+        let text = match &self.search {
+            Some(search) if search.more => {
+                format!("The first {count} found; there are more. Escape ends the search.")
+            }
+            Some(_) => format!("{count} found. Escape ends the search."),
+            None => {
+                let hidden = self.entries.iter().filter(|e| e.hidden()).count();
+                if self.hidden || hidden == 0 {
+                    format!("{count} items")
+                } else {
+                    format!("{count} items, {hidden} hidden")
+                }
+            }
+        };
+        text_styled(text, TextStyle::sans(LABEL), TEXT_MUTED).padding_xy(SPACE_4, SPACE_2)
+    }
+}
+
+/// A folder (amber) or a file (an outline; green if it is a program).
+fn icon<M: 'static>(folder: bool, program: bool) -> Element<M> {
+    Element::new(Icon {
+        folder,
+        program,
+        rect: Rect::ZERO,
+    })
+}
+
+struct Icon {
+    folder: bool,
+    program: bool,
+    rect: Rect,
+}
+
+const ICON: f64 = 18.0;
+
+impl<M: 'static> Widget<M> for Icon {
+    fn layout(&mut self, _cx: &mut Context<M>, _path: &ui::Path, _max: Size) -> Size {
+        self.rect = Rect::new(0.0, 0.0, ICON, ICON);
+        Size::new(ICON, ICON)
+    }
+
+    fn place(&mut self, origin: Point) {
+        self.rect = Rect::from_origin_size(origin, self.rect.size());
+    }
+
+    fn paint(&mut self, canvas: &mut Canvas, _cx: &mut Context<M>, _path: &ui::Path) {
+        let r = self.rect;
+        if self.folder {
+            // A tab on top, the body below.
+            canvas.fill_rounded(
+                Rect::new(r.x0 + 1.0, r.y0 + 3.0, r.x0 + 9.0, r.y0 + 7.0),
+                1.5,
+                AMBER[5],
+            );
+            canvas.fill_rounded(
+                Rect::new(r.x0 + 1.0, r.y0 + 5.0, r.x1 - 1.0, r.y1 - 2.0),
+                2.0,
+                AMBER[4],
+            );
+        } else {
+            let page = Rect::new(r.x0 + 3.0, r.y0 + 1.0, r.x1 - 3.0, r.y1 - 1.0);
+            let color = if self.program { GREEN[4] } else { TEXT_MUTED };
+            canvas.stroke_rounded(page, 2.0, 1.5, color);
+            for line in 0..3 {
+                let y = page.y0 + 5.0 + line as f64 * 3.5;
+                canvas.fill_rect(Rect::new(page.x0 + 3.0, y, page.x1 - 3.0, y + 1.0), color);
+            }
+        }
+    }
+}
+
+fn main() {
+    let cli = cli::Cli::parse();
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+    let start = PathBuf::from(cli.path.unwrap_or(home));
+    let mut app = Files::new(&start);
+    if let Some(text) = cli.search {
+        app.search_for(&text);
+    }
+    if let Err(error) = ui::wayland::run(app) {
+        eprintln!("files: {error:?}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browsing_and_drawing() {
+        let root = std::env::temp_dir().join(format!("files-ui-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Documents")).unwrap();
+        std::fs::write(
+            root.join("Documents/plan.txt"),
+            "Milestone 9\n- terminal\n- files\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("notes.md"), "# Notes\n").unwrap();
+        std::fs::write(root.join(".secret"), "x").unwrap();
+        // Started on a file: its folder, the file selected and previewed.
+        let mut app = Files::new(&root.join("Documents/plan.txt"));
+        assert_eq!(app.folder, root.join("Documents"));
+        assert_eq!(app.selected, Some(0));
+        assert!(app.preview.as_deref().unwrap().starts_with("Milestone 9"));
+        app.update(Message::Up);
+        assert_eq!(app.folder, root);
+        assert_eq!(app.shown().len(), 2, "the hidden file is not shown");
+        app.update(Message::Back);
+        assert_eq!(app.folder, root.join("Documents"));
+        app.update(Message::Forward);
+        app.search_for("PLAN");
+        assert_eq!(app.shown().len(), 1);
+        app.update(Message::Select(0));
+        let (width, height) = app.size();
+        let mut fonts = Fonts::new();
+        let mut state = State::default();
+        let pixels = render(
+            &app,
+            Size::new(width as f64, height as f64),
+            &mut fonts,
+            &mut state,
+        );
+        if let Ok(path) = std::env::var("UI_PNG") {
+            let file = std::fs::File::create(path).unwrap();
+            let mut encoder = png::Encoder::new(file, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&pixels)
+                .unwrap();
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+        // The folder icon is amber.
+        let amber = pixels
+            .chunks(4)
+            .filter(|p| p[..3] == [0xfb, 0xbf, 0x24])
+            .count();
+        assert!(amber > 20, "{amber} amber pixels");
+    }
+}
