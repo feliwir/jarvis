@@ -81,6 +81,14 @@ shell prompt. There is no AI code yet.
 - **Drivers in userspace.** A driver gets a device's registers as a memory
   object and the physical addresses of its own memory for DMA, both
   through a device authority that only init holds and hands on.
+- **Code is a permission.** Only a process given the code permission at
+  creation can map memory executable or make it so (`PROTECT`); it gets
+  it only from a process that has it. Init has it and hands it to the
+  process manager, which gives it on to Unix programs unless told not to
+  (`NO_CODE`). A page is never writable and executable at once, and a
+  memory object never writable through one mapping while executable
+  through another. Making written memory executable (a dynamic linker or
+  a compiler at run time) is audited. `mmap` and `mprotect` map to this.
 - **Confined file system views.** An open directory reaches only what is
   below it, so a process given a directory cannot name anything outside it.
   The C library resolves `..` itself before asking.
@@ -89,7 +97,10 @@ shell prompt. There is no AI code yet.
   capabilities, processes are started through the process manager, memory
   comes from memory objects. It keeps Redox's C ABI, so Rust's prebuilt
   `std` for `x86_64-unknown-redox` links against it as it is, and Rust
-  programs build for Jarvis with stable Rust. There is no real `fork`; it
+  programs build for Jarvis with stable Rust. Programs link statically or
+  dynamically: relibc's `libc.so` is also the dynamic linker
+  (`/lib/ld64.so.1`), as upstream builds it, so a process has one copy of
+  the C library. There is no real `fork`; it
   works for the pattern programs use it for, fork then exec, by running the
   child's branch in the parent until the exec. Linux binaries are not
   supported.
@@ -169,8 +180,8 @@ programs on top.
 | `tools/cook` | Builds packages from recipes and images from packages (see below) |
 | `tools/run-x86.sh` | Has cook build the image, then boots it with the kernel in QEMU via Limine and UEFI |
 | `tools/build-relibc.sh` | Fetches relibc at a pinned commit and builds it for Jarvis, with its C headers (needs `cbindgen`) |
-| `tools/jarvis-ld.sh` | Links a program against relibc for Jarvis |
-| `tools/jarvis-cc.sh` | A C compiler for Jarvis (clang with relibc's headers, linking statically): cook's C templates use it, and it works as `CC` for any C program (`--host=x86_64-unknown-redox`) |
+| `tools/jarvis-ld.sh` | Links a Rust program against relibc for Jarvis: statically, or dynamically when rustc asks for a PIE |
+| `tools/jarvis-cc.sh` | A C compiler for Jarvis (clang with relibc's headers, position-independent code; linking statically, dynamically with `JARVIS_LINK=dynamic`, or a library with `-shared`): cook's C templates use it, and it works as `CC` for any C program (`--host=x86_64-unknown-redox`) |
 | `tools/test-tls` | The host side of the TLS check: a test-only certificate and a server QEMU starts per connection |
 | `tools/fetch-model.sh` | Downloads the pinned language models into `disk/models`: Qwen3-4B-Instruct-2507 and Qwen2.5-1.5B-Instruct for the assistant, SmolLM2-135M for quick tests |
 
@@ -229,10 +240,28 @@ seconds, their dependencies (candle, vello, ...) fully optimised.
 `JARVIS_DIST=1` builds them with the release profile, link-time
 optimised for distribution (smaller, minutes to build).
 
-Everything links statically for now. The format already separates what
-dynamic linking needs (`linking = "dynamic"`, the versioned `lib*.so.N`
-in a package's runtime part, the rest in its dev part), so shared
-libraries come with Jarvis's dynamic loader without a new format.
+Programs link statically unless their recipe says `linking = "dynamic"`:
+then C programs link against `libc.so` (cook passes `JARVIS_LINK` to the
+compiler), Rust programs are built without `crt-static` in a target
+directory of their own, and CMake builds may make shared libraries
+(cook's toolchain file describes Jarvis to CMake as a Unix with ELF
+shared libraries; libraries stay static unless a recipe asks). A
+program linked dynamically needs the `relibc` package, which puts
+`libc.so` into `/lib`. A package's runtime part has its shared
+libraries and plugins; the `lib*.so` link a linker looks for goes into
+the dev part.
+
+How a program linked dynamically starts: the process manager reads the
+program, sees its interpreter (`PT_INTERP`), opens it below the
+program's root directory, and the loader places the program at
+`0x1000_0000_0000` and the interpreter at `0x1800_0000_0000`, with a Unix
+start stack (the program's path, the auxiliary vector). The dynamic
+linker gets the program's root as the second start capability and
+loads libraries from `/lib` (or a library's `RUNPATH`) below it; `dlopen`
+works the same way. The kernel loads only init, which stays linked
+statically. The boot checks run a C program (`dynamic-check`: its
+library, constructors, thread-locals in threads, a plugin loaded with
+`dlopen`) and a Rust one (`dynamic-rust`) linked so.
 
 ## Vulkan on the host's GPU
 
@@ -240,12 +269,13 @@ With `JARVIS_GPU=venus`, programs on Jarvis have a Vulkan driver: Mesa's
 Venus (`recipes/mesa`), which encodes a program's Vulkan commands for the
 host's renderer to run on the host's GPU.
 
-- **The driver** is `libvulkan.a` (with Vulkan's headers and a
-  `vulkan.pc`). Programs link statically, so it takes the Vulkan
-  loader's place: a program calls `vkGetInstanceProcAddr` and gets the
-  driver's functions. Only this driver of Mesa is built, with Jarvis's
-  patch: Jarvis as a system Mesa knows, the driver as a static library,
-  and a renderer backend (`vn_renderer_jarvis.c`) that talks to the
+- **The loader** is Khronos's (`recipes/vulkan-loader`,
+  `libvulkan.so.1`): programs link against it, or load it at run time as
+  wgpu does. It finds drivers through their manifests in
+  `/share/vulkan/icd.d` and loads them with `dlopen`.
+- **The driver** is `libvulkan_virtio.so`. Only this driver of Mesa is
+  built, with Jarvis's patch: Jarvis as a system Mesa knows, and a
+  renderer backend (`vn_renderer_jarvis.c`) that talks to the
   screen's driver instead of Linux's DRM. Building it needs `meson`,
   `ninja` and Python's `mako`, `yaml` and `packaging` modules on the host
   (missing modules are installed into the build directory with pip).
@@ -259,7 +289,8 @@ host's renderer to run on the host's GPU.
 - **`vulkan-check`** (in the default image) has the host's GPU fill a
   buffer and reads it back; a boot with `JARVIS_GPU=venus` runs it as a
   check. `VULKAN_CHECK_DEBUG=1 vulkan-check` prints each step and the
-  driver's log.
+  driver's log. **`vulkan-rust`** loads the loader from Rust
+  (`ash::Entry::load`) and names the GPUs.
 
 Not there yet: presenting to the screen (no window system integration:
 a program renders into memory it reads back), sharing the host's memory
@@ -391,7 +422,7 @@ capabilities it needs, and verifies the outcome:
   pixels in a memory file) and writes its screen out: the window and the
   top bar must be on it, and its frames must have gone to the screen
   through the driver. With `JARVIS_GPU=venus`, `vulkan-check` has the
-  host's GPU fill a buffer through Vulkan. `hello` checks poll and epoll, memory files and
+  host's GPU fill a buffer through Vulkan, and `vulkan-rust` finds it. `hello` checks poll and epoll, memory files and
   Unix sockets with a descriptor passed between two processes.
 - **Network.** The network server gets an address from QEMU by DHCP.
   **hello** connects over TCP to an echo service QEMU provides from the
@@ -469,8 +500,14 @@ editing itself is tested on the host.
   files at once block in the first read instead.
 - Each process gets a fixed 64 MiB budget from the process manager, and
   every exec reads the whole program file into memory first.
-- No C headers yet: C programs cannot be compiled for Jarvis until relibc's
-  headers are generated (they need `cbindgen`).
+- Shared libraries are not shared between processes: each process has
+  its own copy of every library it loads, read from its file. The
+  dynamic linker sees no environment (`LD_LIBRARY_PATH`, `LD_DEBUG`):
+  the process manager hands it over only once the program runs, so
+  constructors of libraries do not see it either. `dlclose` keeps a
+  library loaded, as musl does. Programs started by native processes
+  need their path passed along (`Manager::spawn_at`) to link
+  dynamically.
 - The assistant's answers are only as good as the model. Qwen3-4B
   answers from the facts it is given; it still decodes greedily, without a
   penalty for repeating itself.
@@ -500,12 +537,12 @@ editing itself is tested on the host.
 | 2 | Tasks and IPC: userspace, scheduler, syscalls, capability transfer (done) |
 | 3 | Kernel for real userspace: system-wide revocation, call/reply IPC, memory objects, threads, floating-point state, interrupts to userspace, spawn (done) |
 | 4 | Core servers: init, syscall entry, information page, notifications, shared-memory queues and pipes, file system, terminal, programs from files (done) |
-| 5 | POSIX layer: data in messages, files as capabilities, pipe server, process manager, relibc port, Rust `std` programs, a shell, a first subset of uutils coreutils (done) |
+| 5 | POSIX layer: data in messages, files as capabilities, pipe server, process manager, relibc port, Rust `std` programs, a shell, a first subset of uutils coreutils, dynamic linking and executable memory as a permission (done) |
 | 6 | Devices, storage and local inference: PCI, DMA, AVX, virtio block, ext2 and mount points, candle running a quantised model (done) |
 | 7 | AI daemon with a text frontend: local model, conversations, skills as services with tool calls, Unix users and login (done so far); next: approvals for skills that act, long-term memory |
 | 7b | Networking: virtio network, TCP/IP with DHCP, TCP and UDP sockets, TLS with rustls (done so far); next: remote model providers, a WebAssembly runtime with WASI |
 | 8 | Just-in-time apps: generate, review, approve, launch |
-| 9 | Graphics: framebuffer, input, Unix sockets and memory files, a Wayland compositor, a UI toolkit, the assistant in a window, a terminal on pseudo-terminals, the screen through virtio-gpu (2D), Vulkan on the host's GPU through virtio-gpu (Mesa's Venus driver) (done so far); next: a login screen, PS/2, drawing on the GPU (wgpu, vello's GPU renderer) |
+| 9 | Graphics: framebuffer, input, Unix sockets and memory files, a Wayland compositor, a UI toolkit, the assistant in a window, a terminal on pseudo-terminals, the screen through virtio-gpu (2D), Vulkan on the host's GPU through virtio-gpu (the Khronos loader and Mesa's Venus driver) (done so far); next: a login screen, PS/2, drawing on the GPU (wgpu, vello's GPU renderer) |
 | 10 | aarch64 and riscv64, real hardware |
 
 Virtio block is in milestone 6, next to virtio networking, since both need
