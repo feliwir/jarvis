@@ -105,6 +105,9 @@ pub struct MapFlags {
     pub device: bool,
     /// With `device`: write-combining rather than uncached (framebuffers).
     pub write_combining: bool,
+    /// With `device`: cached like memory. For a device's window onto
+    /// memory of the host (what a GPU maps for the guest), not registers.
+    pub cached: bool,
 }
 
 impl MapFlags {
@@ -114,6 +117,7 @@ impl MapFlags {
         user: false,
         device: false,
         write_combining: false,
+        cached: false,
     };
 }
 

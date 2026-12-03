@@ -1016,6 +1016,7 @@ impl System {
         let flags = arch::MapFlags {
             device,
             write_combining: flags.write_combining && device,
+            cached: flags.cached && device,
             ..flags
         };
         let pages = frames.len() as u64;

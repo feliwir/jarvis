@@ -284,6 +284,11 @@ pub const MAP_EXECUTE: u64 = 2;
 /// writes are gathered into bursts. For framebuffers; not for registers,
 /// whose writes must arrive one by one and in order.
 pub const MAP_WRITE_COMBINE: u64 = 4;
+/// For device memory only: cached like ordinary memory instead of
+/// uncached. For a device's window onto memory of the host (what a GPU
+/// maps for the guest); never for registers. Not with
+/// [`MAP_WRITE_COMBINE`].
+pub const MAP_CACHED: u64 = 8;
 /// [`WAIT`] result: the process exited by itself.
 pub const EXITED: u64 = 0;
 /// [`WAIT`] result: the kernel stopped the process.

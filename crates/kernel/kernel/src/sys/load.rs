@@ -75,6 +75,7 @@ impl System {
                 user: true,
                 device: false,
                 write_combining: false,
+                cached: false,
             };
             self.map(pid, page, boot::TABLE_ADDRESS, flags, None)
                 .inspect_err(|_| self.collect(page))?;
@@ -105,6 +106,7 @@ impl System {
             user: true,
             device: false,
             write_combining: false,
+            cached: false,
         };
         // The process pays for its page tables, the first of them here:
         // the root, and those for the information page.
@@ -201,6 +203,7 @@ impl System {
             user: true,
             device: false,
             write_combining: false,
+            cached: false,
         };
         self.map(pid, stack, STACK_BOTTOM, flags, None)
             .inspect_err(|_| self.collect(stack))?;
@@ -245,6 +248,7 @@ impl System {
             user: true,
             device: false,
             write_combining: false,
+            cached: false,
         };
         self.map(pid, object, first, flags, None)
             .inspect_err(|_| self.collect(object))

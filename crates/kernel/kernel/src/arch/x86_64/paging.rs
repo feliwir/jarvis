@@ -277,7 +277,9 @@ impl AddressSpace {
             if flags.user {
                 bits |= USER;
             }
-            if flags.device && flags.write_combining {
+            if flags.device && flags.cached {
+                bits |= DEVICE;
+            } else if flags.device && flags.write_combining {
                 bits |= DEVICE | PAT_4;
             } else if flags.device {
                 bits |= DEVICE | NO_CACHE | WRITE_THROUGH;

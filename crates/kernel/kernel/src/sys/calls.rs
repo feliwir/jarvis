@@ -509,8 +509,12 @@ impl System {
     ) -> Result<(jarvis_abi::Capability, MapFlags), SysError> {
         let writable = flags & sc::MAP_WRITE != 0;
         let executable = flags & sc::MAP_EXECUTE != 0;
-        let known = sc::MAP_WRITE | sc::MAP_EXECUTE | sc::MAP_WRITE_COMBINE;
-        if flags & !known != 0 || (writable && executable) {
+        let known = sc::MAP_WRITE | sc::MAP_EXECUTE | sc::MAP_WRITE_COMBINE | sc::MAP_CACHED;
+        let caching = flags & (sc::MAP_WRITE_COMBINE | sc::MAP_CACHED);
+        if flags & !known != 0
+            || (writable && executable)
+            || caching == sc::MAP_WRITE_COMBINE | sc::MAP_CACHED
+        {
             return Err(SysError::InvalidArgument);
         }
         let rights = if writable {
@@ -526,6 +530,7 @@ impl System {
             device: false,
             // Only counts for device memory (see `System::map`).
             write_combining: flags & sc::MAP_WRITE_COMBINE != 0,
+            cached: flags & sc::MAP_CACHED != 0,
         };
         Ok((cap, flags))
     }
