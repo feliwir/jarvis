@@ -43,6 +43,8 @@ const NO_PARENT: Pid = 0;
 const MESSAGE_BUFFER: u64 = 0x0000_0020_0000_0000;
 /// Where program images are mapped while being read.
 const SCRATCH: u64 = 0x0000_0040_0000_0000;
+/// Longest program path passed on to a dynamically linked program.
+const PATH_MAX: usize = 1024;
 /// Frames each process gets.
 const CHILD_BUDGET: u64 = 16384;
 /// Most pages one `GROW` gives (1 GiB), and in all to one process: 12
@@ -261,7 +263,9 @@ impl Manager {
                 let program = request.cap.ok_or(Error::BadRequest)?;
                 let budget = if b == 0 { CHILD_BUDGET } else { b };
                 let code = a & proto::NO_CODE == 0;
-                self.start(buffer, pid, program, a & proto::REPLACE != 0, code, budget)
+                let path = buffer.data()[..request.length.min(PATH_MAX)].to_vec();
+                let flags = (a & proto::REPLACE != 0, code);
+                self.start(buffer, pid, program, &path, flags, budget)
             }
             proto::SPAWN_EXITED => {
                 let pid = self.next_pid;
@@ -381,8 +385,8 @@ impl Manager {
         buffer: &mut MessageBuffer,
         parent: Pid,
         program: CapId,
-        replace: bool,
-        code: bool,
+        path: &[u8],
+        (replace, code): (bool, bool),
         budget: u64,
     ) -> Outcome {
         // Only what the parent may itself.
@@ -413,6 +417,14 @@ impl Manager {
             return Err(Error::NoSpace);
         };
         let caps = [Some((manager, Rights::SEND)), None];
+        // A dynamically linked program's interpreter is found below the
+        // root it will have.
+        let root = startup
+            .files
+            .iter()
+            .find(|(slot, _, _)| *slot == proto::SLOT_ROOT)
+            .and_then(|(_, _, cap)| *cap)
+            .map(File::from_cap);
         let started = jarvis_user::file::spawn_file(
             buffer,
             File::from_cap(program),
@@ -421,6 +433,8 @@ impl Manager {
             pid | proto::STARTED,
             caps,
             code,
+            root,
+            path,
         );
         let _ = cap_delete(program);
         // The child holds its own copy now; this one would keep the badge

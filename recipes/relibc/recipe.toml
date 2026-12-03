@@ -1,0 +1,23 @@
+# relibc: the C library, as programs linked dynamically load it. It is
+# also their dynamic linker (/lib/ld64.so.1), as upstream builds it.
+#
+# Cook builds relibc itself before any recipe (tools/build-relibc.sh):
+# programs linked statically take it from there, and so does this
+# package.
+[package]
+version = "0.0.1"
+description = "The C library, shared, and the dynamic linker"
+license = "MIT"
+dependencies = []
+
+[source]
+# Jarvis's port: built from this repository.
+path = "ports/relibc"
+
+[build]
+template = "script"
+script = """
+install -D -m 755 "$ROOT/target/sysroot/lib/libc.so" "$STAGE/lib/libc.so"
+ln -s libc.so "$STAGE/lib/libc.so.6"
+ln -s libc.so "$STAGE/lib/ld64.so.1"
+"""

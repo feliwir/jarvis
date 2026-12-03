@@ -364,6 +364,14 @@ impl File {
 /// object mapped at `scratch` (which must be free for the file's size),
 /// handed to the kernel, and released again; the new process runs from
 /// its own copy. Arguments are as for [`crate::spawn_with_code`].
+///
+/// A dynamically linked program's interpreter is opened below `root`,
+/// the root directory the program will have, and loaded with it; the
+/// interpreter then gets a copy of `root` as the second capability (the
+/// first is `caps[0]`; `caps[1]` must be empty), to find libraries with,
+/// and `path`, the program's absolute path, as its first argument, to read
+/// the program from.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_file(
     buffer: &mut MessageBuffer,
     file: File,
@@ -372,14 +380,56 @@ pub fn spawn_file(
     arg: u64,
     caps: [Option<(CapId, Rights)>; 2],
     code: bool,
+    root: Option<File>,
+    path: &[u8],
 ) -> Result<CapId, Error> {
+    let (memory, size) = read_image(buffer, file, scratch)?;
+    let started = (|| {
+        let mut interpreter = [0u8; 256];
+        let length = crate::interpreter(memory, size, &mut interpreter)?;
+        if length == 0 {
+            return Ok(crate::spawn_with_code(
+                memory, size, budget, arg, caps, code,
+            )?);
+        }
+        let (Some(root), None) = (root, caps[1]) else {
+            return Err(Error::File(FileError::BadRequest));
+        };
+        // The path is absolute; `root` is where it starts.
+        let interpreter = core::str::from_utf8(&interpreter[..length])
+            .map_err(|_| Error::File(FileError::BadRequest))?;
+        let linker = root.open(buffer, interpreter.trim_start_matches('/'), READ_ACCESS, 0)?;
+        let image = read_image(buffer, linker, scratch);
+        linker.close();
+        let (linker_memory, linker_size) = image?;
+        let caps = [caps[0], Some((root.cap(), Rights::SEND | Rights::GRANT))];
+        let started = crate::spawn_linked(
+            memory,
+            size,
+            Some((linker_memory, linker_size)),
+            path,
+            budget,
+            arg,
+            caps,
+            code,
+        );
+        let _ = crate::cap_delete(linker_memory);
+        Ok(started?)
+    })();
+    let _ = crate::cap_delete(memory);
+    started
+}
+
+/// Reads all of `file` into a new memory object, through `scratch`.
+/// Returns the memory and the file's size.
+fn read_image(buffer: &mut MessageBuffer, file: File, scratch: u64) -> Result<(CapId, u64), Error> {
     let stat = file.stat(buffer)?;
     if stat.kind != Kind::File as u32 || stat.size == 0 {
         return Err(Error::File(FileError::BadRequest));
     }
     let size = stat.size;
     let memory = crate::memory_create(size.div_ceil(4096))?;
-    let loaded = (|| {
+    let read = (|| {
         crate::map(memory, scratch, MAP_WRITE)?;
         // SAFETY: the memory was just mapped here, writable, and holds at
         // least `size` bytes.
@@ -390,10 +440,13 @@ pub fn spawn_file(
         if read? != size as usize {
             return Err(Error::File(FileError::BadRequest));
         }
-        Ok(crate::spawn_with_code(
-            memory, size, budget, arg, caps, code,
-        )?)
+        Ok(())
     })();
-    let _ = crate::cap_delete(memory);
-    loaded
+    match read {
+        Ok(()) => Ok((memory, size)),
+        Err(error) => {
+            let _ = crate::cap_delete(memory);
+            Err(error)
+        }
+    }
 }

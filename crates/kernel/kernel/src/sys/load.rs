@@ -189,6 +189,10 @@ impl System {
     /// it. Returns the entry point.
     pub(super) fn load(&mut self, pid: Pid, image: &[u8]) -> Result<u64, SysError> {
         let elf = Elf::parse(image, arch::ELF_MACHINE).map_err(|_| SysError::InvalidArgument)?;
+        // Init is linked statically, at fixed addresses.
+        if elf.position_independent() || !matches!(elf.interpreter(), Ok(None)) {
+            return Err(SysError::InvalidArgument);
+        }
         for segment in elf.segments() {
             let segment = segment.map_err(|_| SysError::InvalidArgument)?;
             self.load_segment(pid, &segment)?;

@@ -1,0 +1,23 @@
+# dynamic-check: a C program linked dynamically, for the boot checks: its
+# library, constructors, thread-locals in threads, and a plugin loaded
+# with dlopen.
+[package]
+version = "0.0.1"
+description = "A dynamically linked test program for the boot checks"
+dependencies = ["relibc"]
+
+[source]
+# Jarvis's own: built from this repository.
+path = "apps/tests/dynamic-check"
+
+[build]
+template = "script"
+linking = "dynamic"
+script = """
+"$CC" -O2 -Wall -shared "$SOURCE/lib.c" -o libcheck.so
+"$CC" -O2 -Wall -shared "$SOURCE/plugin.c" -o libcheck-plugin.so
+"$CC" -O2 -Wall -I"$SOURCE" "$SOURCE/main.c" -o dynamic-check -L. -lcheck
+install -D -m 755 dynamic-check "$STAGE/bin/dynamic-check"
+install -D -m 755 libcheck.so "$STAGE/lib/libcheck.so"
+install -D -m 755 libcheck-plugin.so "$STAGE/lib/libcheck-plugin.so"
+"""

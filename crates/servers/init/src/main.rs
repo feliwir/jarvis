@@ -1966,6 +1966,8 @@ fn check_files(
                 role::QUICK,
                 [None, None],
                 false,
+                None,
+                &[],
             );
             file.close();
             started
@@ -2287,6 +2289,7 @@ fn check_processes(
     }
 
     check_shell(buffer, manager, root, pipes, terminal, checks);
+    check_dynamic(buffer, manager, root, pipes, checks);
     check_vulkan(buffer, manager, root, pipes, checks);
     // The model checks take many seconds; before a shell they are left
     // out (`cargo run-x86 -- checks` runs them).
@@ -2818,6 +2821,41 @@ fn index_manuals(
     checks.check(indexed, "index the manual pages");
 }
 
+/// A C program linked dynamically: the dynamic linker loads the C
+/// library and the program's library, runs their constructors, makes
+/// thread-locals for each thread, and loads a plugin with `dlopen`.
+fn check_dynamic(
+    buffer: &mut MessageBuffer,
+    manager: jarvis_user::process::Manager,
+    root: File,
+    pipes: File,
+    checks: &mut Checks,
+) {
+    let mut output = [0u8; 1024];
+    let (n, status) = run_program(
+        buffer,
+        manager,
+        root,
+        pipes,
+        &["dynamic-check"],
+        b"",
+        &mut output,
+    );
+    let printed = core::str::from_utf8(&output[..n]).unwrap_or("(not text)");
+    let passed =
+        status.is_ok_and(|status| status.how == jarvis_user::process::EXITED && status.value == 0);
+    if !passed {
+        let _ = println!(checks.console, "dynamic-check: {status:?}");
+        for line in printed.lines() {
+            let _ = println!(checks.console, "{line}");
+        }
+    }
+    checks.check(
+        passed && printed.ends_with("dynamic-check: ok\n"),
+        "a program linked dynamically loads its libraries and a plugin",
+    );
+}
+
 /// On a machine with the host's Vulkan (and an image with the test
 /// program): a program asks the GPU to fill a buffer through its Vulkan
 /// driver and finds it filled.
@@ -2883,9 +2921,12 @@ fn run_program(
         (SLOT_PIPES, pipes.cap()),
     ];
     let (files, count) = with_network(&files);
-    let started = manager.spawn(
+    let mut path = alloc_path::Long::new("/");
+    path.push(&bin_path(args[0]));
+    let started = manager.spawn_at(
         buffer,
         program,
+        &path,
         args,
         &["PATH=/bin", "HOME=/"],
         "/",

@@ -1,4 +1,5 @@
-//! ELF64 executable parsing: the format of a program.
+//! ELF64 executable parsing: the format of a program, statically linked or
+//! position-independent with an interpreter (the dynamic linker).
 //!
 //! Shared by the two loaders: the kernel's, which only loads init, and
 //! the one in the runtime library, which loads everything else.
@@ -7,9 +8,17 @@
 //! nothing here panics on malformed data.
 
 const HEADER_SIZE: usize = 64;
-const PROGRAM_HEADER_SIZE: usize = 56;
+/// Size of a program header (`AT_PHENT`).
+pub const PROGRAM_HEADER_SIZE: usize = 56;
 const TYPE_EXECUTABLE: u16 = 2;
+/// Position-independent: a library, the dynamic linker, or an executable
+/// built as one (PIE).
+const TYPE_SHARED: u16 = 3;
 const SEGMENT_LOAD: u32 = 1;
+const SEGMENT_INTERPRETER: u32 = 3;
+const SEGMENT_PROGRAM_HEADERS: u32 = 6;
+/// Longest interpreter path accepted.
+const INTERPRETER_MAX: usize = 255;
 const FLAG_EXECUTE: u32 = 1;
 const FLAG_WRITE: u32 = 2;
 
@@ -20,7 +29,7 @@ pub const MACHINE_X86_64: u16 = 62;
 pub enum ElfError {
     /// Not a little-endian ELF64 file.
     NotElf,
-    /// Not a statically linked executable.
+    /// Neither an executable nor position-independent.
     NotExecutable,
     /// Built for a different CPU architecture.
     WrongMachine,
@@ -35,6 +44,7 @@ pub struct Elf<'a> {
     entry: u64,
     program_headers: usize,
     program_header_count: usize,
+    shared: bool,
 }
 
 /// A part of the image to map into memory.
@@ -73,9 +83,11 @@ impl<'a> Elf<'a> {
             return Err(ElfError::NotElf);
         }
         let field16 = |offset| u16_at(data, offset).ok_or(ElfError::Malformed);
-        if field16(16)? != TYPE_EXECUTABLE {
-            return Err(ElfError::NotExecutable);
-        }
+        let shared = match field16(16)? {
+            TYPE_EXECUTABLE => false,
+            TYPE_SHARED => true,
+            _ => return Err(ElfError::NotExecutable),
+        };
         if field16(18)? != machine {
             return Err(ElfError::WrongMachine);
         }
@@ -98,11 +110,78 @@ impl<'a> Elf<'a> {
             entry,
             program_headers,
             program_header_count,
+            shared,
         })
     }
 
+    /// The entry point; for a position-independent image, relative to
+    /// where it is loaded.
     pub fn entry(&self) -> u64 {
         self.entry
+    }
+
+    /// Whether the image is position-independent: its addresses are
+    /// relative to wherever it is loaded.
+    pub fn position_independent(&self) -> bool {
+        self.shared
+    }
+
+    /// How many program headers there are (`AT_PHNUM`).
+    pub fn program_header_count(&self) -> usize {
+        self.program_header_count
+    }
+
+    /// The address the program headers have in memory once the image is
+    /// loaded (`AT_PHDR`, before adding the load address): the
+    /// `PT_PHDR` entry's, or else where a loaded segment holds them.
+    pub fn program_headers_address(&self) -> Option<u64> {
+        let offset = self.program_headers as u64;
+        let mut in_segment = None;
+        for index in 0..self.program_header_count {
+            let (kind, file_offset, address, file_size) = self.header(index).ok()?;
+            if kind == SEGMENT_PROGRAM_HEADERS {
+                return Some(address);
+            }
+            if kind == SEGMENT_LOAD
+                && in_segment.is_none()
+                && file_offset <= offset
+                && offset - file_offset < file_size
+            {
+                in_segment = Some(address + (offset - file_offset));
+            }
+        }
+        in_segment
+    }
+
+    /// The path of the program's interpreter (`PT_INTERP`, without its
+    /// terminating zero), if it has one: a dynamically linked program is
+    /// started there.
+    pub fn interpreter(&self) -> Result<Option<&'a [u8]>, ElfError> {
+        for index in 0..self.program_header_count {
+            let (kind, offset, _, size) = self.header(index)?;
+            if kind != SEGMENT_INTERPRETER {
+                continue;
+            }
+            let start = usize::try_from(offset).map_err(|_| ElfError::Malformed)?;
+            let length = usize::try_from(size).map_err(|_| ElfError::Malformed)?;
+            let end = start.checked_add(length).ok_or(ElfError::Malformed)?;
+            let path = self.data.get(start..end).ok_or(ElfError::Malformed)?;
+            let path = path.strip_suffix(&[0]).unwrap_or(path);
+            if path.is_empty() || path.len() > INTERPRETER_MAX || path.contains(&0) {
+                return Err(ElfError::Malformed);
+            }
+            return Ok(Some(path));
+        }
+        Ok(None)
+    }
+
+    /// Kind, file offset, address and file size of program header `index`.
+    fn header(&self, index: usize) -> Result<(u32, u64, u64, u64), ElfError> {
+        // In bounds: `parse` checked the whole table.
+        let header = self.program_headers + index * PROGRAM_HEADER_SIZE;
+        let field64 = |offset| u64_at(self.data, header + offset).ok_or(ElfError::Malformed);
+        let kind = u32_at(self.data, header).ok_or(ElfError::Malformed)?;
+        Ok((kind, field64(8)?, field64(16)?, field64(32)?))
     }
 
     /// The loadable segments, in file order.
@@ -269,16 +348,65 @@ mod tests {
 
     #[test]
     fn rejects_wrong_type_and_machine() {
-        let mut shared = image(&[], b"");
-        shared[16] = 3;
+        let mut relocatable = image(&[], b"");
+        relocatable[16] = 1;
         assert_eq!(
-            Elf::parse(&shared, MACHINE_X86_64).unwrap_err(),
+            Elf::parse(&relocatable, MACHINE_X86_64).unwrap_err(),
             ElfError::NotExecutable
         );
         assert_eq!(
             Elf::parse(&image(&[], b""), 183).unwrap_err(),
             ElfError::WrongMachine
         );
+    }
+
+    #[test]
+    fn finds_the_interpreter_and_the_program_headers() {
+        let at = payload_offset(3);
+        let mut image = image(
+            &[
+                load(5, 0, 0, at + 11, at + 11),
+                Header {
+                    kind: SEGMENT_INTERPRETER,
+                    flags: 4,
+                    offset: at,
+                    address: at,
+                    file_size: 11,
+                    size: 11,
+                },
+                load(6, at + 11, 0x2000, 4, 4),
+            ],
+            b"/lib/ld.so\0data",
+        );
+        image[16] = 3;
+        let elf = Elf::parse(&image, MACHINE_X86_64).unwrap();
+        assert!(elf.position_independent());
+        assert_eq!(elf.interpreter(), Ok(Some(&b"/lib/ld.so\0"[..10])));
+        assert_eq!(elf.program_header_count(), 3);
+        // In the first segment, which starts at the file's start.
+        assert_eq!(elf.program_headers_address(), Some(HEADER_SIZE as u64));
+
+        // A path with a zero inside is no path.
+        let at = payload_offset(1);
+        let bad = image_with_interpreter(at, b"/lib\0x\0");
+        assert_eq!(
+            Elf::parse(&bad, MACHINE_X86_64).unwrap().interpreter(),
+            Err(ElfError::Malformed)
+        );
+    }
+
+    fn image_with_interpreter(at: u64, path: &[u8]) -> Vec<u8> {
+        image(
+            &[Header {
+                kind: SEGMENT_INTERPRETER,
+                flags: 4,
+                offset: at,
+                address: 0,
+                file_size: path.len() as u64,
+                size: path.len() as u64,
+            }],
+            path,
+        )
     }
 
     #[test]
@@ -330,6 +458,8 @@ mod tests {
         let try_parse = |data: &[u8]| {
             if let Ok(elf) = Elf::parse(data, MACHINE_X86_64) {
                 elf.segments().for_each(drop);
+                let _ = elf.interpreter();
+                let _ = elf.program_headers_address();
             }
         };
         for len in 0..good.len() {

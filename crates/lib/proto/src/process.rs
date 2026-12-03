@@ -30,7 +30,8 @@ pub const SPAWN_BLOCK: u64 = 2;
 /// have).
 pub const SPAWN_FILE: u64 = 3;
 /// `[flags, memory]` ([`REPLACE`], [`NO_CODE`]; memory in pages, 0 for
-/// the default),
+/// the default), data: the program's absolute path if known (the dynamic
+/// linker of a dynamically linked program reads the program from there),
 /// capability: the program file (read access) → `[process id]`.
 pub const SPAWN_START: u64 = 4;
 /// `[exit code]` → `[process id]`: a child that has already exited with

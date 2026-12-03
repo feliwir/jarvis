@@ -14,7 +14,7 @@ pub mod server;
 pub mod shared;
 pub mod watch;
 
-pub use loader::{spawn, spawn_with_code};
+pub use loader::{interpreter, spawn, spawn_linked, spawn_with_code};
 
 use core::fmt;
 
