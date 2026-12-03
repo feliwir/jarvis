@@ -47,7 +47,7 @@ const RESOURCE_MAP_BLOB: u32 = 0x0208;
 const RESOURCE_UNMAP_BLOB: u32 = 0x0209;
 const OK_CAPSET_INFO: u32 = 0x1102;
 const OK_CAPSET: u32 = 0x1103;
-const OK_MAP_INFO: u32 = 0x1104;
+const OK_MAP_INFO: u32 = 0x1106;
 
 /// Header flags: answer when the fence has passed, on the ring named.
 const FLAG_FENCE: u32 = 1;
@@ -294,7 +294,9 @@ impl Device {
         body[2] = u32::from_le_bytes(*b"jarv");
         body[3] = u32::from_le_bytes(*b"is\0\0");
         self.command_in(id, CTX_CREATE, &body, &[], HEADER as u32, OK_NODATA)?;
-        let cap = cap_derive(endpoint, Rights::SEND, badge).map_err(|_| Error::NoSpace);
+        // Grant, to hand it over: the caller gets it without.
+        let cap =
+            cap_derive(endpoint, Rights::SEND | Rights::GRANT, badge).map_err(|_| Error::NoSpace);
         if cap.is_err() {
             let _ = self.command_in(id, CTX_DESTROY, &[], &[], HEADER as u32, OK_NODATA);
         }
@@ -501,6 +503,8 @@ impl Device {
         if size == 0 || pages > window.1 {
             return Err(Error::BadRequest);
         }
+        // Whole pages: the host maps no part of a page.
+        let size = pages * PAGE;
         let render = self.render_mut()?;
         let resource = render.next_resource;
         render.next_resource = resource.checked_add(1).ok_or(Error::NoSpace)?;

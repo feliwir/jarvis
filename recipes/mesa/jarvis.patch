@@ -1,0 +1,981 @@
+diff a/include/drm-uapi/drm.h b/include/drm-uapi/drm.h
+--- a/include/drm-uapi/drm.h
++++ b/include/drm-uapi/drm.h
+@@ -45,7 +45,7 @@
+ 
+ #include <stdint.h>
+ #include <sys/types.h>
+-#if defined(__GNU__)
++#if defined(__GNU__) || defined(__redox__)
+ #include <sys/ioctl.h>
+ #else
+ #include <sys/ioccom.h>
+diff a/meson.build b/meson.build
+--- a/meson.build
++++ b/meson.build
+@@ -1746,8 +1746,9 @@
+ 
+ with_c11_threads = false
+ if cc.has_function('thrd_create', prefix: '#include <threads.h>')
+-  if with_platform_android
+-    # Current only Android's c11 <threads.h> are verified
++  if with_platform_android or host_machine.system() == 'jarvis'
++    # Current only Android's c11 <threads.h> are verified; relibc's must
++    # be used, as its functions are part of every program
+     pre_args += '-DHAVE_THRD_CREATE'
+     with_c11_threads = true
+   endif
+diff a/src/util/detect_os.h b/src/util/detect_os.h
+--- a/src/util/detect_os.h
++++ b/src/util/detect_os.h
+@@ -86,6 +86,12 @@
+ #define DETECT_OS_POSIX 1
+ #endif
+ 
++/* Jarvis: relibc keeps Redox's C ABI, so its compilers say __redox__. */
++#if defined(__redox__)
++#define DETECT_OS_JARVIS 1
++#define DETECT_OS_POSIX 1
++#endif
++
+ #if defined(__managarm__)
+ #define DETECT_OS_MANAGARM 1
+ #define DETECT_OS_POSIX 1
+@@ -95,6 +101,9 @@
+ /*
+  * Make sure DETECT_OS_* are always defined, so that they can be used with #if
+  */
++#ifndef DETECT_OS_JARVIS
++#define DETECT_OS_JARVIS 0
++#endif
+ #ifndef DETECT_OS_ANDROID
+ #define DETECT_OS_ANDROID 0
+ #endif
+diff a/src/util/memstream.c b/src/util/memstream.c
+--- a/src/util/memstream.c
++++ b/src/util/memstream.c
+@@ -69,6 +69,12 @@
+    }
+ 
+    return success;
++#elif defined(__redox__)
++   /* No open_memstream in relibc. */
++   (void)bufp;
++   (void)sizep;
++   mem->f = NULL;
++   return false;
+ #else
+    FILE *const f = open_memstream(bufp, sizep);
+    mem->f = f;
+diff a/src/util/meson.build b/src/util/meson.build
+--- a/src/util/meson.build
++++ b/src/util/meson.build
+@@ -89,7 +89,6 @@
+   'perf/u_trace_priv.h',
+   'u_process.c',
+   'u_process.h',
+-  'u_qsort.cpp',
+   'u_qsort.h',
+   'rwlock.c',
+   'rwlock.h',
+@@ -123,11 +122,8 @@
+   'strndup.h',
+   'strtod.c',
+   'strtod.h',
+-  'texcompress_astc_luts.cpp',
+   'texcompress_astc_luts.h',
+-  'texcompress_astc_luts_wrap.cpp',
+   'texcompress_astc_luts_wrap.h',
+-  'texcompress_astc.cpp',
+   'texcompress_astc.h',
+   'timespec.h',
+   'u_atomic.c',
+@@ -213,6 +209,15 @@
+   files_mesa_util += files('cache_ops_null.c')
+ endif
+ 
++if host_machine.system() != 'jarvis'
++  files_mesa_util += files(
++    'u_qsort.cpp',
++    'texcompress_astc_luts.cpp',
++    'texcompress_astc_luts_wrap.cpp',
++    'texcompress_astc.cpp',
++  )
++endif
++
+ files_drirc = files('00-mesa-defaults.conf')
+ devenv.set('DRIRC_CONFIGDIR', meson.current_source_dir())
+ 
+diff a/src/util/os_misc.c b/src/util/os_misc.c
+--- a/src/util/os_misc.c
++++ b/src/util/os_misc.c
+@@ -60,7 +60,7 @@
+ #  include <unistd.h>
+ #  include <android/log.h>
+ #  include <sys/system_properties.h>
+-#elif DETECT_OS_LINUX || DETECT_OS_CYGWIN || DETECT_OS_SOLARIS || DETECT_OS_HURD || DETECT_OS_MANAGARM
++#elif DETECT_OS_LINUX || DETECT_OS_CYGWIN || DETECT_OS_SOLARIS || DETECT_OS_HURD || DETECT_OS_MANAGARM || DETECT_OS_JARVIS
+ #  include <unistd.h>
+ #elif DETECT_OS_OPENBSD || DETECT_OS_FREEBSD
+ #  include <sys/resource.h>
+diff a/src/util/u_debug.c b/src/util/u_debug.c
+--- a/src/util/u_debug.c
++++ b/src/util/u_debug.c
+@@ -36,6 +36,7 @@
+ #include <stdio.h>
+ #include <limits.h> /* CHAR_BIT */
+ #include <ctype.h> /* isalnum */
++#include <strings.h> /* strcasecmp */
+ 
+ #ifdef _WIN32
+ #include <windows.h>
+diff a/src/util/u_dl.c b/src/util/u_dl.c
+--- a/src/util/u_dl.c
++++ b/src/util/u_dl.c
+@@ -70,7 +70,7 @@
+ char *
+ util_dl_get_path_from_proc(const void *func_proc)
+ {
+-#if defined(HAVE_DLADDR)
++#if defined(HAVE_DLADDR) && !DETECT_OS_JARVIS
+    Dl_info info;
+    if (dladdr(func_proc, &info) == 0) {
+       return NULL;
+diff a/src/virtio/vulkan/meson.build b/src/virtio/vulkan/meson.build
+--- a/src/virtio/vulkan/meson.build
++++ b/src/virtio/vulkan/meson.build
+@@ -124,7 +124,9 @@
+ 
+ vn_libs = []
+ 
+-if not with_platform_windows
++if host_machine.system() == 'jarvis'
++  libvn_files += files('vn_jarvis.c', 'vn_renderer_jarvis.c')
++elif not with_platform_windows
+   libvn_files += files('vn_renderer_vtest.c')
+ endif
+ 
+@@ -156,9 +158,13 @@
+   vn_deps += [dep_android, idep_u_gralloc]
+ endif
+ 
+-libvulkan_virtio = shared_library(
++# Jarvis links programs statically: the driver is a library of objects,
++# and its entry points stay visible to the program it is linked into.
++libvulkan_virtio = (host_machine.system() == 'jarvis' ? 'static_library' : 'shared_library')
++libvulkan_virtio = build_target(
+   'vulkan_virtio',
+   [libvn_files, vn_entrypoints, vn_drirc, sha1_h],
++  target_type : libvulkan_virtio,
+   include_directories : vn_incs,
+   link_with : vn_libs,
+   dependencies : vn_deps,
+diff a/src/virtio/vulkan/vn_common.h b/src/virtio/vulkan/vn_common.h
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -648,6 +648,9 @@
+    return syscall(SYS_thr_self);
+ #elif DETECT_OS_WINDOWS
+    return GetCurrentThreadId();
++#elif DETECT_OS_JARVIS
++   /* Threads have no numbers of their own; this one only tells them apart. */
++   return (pid_t)(uintptr_t)pthread_self();
+ #else
+    return syscall(SYS_gettid);
+ #endif
+diff a/src/virtio/vulkan/vn_jarvis.c b/src/virtio/vulkan/vn_jarvis.c
+--- a/src/virtio/vulkan/vn_jarvis.c
++++ b/src/virtio/vulkan/vn_jarvis.c
+@@ -0,0 +1,79 @@
++/*
++ * Copyright 2026 The Jarvis authors
++ * SPDX-License-Identifier: MIT
++ */
++
++/*
++ * The driver as a program on Jarvis sees it. Programs are linked
++ * statically there, the driver with them, and no loader comes between:
++ * what a program would ask the loader, it asks here.
++ */
++
++#include <stdbool.h>
++#include <stdlib.h>
++
++#include "util/u_call_once.h"
++
++#include "vn_icd.h"
++
++static void
++vn_jarvis_negotiate(void)
++{
++   /* as a loader does first: the driver then takes any API version */
++   uint32_t version = 7;
++   vk_icdNegotiateLoaderICDInterfaceVersion(&version);
++}
++
++VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
++vkGetInstanceProcAddr(VkInstance instance, const char *pName);
++
++VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
++vkGetInstanceProcAddr(VkInstance instance, const char *pName)
++{
++   static util_once_flag once = UTIL_ONCE_FLAG_INIT;
++   util_call_once(&once, vn_jarvis_negotiate);
++
++   return vk_icdGetInstanceProcAddr(instance, pName);
++}
++
++/*
++ * The Vulkan runtime's helper for drivers that compile SPIR-V themselves
++ * names these; the linker drops it from a shared driver. Venus hands
++ * SPIR-V to the host and never gets there.
++ */
++struct nir_spirv_specialization;
++
++struct nir_spirv_specialization *
++vtn_alloc_specialization(uint32_t num_entries);
++bool
++vtn_add_specialization_entry(struct nir_spirv_specialization *spec,
++                             uint32_t slot,
++                             uint32_t entry_id,
++                             uint32_t entry_size,
++                             const void *entry_data,
++                             bool defined_on_module);
++void
++vtn_free_specialization(struct nir_spirv_specialization *spec);
++
++struct nir_spirv_specialization *
++vtn_alloc_specialization(uint32_t num_entries)
++{
++   abort();
++}
++
++bool
++vtn_add_specialization_entry(struct nir_spirv_specialization *spec,
++                             uint32_t slot,
++                             uint32_t entry_id,
++                             uint32_t entry_size,
++                             const void *entry_data,
++                             bool defined_on_module)
++{
++   abort();
++}
++
++void
++vtn_free_specialization(struct nir_spirv_specialization *spec)
++{
++   abort();
++}
+diff a/src/virtio/vulkan/vn_renderer.h b/src/virtio/vulkan/vn_renderer.h
+--- a/src/virtio/vulkan/vn_renderer.h
++++ b/src/virtio/vulkan/vn_renderer.h
+@@ -225,12 +225,19 @@
+                          const VkAllocationCallbacks *alloc,
+                          struct vn_renderer **renderer);
+ 
++VkResult
++vn_renderer_create_jarvis(struct vn_instance *instance,
++                          const VkAllocationCallbacks *alloc,
++                          struct vn_renderer **renderer);
++
+ static inline VkResult
+ vn_renderer_create(struct vn_instance *instance,
+                    const VkAllocationCallbacks *alloc,
+                    struct vn_renderer **renderer)
+ {
+-#ifdef HAVE_LIBDRM
++#if DETECT_OS_JARVIS
++   return vn_renderer_create_jarvis(instance, alloc, renderer);
++#elif defined(HAVE_LIBDRM)
+    VkResult result;
+    if (VN_DEBUG(VTEST)) {
+       result = vn_renderer_create_vtest(instance, alloc, renderer);
+diff a/src/virtio/vulkan/vn_renderer_jarvis.c b/src/virtio/vulkan/vn_renderer_jarvis.c
+--- a/src/virtio/vulkan/vn_renderer_jarvis.c
++++ b/src/virtio/vulkan/vn_renderer_jarvis.c
+@@ -0,0 +1,685 @@
++/*
++ * Copyright 2026 The Jarvis authors
++ * SPDX-License-Identifier: MIT
++ */
++
++/*
++ * The renderer on Jarvis.
++ *
++ * Jarvis has no DRM. Its virtio-gpu driver is a program of its own that
++ * hands out a render capability; a process that has one (in the slot
++ * JARVIS_SLOT_RENDER) opens a context with it and talks to the driver in
++ * messages (the protocol is jarvis_proto::gpu in the Jarvis tree):
++ *
++ *  - commands go to the host's renderer as message data;
++ *  - a blob resource comes back as a capability to device memory, the part
++ *    of the device's host visible window the blob is mapped into;
++ *  - syncs are counters the driver keeps, set when the fence of a
++ *    submission passes.
++ *
++ * There are no dma-bufs and no sync files to share with other processes.
++ */
++
++#include "virtio/virtio-gpu/venus_hw.h"
++
++#include <errno.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include "util/os_time.h"
++#include "util/sparse_array.h"
++
++#include "vn_renderer_internal.h"
++
++#define JARVIS_PCI_VENDOR_ID 0x1af4
++#define JARVIS_PCI_DEVICE_ID 0x1050
++
++/* relibc's native interface */
++uint64_t
++jarvis_slot(uint64_t slot);
++ssize_t
++jarvis_call(uint64_t endpoint,
++            uint64_t *words,
++            const void *data,
++            size_t length,
++            void *reply,
++            size_t capacity,
++            uint64_t *cap);
++void *
++jarvis_map(uint64_t memory, size_t length, uint64_t flags);
++void
++jarvis_cap_delete(uint64_t cap);
++
++#define JARVIS_NO_CAP UINT64_MAX
++#define JARVIS_SLOT_RENDER ((UINT64_C(1) << 32) + 9)
++#define JARVIS_MESSAGE_MAX 4096
++#define JARVIS_MAP_WRITE 1
++#define JARVIS_MAP_CACHED 8
++
++/* jarvis_proto::gpu */
++#define JARVIS_GPU_OK 0
++#define JARVIS_GPU_WOULD_BLOCK 14
++#define JARVIS_GPU_RENDER_OPEN 140
++#define JARVIS_GPU_RENDER_INFO 141
++#define JARVIS_GPU_RENDER_SUBMIT 142
++#define JARVIS_GPU_RENDER_BLOB 143
++#define JARVIS_GPU_RENDER_UNREF 144
++#define JARVIS_GPU_SYNC_CREATE 145
++#define JARVIS_GPU_SYNC_DESTROY 146
++#define JARVIS_GPU_SYNC_READ 147
++#define JARVIS_GPU_SYNC_WRITE 148
++#define JARVIS_GPU_SYNC_WAIT 149
++#define JARVIS_GPU_SUBMIT_MORE 1
++#define JARVIS_GPU_SYNC_POINT 16
++#define JARVIS_GPU_SYNC_POINTS_MAX 256
++#define JARVIS_GPU_BLOB_MAPPABLE 1
++#define JARVIS_GPU_BLOB_SHAREABLE 2
++#define JARVIS_GPU_WAIT_ANY 1
++#define JARVIS_GPU_WAIT_POLL 2
++
++struct jarvis_gpu_shmem {
++   struct vn_renderer_shmem base;
++};
++
++struct jarvis_gpu_bo {
++   struct vn_renderer_bo base;
++
++   uint32_t blob_flags;
++   /* the blob's memory, until it is mapped: the mapping owns it then */
++   uint64_t memory;
++};
++
++struct jarvis_gpu {
++   struct vn_renderer base;
++
++   struct vn_instance *instance;
++
++   /* the context */
++   uint64_t context;
++
++   struct virgl_renderer_capset_venus capset;
++
++   /* a submission can be several messages */
++   mtx_t submit_mutex;
++
++   struct util_sparse_array shmem_array;
++   struct util_sparse_array bo_array;
++
++   struct vn_renderer_shmem_cache shmem_cache;
++};
++
++/* Calls the context. Returns the driver's status, or -1 if there was no
++ * answer; the answer's other words are in words[1..3].
++ */
++static int64_t
++jarvis_gpu_call(struct jarvis_gpu *gpu,
++                uint64_t words[4],
++                const void *data,
++                size_t length,
++                uint64_t *cap)
++{
++   if (jarvis_call(gpu->context, words, data, length, NULL, 0, cap) < 0)
++      return -1;
++   return (int64_t)words[0];
++}
++
++static void
++jarvis_gpu_put_point(uint8_t *out, uint32_t sync, uint64_t value)
++{
++   const uint32_t unused = 0;
++   memcpy(out, &sync, 4);
++   memcpy(out + 4, &unused, 4);
++   memcpy(out + 8, &value, 8);
++}
++
++/* Submits a batch; with a blob to make, the last message makes it too. */
++static int64_t
++jarvis_gpu_submit_locked(struct jarvis_gpu *gpu,
++                         const struct vn_renderer_submit_batch *batch,
++                         uint64_t last[4],
++                         uint64_t *cap)
++{
++   const bool blob = last[0] == JARVIS_GPU_RENDER_BLOB;
++   const uint32_t sync_count = batch && !blob ? batch->sync_count : 0;
++   const uint8_t *cs = batch ? batch->cs_data : NULL;
++   size_t left = batch ? batch->cs_size : 0;
++
++   if (sync_count > JARVIS_GPU_SYNC_POINTS_MAX)
++      return -1;
++
++   /* what does not fit beside the sync points goes ahead */
++   const size_t points_size = sync_count * JARVIS_GPU_SYNC_POINT;
++   const size_t room = JARVIS_MESSAGE_MAX - points_size;
++   while (left > room) {
++      const size_t size = MIN2(left, JARVIS_MESSAGE_MAX);
++      uint64_t words[4] = { JARVIS_GPU_RENDER_SUBMIT, 0, 0,
++                            JARVIS_GPU_SUBMIT_MORE };
++      if (jarvis_gpu_call(gpu, words, cs, size, NULL) != JARVIS_GPU_OK)
++         return -1;
++      cs += size;
++      left -= size;
++   }
++
++   uint8_t data[JARVIS_MESSAGE_MAX];
++   for (uint32_t i = 0; i < sync_count; i++) {
++      jarvis_gpu_put_point(data + i * JARVIS_GPU_SYNC_POINT,
++                           batch->syncs[i]->sync_id, batch->sync_values[i]);
++   }
++   if (left)
++      memcpy(data + points_size, cs, left);
++
++   return jarvis_gpu_call(gpu, last, data, points_size + left, cap);
++}
++
++static VkResult
++jarvis_gpu_sync_write(struct vn_renderer *renderer,
++                      struct vn_renderer_sync *sync,
++                      uint64_t val)
++{
++   struct jarvis_gpu *gpu = (struct jarvis_gpu *)renderer;
++
++   uint64_t words[4] = { JARVIS_GPU_SYNC_WRITE, sync->sync_id, val, 0 };
++   return jarvis_gpu_call(gpu, words, NULL, 0, NULL) == JARVIS_GPU_OK
++             ? VK_SUCCESS
++             : VK_ERROR_DEVICE_LOST;
++}
++
++static VkResult
++jarvis_gpu_sync_read(struct vn_renderer *renderer,
++                     struct vn_renderer_sync *sync,
++                     uint64_t *val)
++{
++   struct jarvis_gpu *gpu = (struct jarvis_gpu *)renderer;
++
++   uint64_t words[4] = { JARVIS_GPU_SYNC_READ, sync->sync_id, 0, 0 };
++   if (jarvis_gpu_call(gpu, words, NULL, 0, NULL) != JARVIS_GPU_OK)
++      return VK_ERROR_DEVICE_LOST;
++
++   *val = words[1];
++   return VK_SUCCESS;
++}
++
++static VkResult
++jarvis_gpu_sync_reset(struct vn_renderer *renderer,
++                      struct vn_renderer_sync *sync)
++{
++   /* same as write */
++   return jarvis_gpu_sync_write(renderer, sync, 0);
++}
++
++static void
++jarvis_gpu_sync_destroy(struct vn_renderer *renderer,
++                        struct vn_renderer_sync *sync)
++{
++   struct jarvis_gpu *gpu = (struct jarvis_gpu *)renderer;
++
++   uint64_t words[4] = { JARVIS_GPU_SYNC_DESTROY, sync->sync_id, 0, 0 };
++   jarvis_gpu_call(gpu, words, NULL, 0, NULL);
++
++   free(sync);
++}
++
++static VkResult
++jarvis_gpu_sync_create(struct vn_renderer *renderer,
++                       uint64_t initial_val,
++                       struct vn_renderer_sync **out_sync)
++{
++   struct jarvis_gpu *gpu = (struct jarvis_gpu *)renderer;
++
++   struct vn_renderer_sync *sync = calloc(1, sizeof(*sync));
++   if (!sync)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   uint64_t words[4] = { JARVIS_GPU_SYNC_CREATE, initial_val, 0, 0 };
++   if (jarvis_gpu_call(gpu, words, NULL, 0, NULL) != JARVIS_GPU_OK) {
++      free(sync);
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
++
++   sync->sync_id = words[1];
++   *out_sync = sync;
++   return VK_SUCCESS;
++}
++
++static void
++jarvis_gpu_bo_invalidate(struct vn_renderer *renderer,
++                         struct vn_renderer_bo *bo,
++                         VkDeviceSize offset,
++                         VkDeviceSize size)
++{
++   /* nop */
++}
++
++static void
++jarvis_gpu_bo_flush(struct vn_renderer *renderer,
++                    struct vn_renderer_bo *bo,
++                    VkDeviceSize offset,
++                    VkDeviceSize size)
++{
++   /* nop */
++}
++
++/* Maps a blob's memory: the host's, so cached like memory. The mapping
++ * owns the capability; munmap gives both back.
++ */
++static void *
++jarvis_gpu_map(uint64_t memory, size_t size)
++{
++   return jarvis_map(memory, size, JARVIS_MAP_WRITE | JARVIS_MAP_CACHED);
++}
++
++static void *
++jarvis_gpu_bo_map(struct vn_renderer *renderer,
++                  struct vn_renderer_bo *_bo,
++                  void *placed_addr)
++{
++   struct jarvis_gpu *gpu = (struct jarvis_gpu *)renderer;
++   struct jarvis_gpu_bo *bo = (struct jarvis_gpu_bo *)_bo;
++
++   /* mappings go where the C library has room */
++   if (placed_addr)
++      return NULL;
++
++   /* not thread-safe but is fine */
++   if (!bo->base.mmap_ptr && bo->memory != JARVIS_NO_CAP) {
++      void *ptr = jarvis_gpu_map(bo->memory, bo->base.mmap_size);
++      if (!ptr) {
++         vn_log(gpu->instance, "failed to map blob %u of size %zu",
++                bo->base.res_id, bo->base.mmap_size);
++      } else {
++         bo->base.mmap_ptr = ptr;
++         bo->memory = JARVIS_NO_CAP;
++      }
++   }
++
++   return bo->base.mmap_ptr;
++}
++
++static int
++jarvis_gpu_bo_export_dma_buf(struct vn_renderer *renderer,
++                             struct vn_renderer_bo *bo)
++{
++   return -1;
++}
++
++static void
++jarvis_gpu_resource_unref(struct jarvis_gpu *gpu, uint32_t res_id)
++{
++   uint64_t words[4] = { JARVIS_GPU_RENDER_UNREF, res_id, 0, 0 };
++   jarvis_gpu_call(gpu, words, NULL, 0, NULL);
++}
++
++static bool
++jarvis_gpu_bo_destroy(struct vn_renderer *renderer,
++                      struct vn_renderer_bo *_bo)
++{
++   struct jarvis_gpu *gpu = (struct jarvis_gpu *)renderer;
++   struct jarvis_gpu_bo *bo = (struct jarvis_gpu_bo *)_bo;
++
++   if (bo->base.mmap_ptr)
++      munmap(bo->base.mmap_ptr, bo->base.mmap_size);
++   if (bo->memory != JARVIS_NO_CAP)
++      jarvis_cap_delete(bo->memory);
++
++   jarvis_gpu_resource_unref(gpu, bo->base.res_id);
++
++   return true;
++}
++
++static uint32_t
++jarvis_gpu_bo_blob_flags(VkMemoryPropertyFlags flags,
++                         VkExternalMemoryHandleTypeFlags external_handles)
++{
++   uint32_t blob_flags = 0;
++   if (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
++      blob_flags |= JARVIS_GPU_BLOB_MAPPABLE;
++   if (external_handles)
++      blob_flags |= JARVIS_GPU_BLOB_SHAREABLE;
++
++   return blob_flags;
++}
++
++static VkResult
++jarvis_gpu_bo_create_from_device_memory(
++   struct vn_renderer *renderer,
++   struct vn_renderer_submit_batch *batch,
++   VkDeviceSize size,
++   vn_object_id mem_id,
++   VkMemoryPropertyFlags flags,
++   VkExternalMemoryHandleTypeFlags external_handles,
++   struct vn_renderer_bo **out_bo)
++{
++   struct jarvis_gpu *gpu = (struct jarvis_gpu *)renderer;
++   const uint32_t blob_flags =
++      jarvis_gpu_bo_blob_flags(flags, external_handles);
++
++   uint64_t memory = JARVIS_NO_CAP;
++   uint64_t words[4] = { JARVIS_GPU_RENDER_BLOB, size, mem_id, blob_flags };
++   mtx_lock(&gpu->submit_mutex);
++   const int64_t status = jarvis_gpu_submit_locked(gpu, batch, words, &memory);
++   mtx_unlock(&gpu->submit_mutex);
++   if (status != JARVIS_GPU_OK) {
++      vn_log(gpu->instance, "failed to make a blob of size %" PRIu64,
++             (uint64_t)size);
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
++
++   const uint32_t res_id = words[1];
++   struct jarvis_gpu_bo *bo = util_sparse_array_get(&gpu->bo_array, res_id);
++   *bo = (struct jarvis_gpu_bo){
++      .base = {
++         .refcount = VN_REFCOUNT_INIT(1),
++         .res_id = res_id,
++         .mmap_size = size,
++      },
++      .blob_flags = blob_flags,
++      .memory = memory,
++   };
++
++   *out_bo = &bo->base;
++
++   return VK_SUCCESS;
++}
++
++static void
++jarvis_gpu_shmem_destroy_now(struct vn_renderer *renderer,
++                             struct vn_renderer_shmem *shmem)
++{
++   struct jarvis_gpu *gpu = (struct jarvis_gpu *)renderer;
++
++   munmap(shmem->mmap_ptr, shmem->mmap_size);
++   jarvis_gpu_resource_unref(gpu, shmem->res_id);
++}
++
++static void
++jarvis_gpu_shmem_destroy(struct vn_renderer *renderer,
++                         struct vn_renderer_shmem *shmem)
++{
++   struct jarvis_gpu *gpu = (struct jarvis_gpu *)renderer;
++
++   if (vn_renderer_shmem_cache_add(&gpu->shmem_cache, shmem))
++      return;
++
++   jarvis_gpu_shmem_destroy_now(&gpu->base, shmem);
++}
++
++static struct vn_renderer_shmem *
++jarvis_gpu_shmem_create(struct vn_renderer *renderer, size_t size)
++{
++   struct jarvis_gpu *gpu = (struct jarvis_gpu *)renderer;
++
++   struct vn_renderer_shmem *cached_shmem =
++      vn_renderer_shmem_cache_get(&gpu->shmem_cache, size);
++   if (cached_shmem) {
++      cached_shmem->refcount = VN_REFCOUNT_INIT(1);
++      return cached_shmem;
++   }
++
++   /* blob id 0: memory the renderer makes to share with us */
++   uint64_t memory = JARVIS_NO_CAP;
++   uint64_t words[4] = { JARVIS_GPU_RENDER_BLOB, size, 0,
++                         JARVIS_GPU_BLOB_MAPPABLE };
++   mtx_lock(&gpu->submit_mutex);
++   const int64_t status = jarvis_gpu_call(gpu, words, NULL, 0, &memory);
++   mtx_unlock(&gpu->submit_mutex);
++   if (status != JARVIS_GPU_OK || memory == JARVIS_NO_CAP)
++      return NULL;
++
++   const uint32_t res_id = words[1];
++   void *ptr = jarvis_gpu_map(memory, size);
++   if (!ptr) {
++      jarvis_cap_delete(memory);
++      jarvis_gpu_resource_unref(gpu, res_id);
++      return NULL;
++   }
++
++   struct jarvis_gpu_shmem *shmem =
++      util_sparse_array_get(&gpu->shmem_array, res_id);
++   *shmem = (struct jarvis_gpu_shmem){
++      .base = {
++         .refcount = VN_REFCOUNT_INIT(1),
++         .res_id = res_id,
++         .mmap_size = size,
++         .mmap_ptr = ptr,
++      },
++   };
++
++   return &shmem->base;
++}
++
++static int64_t
++jarvis_gpu_wait_once(struct jarvis_gpu *gpu,
++                     const struct vn_renderer_wait *wait,
++                     uint64_t flags)
++{
++   uint8_t data[JARVIS_MESSAGE_MAX];
++   for (uint32_t i = 0; i < wait->sync_count; i++) {
++      jarvis_gpu_put_point(data + i * JARVIS_GPU_SYNC_POINT,
++                           wait->syncs[i]->sync_id, wait->sync_values[i]);
++   }
++
++   if (wait->wait_any)
++      flags |= JARVIS_GPU_WAIT_ANY;
++   uint64_t words[4] = { JARVIS_GPU_SYNC_WAIT, flags, 0, 0 };
++   return jarvis_gpu_call(gpu, words, data,
++                          wait->sync_count * JARVIS_GPU_SYNC_POINT, NULL);
++}
++
++static VkResult
++jarvis_gpu_wait(struct vn_renderer *renderer,
++                const struct vn_renderer_wait *wait)
++{
++   struct jarvis_gpu *gpu = (struct jarvis_gpu *)renderer;
++
++   if (wait->sync_count > JARVIS_GPU_SYNC_POINTS_MAX)
++      return VK_ERROR_DEVICE_LOST;
++
++   /* Without a limit the driver answers when the syncs are there. It keeps
++    * no clocks: with a limit we look again and again, at first often.
++    */
++   if (wait->timeout == UINT64_MAX) {
++      return jarvis_gpu_wait_once(gpu, wait, 0) == JARVIS_GPU_OK
++                ? VK_SUCCESS
++                : VK_ERROR_DEVICE_LOST;
++   }
++
++   const int64_t end = os_time_get_absolute_timeout(wait->timeout);
++   uint32_t iter = 0;
++   while (true) {
++      const int64_t status =
++         jarvis_gpu_wait_once(gpu, wait, JARVIS_GPU_WAIT_POLL);
++      if (status == JARVIS_GPU_OK)
++         return VK_SUCCESS;
++      if (status != JARVIS_GPU_WOULD_BLOCK)
++         return VK_ERROR_DEVICE_LOST;
++      if (os_time_get_nano() >= end)
++         return VK_TIMEOUT;
++
++      if (++iter < 64)
++         thrd_yield();
++      else
++         os_time_sleep(iter < 256 ? 100 : 1000);
++   }
++}
++
++static VkResult
++jarvis_gpu_submit(struct vn_renderer *renderer,
++                  const struct vn_renderer_submit_batch *batch)
++{
++   struct jarvis_gpu *gpu = (struct jarvis_gpu *)renderer;
++
++   uint64_t words[4] = { JARVIS_GPU_RENDER_SUBMIT, batch->ring_idx,
++                         batch->sync_count, 0 };
++   mtx_lock(&gpu->submit_mutex);
++   const int64_t status = jarvis_gpu_submit_locked(gpu, batch, words, NULL);
++   mtx_unlock(&gpu->submit_mutex);
++
++   return status == JARVIS_GPU_OK ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
++}
++
++static void
++jarvis_gpu_init_renderer_info(struct jarvis_gpu *gpu)
++{
++   struct vn_renderer_info *info = &gpu->base.info;
++
++   info->pci.vendor_id = JARVIS_PCI_VENDOR_ID;
++   info->pci.device_id = JARVIS_PCI_DEVICE_ID;
++
++   info->has_dma_buf_import = false;
++   info->has_external_sync = false;
++   info->has_timeline_sync = !VN_PERF(NO_TIMELINE_SYNC);
++   info->has_implicit_fencing = false;
++
++   const struct virgl_renderer_capset_venus *capset = &gpu->capset;
++   info->wire_format_version = capset->wire_format_version;
++   info->vk_xml_version = capset->vk_xml_version;
++   info->vk_ext_command_serialization_spec_version =
++      capset->vk_ext_command_serialization_spec_version;
++   info->vk_mesa_venus_protocol_spec_version =
++      capset->vk_mesa_venus_protocol_spec_version;
++
++   /* ensure vk_extension_mask is large enough to hold all capset masks */
++   STATIC_ASSERT(sizeof(info->vk_extension_mask) >=
++                 sizeof(capset->vk_extension_mask1));
++   memcpy(info->vk_extension_mask, capset->vk_extension_mask1,
++          sizeof(capset->vk_extension_mask1));
++
++   /* a context has 64 timelines, as with the virtio-gpu uapi of Linux */
++   info->max_timeline_count = 64;
++}
++
++static void
++jarvis_gpu_destroy(struct vn_renderer *renderer,
++                   const VkAllocationCallbacks *alloc)
++{
++   struct jarvis_gpu *gpu = (struct jarvis_gpu *)renderer;
++
++   vn_renderer_shmem_cache_fini(&gpu->shmem_cache);
++
++   /* the context ends with its capability */
++   if (gpu->context != JARVIS_NO_CAP)
++      jarvis_cap_delete(gpu->context);
++
++   mtx_destroy(&gpu->submit_mutex);
++   util_sparse_array_finish(&gpu->shmem_array);
++   util_sparse_array_finish(&gpu->bo_array);
++
++   vk_free(alloc, gpu);
++}
++
++static VkResult
++jarvis_gpu_init_capset(struct jarvis_gpu *gpu)
++{
++   uint8_t data[JARVIS_MESSAGE_MAX];
++   uint64_t words[4] = { JARVIS_GPU_RENDER_INFO, 0, 0, 0 };
++   const ssize_t size =
++      jarvis_call(gpu->context, words, NULL, 0, data, sizeof(data), NULL);
++   if (size <= 0 || words[0] != JARVIS_GPU_OK) {
++      if (VN_DEBUG(INIT))
++         vn_log(gpu->instance, "no venus capset");
++      return VK_ERROR_INITIALIZATION_FAILED;
++   }
++
++   /* an older renderer's is shorter: what it lacks stays zero */
++   memcpy(&gpu->capset, data, MIN2((size_t)size, sizeof(gpu->capset)));
++
++   const struct virgl_renderer_capset_venus *capset = &gpu->capset;
++   if (!capset->wire_format_version || !capset->supports_blob_id_0 ||
++       !capset->allow_vk_wait_syncs || !capset->supports_multiple_timelines) {
++      if (VN_DEBUG(INIT))
++         vn_log(gpu->instance, "the host's venus renderer is too old");
++      return VK_ERROR_INITIALIZATION_FAILED;
++   }
++
++   return VK_SUCCESS;
++}
++
++static VkResult
++jarvis_gpu_init(struct jarvis_gpu *gpu)
++{
++   util_sparse_array_init(&gpu->shmem_array, sizeof(struct jarvis_gpu_shmem),
++                          1024);
++   util_sparse_array_init(&gpu->bo_array, sizeof(struct jarvis_gpu_bo), 1024);
++
++   mtx_init(&gpu->submit_mutex, mtx_plain);
++
++   const uint64_t render = jarvis_slot(JARVIS_SLOT_RENDER);
++   if (render == JARVIS_NO_CAP) {
++      if (VN_DEBUG(INIT))
++         vn_log(gpu->instance, "no render capability: no GPU to use");
++      return VK_ERROR_INITIALIZATION_FAILED;
++   }
++
++   uint64_t words[4] = { JARVIS_GPU_RENDER_OPEN, 0, 0, 0 };
++   if (jarvis_call(render, words, NULL, 0, NULL, 0, &gpu->context) < 0 ||
++       words[0] != JARVIS_GPU_OK || gpu->context == JARVIS_NO_CAP) {
++      gpu->context = JARVIS_NO_CAP;
++      if (VN_DEBUG(INIT))
++         vn_log(gpu->instance, "failed to open a context");
++      return VK_ERROR_INITIALIZATION_FAILED;
++   }
++
++   VkResult result = jarvis_gpu_init_capset(gpu);
++   if (result != VK_SUCCESS)
++      return result;
++
++   vn_renderer_shmem_cache_init(&gpu->shmem_cache, &gpu->base,
++                                jarvis_gpu_shmem_destroy_now);
++
++   jarvis_gpu_init_renderer_info(gpu);
++
++   gpu->base.ops.destroy = jarvis_gpu_destroy;
++   gpu->base.ops.submit = jarvis_gpu_submit;
++   gpu->base.ops.wait = jarvis_gpu_wait;
++
++   gpu->base.shmem_ops.create = jarvis_gpu_shmem_create;
++   gpu->base.shmem_ops.destroy = jarvis_gpu_shmem_destroy;
++
++   gpu->base.bo_ops.create_from_device_memory =
++      jarvis_gpu_bo_create_from_device_memory;
++   gpu->base.bo_ops.create_from_dma_buf = NULL;
++   gpu->base.bo_ops.destroy = jarvis_gpu_bo_destroy;
++   gpu->base.bo_ops.export_dma_buf = jarvis_gpu_bo_export_dma_buf;
++   gpu->base.bo_ops.export_sync_file =
++      vn_renderer_bo_export_sync_file_internal;
++   gpu->base.bo_ops.map = jarvis_gpu_bo_map;
++   gpu->base.bo_ops.flush = jarvis_gpu_bo_flush;
++   gpu->base.bo_ops.invalidate = jarvis_gpu_bo_invalidate;
++
++   gpu->base.sync_ops.create = jarvis_gpu_sync_create;
++   gpu->base.sync_ops.create_from_syncobj = NULL;
++   gpu->base.sync_ops.destroy = jarvis_gpu_sync_destroy;
++   gpu->base.sync_ops.export_syncobj = NULL;
++   gpu->base.sync_ops.reset = jarvis_gpu_sync_reset;
++   gpu->base.sync_ops.read = jarvis_gpu_sync_read;
++   gpu->base.sync_ops.write = jarvis_gpu_sync_write;
++
++   return VK_SUCCESS;
++}
++
++VkResult
++vn_renderer_create_jarvis(struct vn_instance *instance,
++                          const VkAllocationCallbacks *alloc,
++                          struct vn_renderer **renderer)
++{
++   struct jarvis_gpu *gpu = vk_zalloc(alloc, sizeof(*gpu), VN_DEFAULT_ALIGN,
++                                      VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
++   if (!gpu)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   gpu->instance = instance;
++   gpu->context = JARVIS_NO_CAP;
++
++   VkResult result = jarvis_gpu_init(gpu);
++   if (result != VK_SUCCESS) {
++      jarvis_gpu_destroy(&gpu->base, alloc);
++      return result;
++   }
++
++   *renderer = &gpu->base;
++
++   if (VN_DEBUG(INIT))
++      vn_log(gpu->instance, "jarvis backend initialized");
++
++   return VK_SUCCESS;
++}

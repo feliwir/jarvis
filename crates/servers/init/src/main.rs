@@ -1044,10 +1044,46 @@ fn start_gpu(
     {
         let _ = println!(
             checks.console,
-            "screen: the host's Vulkan, through a window of {} MiB",
-            device.window.1 >> 20
+            "screen: the host's Vulkan, through a window of {} MiB at {:#x}",
+            device.window.1 >> 20,
+            device.window.0
         );
         RENDER.store(render.to_raw(), core::sync::atomic::Ordering::Relaxed);
+        // DEBUG
+        let opened = buffer.call(render, [jarvis_proto::gpu::RENDER_OPEN, 0, 0, 0], None, 0);
+        let context = opened.as_ref().ok().and_then(|r| r.cap);
+        let _ = println!(checks.console, "DEBUG open: {:?}", opened.map(|r| (r.words, r.cap)));
+        if let Some(context) = context {
+            let blob = buffer.call(context, [jarvis_proto::gpu::RENDER_BLOB, 65536, 0, 1], None, 0);
+            let _ = println!(checks.console, "DEBUG blob: {:x?}", blob.as_ref().map(|r| (r.words, r.cap)));
+            if let Some(memory) = blob.ok().and_then(|r| r.cap) {
+                let mapped = map(memory, 0x0000_0051_0000_0000, 1 | 8);
+                let _ = println!(checks.console, "DEBUG map: {mapped:?}");
+                if mapped.is_ok() {
+                    // SAFETY: debug
+                    unsafe {
+                        (0x0000_0051_0000_0000 as *mut u32).write_volatile(0x1234_5678);
+                        let back = (0x0000_0051_0000_0000 as *const u32).read_volatile();
+                        let _ = println!(checks.console, "DEBUG read back {back:x}");
+                        for page in [1u64, 2, 15] {
+                            let at = (0x0000_0051_0000_0000 + page * 4096) as *mut u32;
+                            at.write_volatile(page as u32 + 7);
+                            let back = at.read_volatile();
+                            let _ = println!(checks.console, "DEBUG page {page} read back {back:x}");
+                        }
+                        let start = system_info().ticks;
+                        for i in 0..200_000u32 {
+                            ((0x0000_0051_0000_0000u64 + (i as u64 % 1024) * 4) as *mut u32).write_volatile(i);
+                        }
+                        let _ = println!(checks.console, "DEBUG 200000 writes took {} ticks of {} Hz", system_info().ticks - start, system_info().tick_hz);
+                        let _ = println!(checks.console, "DEBUG filling");
+                        core::ptr::write_bytes(0x0000_0051_0000_0000 as *mut u8, 0x5a, 65536);
+                        let back = (0x0000_0051_0000_8000 as *const u32).read_volatile();
+                        let _ = println!(checks.console, "DEBUG filled {back:x}");
+                    }
+                }
+            }
+        }
     }
     if checking() {
         let info = buffer.call(file.cap(), [jarvis_proto::gpu::INFO, 0, 0, 0], None, 0);
@@ -2264,6 +2300,7 @@ fn check_processes(
     }
 
     check_shell(buffer, manager, root, pipes, terminal, checks);
+    check_vulkan(buffer, manager, root, pipes, checks);
     // The model checks take many seconds; before a shell they are left
     // out (`cargo run-x86 -- checks` runs them).
     if !INTERACTIVE.load(core::sync::atomic::Ordering::Relaxed) {
@@ -2792,6 +2829,43 @@ fn index_manuals(
         let _ = println!(checks.console, "makewhatis: {said}");
     }
     checks.check(indexed, "index the manual pages");
+}
+
+/// On a machine with the host's Vulkan (and an image with the test
+/// program): a program asks the GPU to fill a buffer through its Vulkan
+/// driver and finds it filled.
+fn check_vulkan(
+    buffer: &mut MessageBuffer,
+    manager: jarvis_user::process::Manager,
+    root: File,
+    pipes: File,
+    checks: &mut Checks,
+) {
+    use jarvis_user::file::READ_ACCESS;
+    if RENDER.load(core::sync::atomic::Ordering::Relaxed) == u64::MAX {
+        return;
+    }
+    match root.open(buffer, "bin/vulkan-check", READ_ACCESS, 0) {
+        Ok(program) => program.close(),
+        Err(_) => return,
+    }
+    let mut output = [0u8; 4096];
+    let (n, status) = run_program(
+        buffer,
+        manager,
+        root,
+        pipes,
+        &["vulkan-check"],
+        b"",
+        &mut output,
+    );
+    for line in core::str::from_utf8(&output[..n]).unwrap_or("").lines() {
+        let _ = println!(checks.console, "{line}");
+    }
+    checks.check(
+        status.is_ok_and(|status| status.how == jarvis_user::process::EXITED && status.value == 0),
+        "the host's GPU fills a buffer for a Vulkan program",
+    );
 }
 
 /// Runs `args` (a program in /bin and its arguments) as root with `input`

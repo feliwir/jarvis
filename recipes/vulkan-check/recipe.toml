@@ -1,0 +1,17 @@
+# vulkan-check: asks the GPU to fill a buffer, for the boot checks on
+# machines with the host's Vulkan (JARVIS_GPU=venus).
+[package]
+version = "0.0.1"
+description = "A Vulkan test program for the boot checks"
+
+[source]
+# Jarvis's own: built from this repository.
+path = "apps/tests/vulkan-check"
+
+[build]
+template = "script"
+dependencies = ["mesa"]
+script = """
+"$CC" -O2 -Wall $CPPFLAGS "$SOURCE/main.c" -o vulkan-check $LDFLAGS -lvulkan
+install -D -m 755 vulkan-check "$STAGE/bin/vulkan-check"
+"""

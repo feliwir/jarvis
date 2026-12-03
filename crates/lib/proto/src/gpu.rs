@@ -86,7 +86,7 @@ pub const SUBMIT_MORE: u64 = 1;
 /// A sync point in message data, in bytes.
 pub const SYNC_POINT: usize = 16;
 /// Most sync points in one message.
-pub const SYNC_POINTS_MAX: usize = 64;
+pub const SYNC_POINTS_MAX: usize = 256;
 /// Most bytes of commands in one submission, [`SUBMIT_MORE`] included.
 pub const COMMANDS_MAX: usize = 256 * 1024;
 /// [`RENDER_BLOB`] flags, as the device names them.

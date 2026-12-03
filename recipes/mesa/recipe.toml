@@ -1,0 +1,91 @@
+# Mesa's Venus driver: Vulkan for programs, on the host's GPU. The driver
+# encodes a program's Vulkan commands and Jarvis's virtio-gpu driver
+# carries them to the host's renderer (see crates/drivers/virtio-gpu).
+#
+# Nothing else of Mesa is built. Programs are linked statically, so the
+# driver is a library (libvulkan.a) and takes the Vulkan loader's place:
+# a program calls vkGetInstanceProcAddr and gets the driver's functions.
+#
+# The build needs meson, ninja and Python's mako and yaml modules on the
+# host; where the modules are missing they are installed into the build
+# directory with pip.
+[package]
+version = "26.3.1"
+description = "Vulkan on the host's GPU: Mesa's Venus driver"
+license = "MIT"
+
+[source]
+tar = "https://archive.mesa3d.org/mesa-26.3.1.tar.xz"
+sha256 = "4e4e438eac7b840a9383988cbb7c08dad8041da544b9319fc26d319fa7348961"
+# Jarvis as a system Mesa knows (through relibc, which says __redox__),
+# the driver as a static library, and its renderer backend for Jarvis
+# (src/virtio/vulkan/vn_renderer_jarvis.c) in place of Linux's DRM one.
+patches = ["jarvis.patch"]
+
+[build]
+template = "script"
+dependencies = ["venus-protocol"]
+script = """
+if ! python3 -c 'import mako, yaml, packaging' 2>/dev/null; then
+    python3 -m venv python
+    python/bin/pip --quiet install mako==1.4.3 pyyaml==6.0.4 packaging==26.4
+    PATH="$BUILD/python/bin:$PATH"
+fi
+# The protocol, where meson looks for the subproject.
+cp -a "$SYSROOT/share/venus-protocol" "$SOURCE/subprojects/venus-protocol-1.1.3"
+# Mesa is a C and C++ project to meson, though nothing built here is
+# C++ (Jarvis has no C++ library): a compiler for meson to find.
+cat > c++ <<CXX
+#!/bin/sh
+resource="\\$(clang -print-resource-dir)"
+flags="--target=x86_64-unknown-linux-gnu -nostdinc -nostdinc++ -isystem \\$resource/include -isystem $ROOT/target/sysroot/include -U__linux__ -D__redox__ -fno-pic"
+for arg in "\\$@"; do
+    case \\$arg in -c|-E|-S|-M|-MM) exec clang++ \\$flags "\\$@" ;; esac
+done
+lib="$ROOT/target/sysroot/lib"
+exec clang++ \\$flags -static -nostdlib -fuse-ld=bfd -L"\\$lib" "\\$lib/crt0.o" "\\$lib/crti.o" "\\$@" -lc -lgcc_eh "\\$lib/crtn.o"
+CXX
+chmod +x c++
+cat > cross.ini <<CROSS
+[binaries]
+c = '$CC'
+cpp = '$BUILD/c++'
+ar = 'ar'
+strip = 'strip'
+pkg-config = 'pkg-config'
+
+[host_machine]
+system = 'jarvis'
+cpu_family = 'x86_64'
+cpu = 'x86_64'
+endian = 'little'
+
+[properties]
+needs_exe_wrapper = true
+CROSS
+meson setup mesa "$SOURCE" --cross-file cross.ini --wrap-mode=nodownload \
+    -Dprefix=/ -Dbuildtype=release -Ddefault_library=static \
+    -Dvulkan-drivers=virtio -Dgallium-drivers= -Dplatforms= -Dvideo-codecs= \
+    -Dopengl=false -Dglx=disabled -Degl=disabled -Dgbm=disabled \
+    -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled -Dzlib=disabled \
+    -Dzstd=disabled -Dexpat=disabled -Dxmlconfig=disabled \
+    -Dshader-cache=disabled -Dvalgrind=disabled -Dlibunwind=disabled \
+    -Dbuild-tests=false > setup.log || { tail -n 40 setup.log >&2; exit 1; }
+ninja -C mesa -j "$JOBS" src/virtio/vulkan/libvulkan_virtio.a > build.log \
+    || { tail -n 60 build.log >&2; exit 1; }
+install -D -m 644 mesa/src/virtio/vulkan/libvulkan_virtio.a "$STAGE/lib/libvulkan.a"
+mkdir -p "$STAGE/include"
+cp -a "$SOURCE/include/vulkan" "$SOURCE/include/vk_video" "$STAGE/include/"
+mkdir -p "$STAGE/lib/pkgconfig"
+cat > "$STAGE/lib/pkgconfig/vulkan.pc" <<PC
+prefix=/
+libdir=\\${prefix}lib
+includedir=\\${prefix}include
+
+Name: vulkan
+Description: Vulkan on the host's GPU (Mesa's Venus driver)
+Version: 26.3.1
+Libs: -L\\${libdir} -lvulkan
+Cflags: -I\\${includedir}
+PC
+"""
