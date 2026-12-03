@@ -112,9 +112,9 @@ impl Manager {
         Ok(reply.words[1])
     }
 
-    /// [`spawn`](Self::spawn) of the program found at `path` (absolute,
-    /// from the root it gets): one linked dynamically needs it, because
-    /// its dynamic linker reads the program from there.
+    /// [`spawn_with`](Self::spawn_with) of the program found at `path`
+    /// (absolute, from the root it gets): one linked dynamically needs
+    /// it, because its dynamic linker reads the program from there.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_at(
         self,
@@ -125,11 +125,12 @@ impl Manager {
         env: &[&str],
         directory: &str,
         files: &[(u64, CapId)],
+        special: &[(u64, CapId, Rights)],
     ) -> Result<u64, Error> {
         if path.len() > crate::syscall::MESSAGE_DATA_MAX {
             return Err(Error::Process(ProcessError::BadRequest));
         }
-        self.prepare(buffer, args, env, directory, files, &[])?;
+        self.prepare(buffer, args, env, directory, files, special)?;
         buffer.data_mut()[..path.len()].copy_from_slice(path.as_bytes());
         let reply = self.call(
             buffer,

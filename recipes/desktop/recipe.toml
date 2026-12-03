@@ -1,6 +1,9 @@
 [package]
 version = "0.0.1"
 description = "The desktop: Wayland compositor and shell"
+# The Vulkan loader, and the driver it loads: the desktop draws on the GPU
+# when there is one.
+dependencies = ["vulkan-loader", "mesa"]
 
 [source]
 # Jarvis's own: built from this repository.
@@ -8,6 +11,10 @@ path = "apps/desktop/desktop"
 
 [build]
 template = "cargo"
+linking = "dynamic"
 
 [build.cargo]
 package = "desktop"
+# wgpu's Vulkan backend, which wgpu's build scripts turn on only for
+# systems they know (Windows, Linux, Android, FreeBSD).
+rustflags = ["--cfg", "vulkan"]

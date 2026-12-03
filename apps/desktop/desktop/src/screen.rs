@@ -28,6 +28,11 @@ pub struct Screen {
     hotspot: (i32, i32),
     /// Where the pointer's picture is on the screen now (top left).
     cursor_at: Option<(i32, i32)>,
+    /// The screen driven by the GPU, when frames are drawn there: they
+    /// are shown without coming back to memory, and `back` is not used.
+    display: Option<gfx::Display>,
+    /// The GPU stopped showing frames: the next frame must be whole.
+    lost_display: bool,
 }
 
 /// Where a drawn frame is shown.
@@ -111,6 +116,8 @@ impl Screen {
             cursor_size: (0, 0),
             hotspot: (0, 0),
             cursor_at: None,
+            display: None,
+            lost_display: false,
         }
     }
 
@@ -171,7 +178,22 @@ impl Screen {
             Err(error) => eprintln!("desktop: {error}"),
         }
         eprintln!("desktop: the screen through its driver, {width}x{height}");
-        Ok(Self::new(width, height, Some(back), Output::Driver(driver)))
+        let mut screen = Self::new(width, height, Some(back), Output::Driver(driver));
+        // The frame made above set the screen's size; the GPU shows frames
+        // of that size there, if it can.
+        match gfx::Display::open() {
+            Ok(display) if (display.width(), display.height()) == (width as u16, height as u16) => {
+                eprintln!("desktop: frames drawn and shown on the GPU");
+                screen.display = Some(display);
+            }
+            Ok(display) => eprintln!(
+                "desktop: the GPU's screen is {}x{}, not {width}x{height}",
+                display.width(),
+                display.height()
+            ),
+            Err(why) => eprintln!("desktop: frames through memory: {why}"),
+        }
+        Ok(screen)
     }
 
     #[cfg(target_os = "redox")]
@@ -254,6 +276,10 @@ impl Screen {
 
     /// Renders `canvas` and shows it, with the pointer at `pointer`.
     pub fn present(&mut self, canvas: &mut Canvas, pointer: (i32, i32)) {
+        if self.show(canvas, 0, 0) {
+            self.move_cursor(pointer);
+            return;
+        }
         let stride = self.width as usize * 4;
         canvas.finish_bgra(self.back, stride);
         match &mut self.output {
@@ -283,6 +309,10 @@ impl Screen {
         let x1 = (region.x1 as usize).min(self.width as usize);
         let y1 = (region.y1 as usize).min(self.height as usize);
         if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        if self.show(canvas, x0, y0) {
+            self.move_cursor(pointer);
             return;
         }
         canvas.finish_bgra(&mut self.back[y0 * stride + x0 * 4..], stride);
@@ -323,6 +353,31 @@ impl Screen {
             self.blit(at, true);
             self.cursor_at = Some(at);
         }
+    }
+
+    /// Shows `canvas` at `x`, `y` through the GPU, if it drives the
+    /// screen. When that fails, it no longer does: frames go through
+    /// memory from then on, and the first of them must be whole (see
+    /// [`Self::take_lost_display`]).
+    fn show(&mut self, canvas: &mut Canvas, x: usize, y: usize) -> bool {
+        let Some(display) = &mut self.display else {
+            return false;
+        };
+        match display.show(canvas, x as u16, y as u16) {
+            Ok(()) => true,
+            Err(why) => {
+                eprintln!("desktop: the GPU stopped showing frames: {why}");
+                self.display = None;
+                self.lost_display = true;
+                false
+            }
+        }
+    }
+
+    /// Whether the GPU stopped showing frames since the last call: then
+    /// the whole screen must be drawn again.
+    pub fn take_lost_display(&mut self) -> bool {
+        std::mem::take(&mut self.lost_display)
     }
 
     /// Moves the pointer to `pointer` without drawing the frame again. On
@@ -396,6 +451,12 @@ impl Screen {
 
     /// The last frame as RGBA, for screenshots.
     pub fn rgba(&self) -> Vec<u8> {
+        if let Some(display) = &self.display {
+            match display.rgba() {
+                Ok(pixels) => return pixels,
+                Err(why) => eprintln!("desktop: reading the screen back: {why}"),
+            }
+        }
         let mut out = self.back.to_vec();
         for pixel in out.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);

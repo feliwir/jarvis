@@ -434,7 +434,10 @@ impl Desktop {
         );
         // The windows' pictures are theirs alone again, to change in place
         // when their clients draw.
-        canvas.forget();
+        self.canvas.forget();
+        if self.screen.take_lost_display() {
+            self.damage_all();
+        }
     }
 }
 

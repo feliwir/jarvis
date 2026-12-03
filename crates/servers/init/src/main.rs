@@ -2945,6 +2945,7 @@ fn run_program(
         &["PATH=/bin", "HOME=/"],
         "/",
         &files[..count],
+        &[],
     );
     program.close();
     in_reader.close();
@@ -3256,9 +3257,11 @@ fn start_desktop(
         special[1] = (jarvis_proto::process::SLOT_GPU, gpu, Rights::SEND);
         special_count = 2;
     }
-    let started = manager.spawn_with(
+    // From its path: it is linked dynamically (it draws on the GPU).
+    let started = manager.spawn_at(
         buffer,
         program,
+        "/bin/desktop",
         &["desktop"],
         &env[..env_count],
         "/",
