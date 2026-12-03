@@ -182,6 +182,8 @@ programs on top.
 | `tools/build-relibc.sh` | Fetches relibc at a pinned commit and builds it for Jarvis, with its C headers (needs `cbindgen`) |
 | `tools/jarvis-ld.sh` | Links a Rust program against relibc for Jarvis: statically, or dynamically when rustc asks for a PIE |
 | `tools/jarvis-cc.sh` | A C compiler for Jarvis (clang with relibc's headers, position-independent code; linking statically, dynamically with `JARVIS_LINK=dynamic`, or a library with `-shared`): cook's C templates use it, and it works as `CC` for any C program (`--host=x86_64-unknown-redox`) |
+| `tools/jarvis-c++.sh` | The C++ compiler for Jarvis: clang++ as `jarvis-cc.sh` sets up clang, with LLVM's libc++, libc++abi and libunwind (`recipes/llvm-runtimes`); programs link them statically, or with `JARVIS_LINK=dynamic` against `libc++.so.1` |
+| `tools/cook/jarvis-meson.ini` | Meson's cross file for Jarvis (with `jarvis-meson-native.ini` for what runs on the build machine) |
 | `tools/test-tls` | The host side of the TLS check: a test-only certificate and a server QEMU starts per connection |
 | `tools/fetch-model.sh` | Downloads the pinned language models into `disk/models`: Qwen3-4B-Instruct-2507 and Qwen2.5-1.5B-Instruct for the assistant, SmolLM2-135M for quick tests |
 
@@ -263,6 +265,20 @@ statically. The boot checks run a C program (`dynamic-check`: its
 library, constructors, thread-locals in threads, a plugin loaded with
 `dlopen`) and a Rust one (`dynamic-rust`) linked so.
 
+**C++.** The C++ library is LLVM's, the same version as the host's
+clang (`recipes/llvm-runtimes`): libc++, with libc++abi for exceptions
+and RTTI and libunwind to unwind. `libc++.so.1` holds all three; a
+program linked statically takes their archives. A recipe that builds
+C++ depends on `llvm-runtimes` and gets `tools/jarvis-c++.sh` as `CXX`
+(and in cook's CMake and meson cross files). The patch makes Jarvis a
+platform libc++ knows: POSIX threads, and the locale functions relibc
+lacks over the ones it has (relibc knows the C locale and UTF-8). A
+program linked statically finds its unwind tables through relibc's
+`dl_iterate_phdr`, which reports the program itself when there is no
+dynamic linker. The boot checks run `cxx-check`, linked both ways:
+exceptions through destructors, across a shared library and out of
+threads, RTTI, containers, `std::format`, streams and threads.
+
 ## Vulkan on the host's GPU
 
 With `JARVIS_GPU=venus`, programs on Jarvis have a Vulkan driver: Mesa's
@@ -312,12 +328,21 @@ the GPU, without reading them back:
   goes to the swapchain. When it cannot be opened, or stops working, the
   desktop renders into the driver's frame in memory as before.
 
-Not there yet: client windows on the GPU (they draw on the CPU into
-shared memory; a Wayland buffer protocol for GPU memory would let them
-draw on the GPU and the desktop compose them there), sharing
-the host's memory
-or sync points between programs, and a C++ library, so Mesa's other
-drivers and its shader compilers cannot be built. Waits with a timeout
+**Vulkan in Wayland windows.** Mesa is built with its Wayland platform
+over libwayland's client library (`recipes/wayland`, without the server
+side, whose event loop needs Linux's signalfd and timerfd). The desktop
+takes no dma-bufs, so on Jarvis every device presents as software
+rasterizers do: each image is copied on the GPU into a buffer in the
+host's memory, and presenting copies that into the window's `wl_shm`
+buffer. Khronos's Vulkan-Tools (`recipes/vulkan-tools`, in the default
+image) run this way: `vkcube` and `vkcubepp` open a window on the
+desktop (`--wsi display` takes the whole screen), and `vulkaninfo`
+lists what the drivers offer. Their mock driver, which draws nothing, is
+only used when named: `VK_DRIVER_FILES=/share/vulkan/mock/VkICD_mock_icd.json`.
+
+Not there yet: client windows on the GPU without the copies (a Wayland
+buffer protocol for GPU memory would let the desktop compose them there),
+sharing the host's memory or sync points between programs. Waits with a timeout
 poll; only one without a limit sleeps until the host is done. Memory
 shared with the host cannot be the buffer of a system call (a program
 reads a file into memory of its own and copies).
@@ -326,7 +351,9 @@ reads a file into memory of its own and copies).
 
 Needs the Rust toolchain from `rust-toolchain.toml` (installed automatically by
 rustup), `git`, `clang`, `cmake`, `perl`, `cbindgen` (`cargo install cbindgen`,
-for relibc's C headers), `meson` (1.5 or newer) and `ninja` (for Mesa),
+for relibc's C headers), compiler-rt's builtins for clang (`libclang-rt-dev`),
+`meson` (1.5 or newer), `ninja`, `pkg-config`, expat (`libexpat1-dev`) and
+`wayland-scanner` (`libwayland-dev`) for Mesa and Wayland,
 and for running:
 
 ```
@@ -455,7 +482,10 @@ capabilities it needs, and verifies the outcome:
   pixels in a memory file) and writes its screen out: the window and the
   top bar must be on it, and its frames must have gone to the screen
   through the driver. With `JARVIS_GPU=venus`, `vulkan-check` has the
-  host's GPU fill a buffer through Vulkan, and `vulkan-rust` finds it. `hello` checks poll and epoll, memory files and
+  host's GPU fill a buffer through Vulkan, and `vulkan-rust` finds it;
+  in every mode `vulkaninfo` finds the mock Vulkan driver through the
+  loader, and with the host's GPU the desktop runs `vkcube`, whose window
+  (drawn with Vulkan, shown through `wl_shm`) must be on the screen. `hello` checks poll and epoll, memory files and
   Unix sockets with a descriptor passed between two processes.
 - **Network.** The network server gets an address from QEMU by DHCP.
   **hello** connects over TCP to an echo service QEMU provides from the
