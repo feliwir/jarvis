@@ -1,7 +1,8 @@
-diff a/include/drm-uapi/drm.h b/include/drm-uapi/drm.h
+diff --git a/include/drm-uapi/drm.h b/include/drm-uapi/drm.h
+index ceb0f9e..dcb2899 100644
 --- a/include/drm-uapi/drm.h
 +++ b/include/drm-uapi/drm.h
-@@ -45,7 +45,7 @@
+@@ -45,7 +45,7 @@ typedef unsigned int drm_handle_t;
  
  #include <stdint.h>
  #include <sys/types.h>
@@ -10,10 +11,11 @@ diff a/include/drm-uapi/drm.h b/include/drm-uapi/drm.h
  #include <sys/ioctl.h>
  #else
  #include <sys/ioccom.h>
-diff a/meson.build b/meson.build
+diff --git a/meson.build b/meson.build
+index 59d30c8..cfa1623 100644
 --- a/meson.build
 +++ b/meson.build
-@@ -1746,8 +1746,9 @@
+@@ -1746,8 +1746,9 @@ endif
  
  with_c11_threads = false
  if cc.has_function('thrd_create', prefix: '#include <threads.h>')
@@ -25,7 +27,8 @@ diff a/meson.build b/meson.build
      pre_args += '-DHAVE_THRD_CREATE'
      with_c11_threads = true
    endif
-diff a/src/util/detect_os.h b/src/util/detect_os.h
+diff --git a/src/util/detect_os.h b/src/util/detect_os.h
+index 7403724..af04530 100644
 --- a/src/util/detect_os.h
 +++ b/src/util/detect_os.h
 @@ -86,6 +86,12 @@
@@ -51,10 +54,11 @@ diff a/src/util/detect_os.h b/src/util/detect_os.h
  #ifndef DETECT_OS_ANDROID
  #define DETECT_OS_ANDROID 0
  #endif
-diff a/src/util/memstream.c b/src/util/memstream.c
+diff --git a/src/util/memstream.c b/src/util/memstream.c
+index 74048f4..a7a2170 100644
 --- a/src/util/memstream.c
 +++ b/src/util/memstream.c
-@@ -69,6 +69,12 @@
+@@ -69,6 +69,12 @@ u_memstream_open(struct u_memstream *mem, char **bufp, size_t *sizep)
     }
  
     return success;
@@ -67,10 +71,11 @@ diff a/src/util/memstream.c b/src/util/memstream.c
  #else
     FILE *const f = open_memstream(bufp, sizep);
     mem->f = f;
-diff a/src/util/meson.build b/src/util/meson.build
+diff --git a/src/util/meson.build b/src/util/meson.build
+index 72d8660..eff03a7 100644
 --- a/src/util/meson.build
 +++ b/src/util/meson.build
-@@ -89,7 +89,6 @@
+@@ -89,7 +89,6 @@ files_mesa_util = files(
    'perf/u_trace_priv.h',
    'u_process.c',
    'u_process.h',
@@ -78,7 +83,7 @@ diff a/src/util/meson.build b/src/util/meson.build
    'u_qsort.h',
    'rwlock.c',
    'rwlock.h',
-@@ -123,11 +122,8 @@
+@@ -123,11 +122,8 @@ files_mesa_util = files(
    'strndup.h',
    'strtod.c',
    'strtod.h',
@@ -90,7 +95,7 @@ diff a/src/util/meson.build b/src/util/meson.build
    'texcompress_astc.h',
    'timespec.h',
    'u_atomic.c',
-@@ -213,6 +209,15 @@
+@@ -213,6 +209,15 @@ else
    files_mesa_util += files('cache_ops_null.c')
  endif
  
@@ -106,7 +111,8 @@ diff a/src/util/meson.build b/src/util/meson.build
  files_drirc = files('00-mesa-defaults.conf')
  devenv.set('DRIRC_CONFIGDIR', meson.current_source_dir())
  
-diff a/src/util/os_misc.c b/src/util/os_misc.c
+diff --git a/src/util/os_misc.c b/src/util/os_misc.c
+index ea73839..abb9ff8 100644
 --- a/src/util/os_misc.c
 +++ b/src/util/os_misc.c
 @@ -60,7 +60,7 @@
@@ -118,7 +124,8 @@ diff a/src/util/os_misc.c b/src/util/os_misc.c
  #  include <unistd.h>
  #elif DETECT_OS_OPENBSD || DETECT_OS_FREEBSD
  #  include <sys/resource.h>
-diff a/src/util/u_debug.c b/src/util/u_debug.c
+diff --git a/src/util/u_debug.c b/src/util/u_debug.c
+index 002ae5f..e178b7e 100644
 --- a/src/util/u_debug.c
 +++ b/src/util/u_debug.c
 @@ -36,6 +36,7 @@
@@ -129,10 +136,11 @@ diff a/src/util/u_debug.c b/src/util/u_debug.c
  
  #ifdef _WIN32
  #include <windows.h>
-diff a/src/virtio/vulkan/meson.build b/src/virtio/vulkan/meson.build
+diff --git a/src/virtio/vulkan/meson.build b/src/virtio/vulkan/meson.build
+index ff48d24..2d65c3b 100644
 --- a/src/virtio/vulkan/meson.build
 +++ b/src/virtio/vulkan/meson.build
-@@ -124,7 +124,9 @@
+@@ -124,7 +124,9 @@ vn_link_args = [
  
  vn_libs = []
  
@@ -143,10 +151,20 @@ diff a/src/virtio/vulkan/meson.build b/src/virtio/vulkan/meson.build
    libvn_files += files('vn_renderer_vtest.c')
  endif
  
-diff a/src/virtio/vulkan/vn_common.h b/src/virtio/vulkan/vn_common.h
+@@ -138,7 +140,7 @@ endif
+ 
+ if with_platform_wayland or with_platform_x11 or \
+    (system_has_kms_drm and not with_platform_android) or \
+-   with_platform_windows
++   with_platform_windows or host_machine.system() == 'jarvis'
+   libvn_files += files('vn_wsi.c')
+   vn_c_args += '-DVN_USE_WSI_PLATFORM'
+ endif
+diff --git a/src/virtio/vulkan/vn_common.h b/src/virtio/vulkan/vn_common.h
+index 86235f6..7c72019 100644
 --- a/src/virtio/vulkan/vn_common.h
 +++ b/src/virtio/vulkan/vn_common.h
-@@ -648,6 +648,9 @@
+@@ -648,6 +648,9 @@ vn_gettid(void)
     return syscall(SYS_thr_self);
  #elif DETECT_OS_WINDOWS
     return GetCurrentThreadId();
@@ -156,10 +174,28 @@ diff a/src/virtio/vulkan/vn_common.h b/src/virtio/vulkan/vn_common.h
  #else
     return syscall(SYS_gettid);
  #endif
-diff a/src/virtio/vulkan/vn_renderer.h b/src/virtio/vulkan/vn_renderer.h
+diff --git a/src/virtio/vulkan/vn_instance.c b/src/virtio/vulkan/vn_instance.c
+index 3af0561..756de00 100644
+--- a/src/virtio/vulkan/vn_instance.c
++++ b/src/virtio/vulkan/vn_instance.c
+@@ -59,7 +59,11 @@ static const struct vk_instance_extension_table
+ #ifndef VK_USE_PLATFORM_WIN32_KHR
+       .EXT_headless_surface = true,
+ #endif
+-#ifdef VK_USE_PLATFORM_DISPLAY_KHR
++#if defined(VK_USE_PLATFORM_DISPLAY_KHR) && DETECT_OS_JARVIS
++      /* the screen, without DRM: wsi_common_jarvis.c */
++      .KHR_display = true,
++      .KHR_get_display_properties2 = true,
++#elif defined(VK_USE_PLATFORM_DISPLAY_KHR)
+       .KHR_display = true,
+       .KHR_get_display_properties2 = true,
+       .EXT_direct_mode_display = true,
+diff --git a/src/virtio/vulkan/vn_renderer.h b/src/virtio/vulkan/vn_renderer.h
+index ea224ea..a36a6a5 100644
 --- a/src/virtio/vulkan/vn_renderer.h
 +++ b/src/virtio/vulkan/vn_renderer.h
-@@ -225,12 +225,19 @@
+@@ -225,12 +225,37 @@ vn_renderer_create_vtest(struct vn_instance *instance,
                           const VkAllocationCallbacks *alloc,
                           struct vn_renderer **renderer);
  
@@ -167,6 +203,24 @@ diff a/src/virtio/vulkan/vn_renderer.h b/src/virtio/vulkan/vn_renderer.h
 +vn_renderer_create_jarvis(struct vn_instance *instance,
 +                          const VkAllocationCallbacks *alloc,
 +                          struct vn_renderer **renderer);
++
++#if DETECT_OS_JARVIS
++/* The screen, for a renderer whose context was opened on the screen's
++ * capability (the display server's): its size, and showing a blob on it.
++ */
++VkResult
++vn_renderer_jarvis_screen(struct vn_renderer *renderer,
++                          uint32_t *width,
++                          uint32_t *height);
++
++VkResult
++vn_renderer_jarvis_scanout(struct vn_renderer *renderer,
++                           uint32_t res_id,
++                           uint32_t width,
++                           uint32_t height,
++                           uint32_t stride,
++                           uint32_t format);
++#endif
 +
  static inline VkResult
  vn_renderer_create(struct vn_instance *instance,
@@ -180,10 +234,12 @@ diff a/src/virtio/vulkan/vn_renderer.h b/src/virtio/vulkan/vn_renderer.h
     VkResult result;
     if (VN_DEBUG(VTEST)) {
        result = vn_renderer_create_vtest(instance, alloc, renderer);
-diff a/src/virtio/vulkan/vn_renderer_jarvis.c b/src/virtio/vulkan/vn_renderer_jarvis.c
---- a/src/virtio/vulkan/vn_renderer_jarvis.c
+diff --git a/src/virtio/vulkan/vn_renderer_jarvis.c b/src/virtio/vulkan/vn_renderer_jarvis.c
+new file mode 100644
+index 0000000..65fd419
+--- /dev/null
 +++ b/src/virtio/vulkan/vn_renderer_jarvis.c
-@@ -0,0 +1,685 @@
+@@ -0,0 +1,747 @@
 +/*
 + * Copyright 2026 The Jarvis authors
 + * SPDX-License-Identifier: MIT
@@ -237,6 +293,7 @@ diff a/src/virtio/vulkan/vn_renderer_jarvis.c b/src/virtio/vulkan/vn_renderer_ja
 +jarvis_cap_delete(uint64_t cap);
 +
 +#define JARVIS_NO_CAP UINT64_MAX
++#define JARVIS_SLOT_GPU ((UINT64_C(1) << 32) + 8)
 +#define JARVIS_SLOT_RENDER ((UINT64_C(1) << 32) + 9)
 +#define JARVIS_MESSAGE_MAX 4096
 +#define JARVIS_MAP_WRITE 1
@@ -255,6 +312,8 @@ diff a/src/virtio/vulkan/vn_renderer_jarvis.c b/src/virtio/vulkan/vn_renderer_ja
 +#define JARVIS_GPU_SYNC_READ 147
 +#define JARVIS_GPU_SYNC_WRITE 148
 +#define JARVIS_GPU_SYNC_WAIT 149
++#define JARVIS_GPU_RENDER_SCREEN 150
++#define JARVIS_GPU_RENDER_SCANOUT 151
 +#define JARVIS_GPU_SUBMIT_MORE 1
 +#define JARVIS_GPU_SYNC_POINT 16
 +#define JARVIS_GPU_SYNC_POINTS_MAX 256
@@ -282,6 +341,8 @@ diff a/src/virtio/vulkan/vn_renderer_jarvis.c b/src/virtio/vulkan/vn_renderer_ja
 +
 +   /* the context */
 +   uint64_t context;
++   /* opened on the screen's capability: it may show blobs there */
++   bool screen;
 +
 +   struct virgl_renderer_capset_venus capset;
 +
@@ -789,16 +850,30 @@ diff a/src/virtio/vulkan/vn_renderer_jarvis.c b/src/virtio/vulkan/vn_renderer_ja
 +
 +   mtx_init(&gpu->submit_mutex, mtx_plain);
 +
++   /* The display server has the screen's capability: a context opened
++    * there may show its memory on the screen too.
++    */
++   const uint64_t screen = jarvis_slot(JARVIS_SLOT_GPU);
++   if (screen != JARVIS_NO_CAP) {
++      uint64_t words[4] = { JARVIS_GPU_RENDER_OPEN, 0, 0, 0 };
++      if (jarvis_call(screen, words, NULL, 0, NULL, 0, &gpu->context) >= 0 &&
++          words[0] == JARVIS_GPU_OK && gpu->context != JARVIS_NO_CAP)
++         gpu->screen = true;
++      else
++         gpu->context = JARVIS_NO_CAP;
++   }
++
 +   const uint64_t render = jarvis_slot(JARVIS_SLOT_RENDER);
-+   if (render == JARVIS_NO_CAP) {
++   if (gpu->context == JARVIS_NO_CAP && render == JARVIS_NO_CAP) {
 +      if (VN_DEBUG(INIT))
 +         vn_log(gpu->instance, "no render capability: no GPU to use");
 +      return VK_ERROR_INITIALIZATION_FAILED;
 +   }
 +
 +   uint64_t words[4] = { JARVIS_GPU_RENDER_OPEN, 0, 0, 0 };
-+   if (jarvis_call(render, words, NULL, 0, NULL, 0, &gpu->context) < 0 ||
-+       words[0] != JARVIS_GPU_OK || gpu->context == JARVIS_NO_CAP) {
++   if (gpu->context == JARVIS_NO_CAP &&
++       (jarvis_call(render, words, NULL, 0, NULL, 0, &gpu->context) < 0 ||
++        words[0] != JARVIS_GPU_OK || gpu->context == JARVIS_NO_CAP)) {
 +      gpu->context = JARVIS_NO_CAP;
 +      if (VN_DEBUG(INIT))
 +         vn_log(gpu->instance, "failed to open a context");
@@ -869,10 +944,54 @@ diff a/src/virtio/vulkan/vn_renderer_jarvis.c b/src/virtio/vulkan/vn_renderer_ja
 +
 +   return VK_SUCCESS;
 +}
-diff a/src/virtio/vulkan/vn_ring.c b/src/virtio/vulkan/vn_ring.c
++
++VkResult
++vn_renderer_jarvis_screen(struct vn_renderer *renderer,
++                          uint32_t *width,
++                          uint32_t *height)
++{
++   struct jarvis_gpu *gpu = (struct jarvis_gpu *)renderer;
++   if (!gpu->screen)
++      return VK_ERROR_INITIALIZATION_FAILED;
++
++   uint64_t words[4] = { JARVIS_GPU_RENDER_SCREEN, 0, 0, 0 };
++   if (jarvis_gpu_call(gpu, words, NULL, 0, NULL) != JARVIS_GPU_OK)
++      return VK_ERROR_INITIALIZATION_FAILED;
++
++   *width = words[1];
++   *height = words[2];
++   return VK_SUCCESS;
++}
++
++VkResult
++vn_renderer_jarvis_scanout(struct vn_renderer *renderer,
++                           uint32_t res_id,
++                           uint32_t width,
++                           uint32_t height,
++                           uint32_t stride,
++                           uint32_t format)
++{
++   struct jarvis_gpu *gpu = (struct jarvis_gpu *)renderer;
++   if (!gpu->screen)
++      return VK_ERROR_SURFACE_LOST_KHR;
++
++   uint64_t words[4] = {
++      JARVIS_GPU_RENDER_SCANOUT,
++      res_id,
++      width | (uint64_t)height << 32,
++      stride | (uint64_t)format << 32,
++   };
++   if (jarvis_gpu_call(gpu, words, NULL, 0, NULL) != JARVIS_GPU_OK) {
++      vn_log(gpu->instance, "failed to show blob %u on the screen", res_id);
++      return VK_ERROR_SURFACE_LOST_KHR;
++   }
++   return VK_SUCCESS;
++}
+diff --git a/src/virtio/vulkan/vn_ring.c b/src/virtio/vulkan/vn_ring.c
+index 8b4b9f0..ab1d8af 100644
 --- a/src/virtio/vulkan/vn_ring.c
 +++ b/src/virtio/vulkan/vn_ring.c
-@@ -480,6 +480,13 @@
+@@ -480,6 +480,13 @@ vn_ring_submit_internal(struct vn_ring *ring,
      * calls (non-trivial since submitted via virtio-gpu kernel).
      */
     if (status & VK_RING_STATUS_IDLE_BIT_MESA) {
@@ -886,3 +1005,922 @@ diff a/src/virtio/vulkan/vn_ring.c b/src/virtio/vulkan/vn_ring.c
        const int64_t now = os_time_get_nano();
        if (os_time_timeout(ring->last_notify, ring->next_notify, now)) {
           ring->last_notify = now;
+diff --git a/src/virtio/vulkan/vn_wsi.c b/src/virtio/vulkan/vn_wsi.c
+index 0721e05..b0b8b44 100644
+--- a/src/virtio/vulkan/vn_wsi.c
++++ b/src/virtio/vulkan/vn_wsi.c
+@@ -128,6 +128,35 @@ vn_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
+       &physical_dev->instance->base.vk, pName);
+ }
+ 
++#if DETECT_OS_JARVIS
++static VkResult
++vn_wsi_jarvis_screen(VkPhysicalDevice physicalDevice,
++                     uint32_t *width,
++                     uint32_t *height)
++{
++   struct vn_physical_device *physical_dev =
++      vn_physical_device_from_handle(physicalDevice);
++   return vn_renderer_jarvis_screen(physical_dev->instance->renderer, width,
++                                    height);
++}
++
++static VkResult
++vn_wsi_jarvis_scanout(VkDevice device,
++                      VkDeviceMemory memory,
++                      uint32_t width,
++                      uint32_t height,
++                      uint32_t stride,
++                      uint32_t format)
++{
++   struct vn_device *dev = vn_device_from_handle(device);
++   struct vn_device_memory *mem = vn_device_memory_from_handle(memory);
++   if (!mem->base_bo)
++      return VK_ERROR_SURFACE_LOST_KHR;
++   return vn_renderer_jarvis_scanout(dev->renderer, mem->base_bo->res_id,
++                                     width, height, stride, format);
++}
++#endif
++
+ VkResult
+ vn_wsi_init(struct vn_physical_device *physical_dev)
+ {
+@@ -187,6 +216,10 @@ vn_wsi_init(struct vn_physical_device *physical_dev)
+       return result;
+ 
+    physical_dev->wsi_device.supports_scanout = false;
++#if DETECT_OS_JARVIS
++   physical_dev->wsi_device.jarvis.screen = vn_wsi_jarvis_screen;
++   physical_dev->wsi_device.jarvis.scanout = vn_wsi_jarvis_scanout;
++#endif
+    physical_dev->wsi_device.supports_modifiers =
+       physical_dev->base.vk.supported_extensions.EXT_image_drm_format_modifier;
+    physical_dev->base.vk.wsi_device = &physical_dev->wsi_device;
+@@ -1002,7 +1035,10 @@ vn_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
+    VK_FROM_HANDLE(vk_queue, queue_vk, _queue);
+    struct vn_device *dev = vn_device_from_vk(queue_vk->base.device);
+ 
+-   if (!dev->renderer->info.has_implicit_fencing &&
++   /* On Jarvis presenting waits for the frame on the CPU anyway (see
++    * wsi_common_jarvis.c): no thread for it.
++    */
++   if (!DETECT_OS_JARVIS && !dev->renderer->info.has_implicit_fencing &&
+        !VN_PERF(NO_ASYNC_PRESENT)) {
+       struct vn_queue *queue = vn_queue_from_handle(_queue);
+       return vn_wsi_present_async(dev, queue, pPresentInfo);
+diff --git a/src/vulkan/meson.build b/src/vulkan/meson.build
+index a24d9d3..f81d5a1 100644
+--- a/src/vulkan/meson.build
++++ b/src/vulkan/meson.build
+@@ -57,6 +57,9 @@ endif
+ if system_has_kms_drm and not with_platform_android
+   vulkan_wsi_deps += [dep_libdrm, dep_display_info]
+   vulkan_wsi_list += '-DVK_USE_PLATFORM_DISPLAY_KHR'
++elif host_machine.system() == 'jarvis'
++  # The screen, through Jarvis's GPU driver (wsi_common_jarvis.c).
++  vulkan_wsi_list += '-DVK_USE_PLATFORM_DISPLAY_KHR'
+ endif
+ if with_xlib_lease
+   vulkan_wsi_deps += [dep_xlib_xrandr]
+diff --git a/src/vulkan/wsi/meson.build b/src/vulkan/wsi/meson.build
+index bc23ebe..97aeee6 100644
+--- a/src/vulkan/wsi/meson.build
++++ b/src/vulkan/wsi/meson.build
+@@ -40,6 +40,8 @@ endif
+ 
+ if system_has_kms_drm and not with_platform_android
+   files_vulkan_wsi += files('wsi_common_display.c')
++elif host_machine.system() == 'jarvis'
++  files_vulkan_wsi += files('wsi_common_jarvis.c')
+ endif
+ 
+ wsi_entrypoints = custom_target(
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+index cfb921d..7be7bfd 100644
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -162,6 +162,21 @@ struct wsi_device {
+                              bool opaque_alpha);
+    } metal;
+ 
++   /* Jarvis: the screen, through the Vulkan driver's connection to the
++    * GPU driver (see wsi_common_jarvis.c).
++    */
++   struct {
++      /* the screen's size; fails without a screen */
++      VkResult (*screen)(VkPhysicalDevice pdevice, uint32_t *width,
++                         uint32_t *height);
++      /* shows `memory`: linear, `stride` bytes per line, in the GPU
++       * driver's pixel format `format`; returns once it is shown
++       */
++      VkResult (*scanout)(VkDevice device, VkDeviceMemory memory,
++                          uint32_t width, uint32_t height, uint32_t stride,
++                          uint32_t format);
++   } jarvis;
++
+ 
+    bool sw;
+ 
+diff --git a/src/vulkan/wsi/wsi_common_jarvis.c b/src/vulkan/wsi/wsi_common_jarvis.c
+new file mode 100644
+index 0000000..e3940d2
+--- /dev/null
++++ b/src/vulkan/wsi/wsi_common_jarvis.c
+@@ -0,0 +1,797 @@
++/*
++ * Copyright 2026 The Jarvis authors
++ * SPDX-License-Identifier: MIT
++ */
++
++/*
++ * VK_KHR_display on Jarvis.
++ *
++ * Jarvis has no DRM. Its virtio-gpu driver shows a frame, or a blob of
++ * the host's memory that a context opened on the screen's capability
++ * names (the display server's). Here that is one display with one mode,
++ * the screen's size, and one plane.
++ *
++ * A swapchain's images are rendered as any image; presenting copies one
++ * into a linear buffer whose memory is a blob the host can share
++ * (exported as a dma-buf on the host), and the driver puts that blob on
++ * the screen. The driver's answer comes once the host has shown it, so
++ * the image shown before is free again then. The driver itself is reached
++ * through the hooks in wsi_device::jarvis, which the Vulkan driver sets.
++ */
++
++#include "util/macros.h"
++#include "util/u_thread.h"
++#include "vk_device.h"
++#include "vk_instance.h"
++#include "vk_physical_device.h"
++#include "vk_util.h"
++#include "wsi_common_entrypoints.h"
++#include "wsi_common_private.h"
++
++/* The driver's numbers for pixel formats (jarvis_proto::gpu) */
++#define JARVIS_FORMAT_BGRX 2
++#define JARVIS_FORMAT_RGBX 134
++
++struct wsi_jarvis_mode {
++   uint32_t width;
++   uint32_t height;
++};
++
++struct wsi_jarvis {
++   struct wsi_interface base;
++   const VkAllocationCallbacks *alloc;
++   struct wsi_device *wsi_device;
++
++   mtx_t mutex;
++   /* asked the driver for the screen's size */
++   bool probed;
++   /* there is a screen to show on */
++   bool present;
++   /* the display, its one mode: the handles point at these */
++   uint8_t display;
++   struct wsi_jarvis_mode mode;
++};
++
++static struct wsi_jarvis *
++wsi_jarvis_get(struct wsi_device *wsi_device)
++{
++   return (struct wsi_jarvis *)wsi_device->wsi[VK_ICD_WSI_PLATFORM_DISPLAY];
++}
++
++static VkDisplayKHR
++wsi_jarvis_display_handle(struct wsi_jarvis *wsi)
++{
++   return (VkDisplayKHR)(uintptr_t)&wsi->display;
++}
++
++static VkDisplayModeKHR
++wsi_jarvis_mode_handle(struct wsi_jarvis *wsi)
++{
++   return (VkDisplayModeKHR)(uintptr_t)&wsi->mode;
++}
++
++/* Whether there is a screen, asking the driver the first time. */
++static bool
++wsi_jarvis_probe(VkPhysicalDevice physicalDevice)
++{
++   VK_FROM_HANDLE(vk_physical_device, pdevice, physicalDevice);
++   struct wsi_jarvis *wsi = wsi_jarvis_get(pdevice->wsi_device);
++   if (!wsi)
++      return false;
++
++   mtx_lock(&wsi->mutex);
++   if (!wsi->probed) {
++      uint32_t width = 0, height = 0;
++      if (wsi->wsi_device->jarvis.screen &&
++          wsi->wsi_device->jarvis.screen(physicalDevice, &width, &height) ==
++             VK_SUCCESS &&
++          width && height) {
++         wsi->mode.width = width;
++         wsi->mode.height = height;
++         wsi->present = true;
++      }
++      wsi->probed = true;
++   }
++   const bool present = wsi->present;
++   mtx_unlock(&wsi->mutex);
++   return present;
++}
++
++static void
++wsi_jarvis_fill_display(struct wsi_jarvis *wsi, VkDisplayPropertiesKHR *prop)
++{
++   *prop = (VkDisplayPropertiesKHR){
++      .display = wsi_jarvis_display_handle(wsi),
++      .displayName = "Jarvis screen",
++      /* A screen of 96 pixels to the inch. */
++      .physicalDimensions = {
++         .width = wsi->mode.width * 254 / 960,
++         .height = wsi->mode.height * 254 / 960,
++      },
++      .physicalResolution = { wsi->mode.width, wsi->mode.height },
++      .supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
++      .planeReorderPossible = VK_FALSE,
++      .persistentContent = VK_FALSE,
++   };
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++wsi_GetPhysicalDeviceDisplayPropertiesKHR(VkPhysicalDevice physicalDevice,
++                                          uint32_t *pPropertyCount,
++                                          VkDisplayPropertiesKHR *pProperties)
++{
++   VK_FROM_HANDLE(vk_physical_device, pdevice, physicalDevice);
++   struct wsi_jarvis *wsi = wsi_jarvis_get(pdevice->wsi_device);
++   VK_OUTARRAY_MAKE_TYPED(VkDisplayPropertiesKHR, out, pProperties,
++                          pPropertyCount);
++
++   if (wsi_jarvis_probe(physicalDevice)) {
++      vk_outarray_append_typed(VkDisplayPropertiesKHR, &out, prop) {
++         wsi_jarvis_fill_display(wsi, prop);
++      }
++   }
++   return vk_outarray_status(&out);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++wsi_GetPhysicalDeviceDisplayProperties2KHR(VkPhysicalDevice physicalDevice,
++                                           uint32_t *pPropertyCount,
++                                           VkDisplayProperties2KHR *pProperties)
++{
++   VK_FROM_HANDLE(vk_physical_device, pdevice, physicalDevice);
++   struct wsi_jarvis *wsi = wsi_jarvis_get(pdevice->wsi_device);
++   VK_OUTARRAY_MAKE_TYPED(VkDisplayProperties2KHR, out, pProperties,
++                          pPropertyCount);
++
++   if (wsi_jarvis_probe(physicalDevice)) {
++      vk_outarray_append_typed(VkDisplayProperties2KHR, &out, prop) {
++         wsi_jarvis_fill_display(wsi, &prop->displayProperties);
++      }
++   }
++   return vk_outarray_status(&out);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++wsi_GetPhysicalDeviceDisplayPlanePropertiesKHR(
++   VkPhysicalDevice physicalDevice,
++   uint32_t *pPropertyCount,
++   VkDisplayPlanePropertiesKHR *pProperties)
++{
++   VK_FROM_HANDLE(vk_physical_device, pdevice, physicalDevice);
++   struct wsi_jarvis *wsi = wsi_jarvis_get(pdevice->wsi_device);
++   VK_OUTARRAY_MAKE_TYPED(VkDisplayPlanePropertiesKHR, out, pProperties,
++                          pPropertyCount);
++
++   if (wsi_jarvis_probe(physicalDevice)) {
++      vk_outarray_append_typed(VkDisplayPlanePropertiesKHR, &out, prop) {
++         prop->currentDisplay = wsi_jarvis_display_handle(wsi);
++         prop->currentStackIndex = 0;
++      }
++   }
++   return vk_outarray_status(&out);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++wsi_GetPhysicalDeviceDisplayPlaneProperties2KHR(
++   VkPhysicalDevice physicalDevice,
++   uint32_t *pPropertyCount,
++   VkDisplayPlaneProperties2KHR *pProperties)
++{
++   VK_FROM_HANDLE(vk_physical_device, pdevice, physicalDevice);
++   struct wsi_jarvis *wsi = wsi_jarvis_get(pdevice->wsi_device);
++   VK_OUTARRAY_MAKE_TYPED(VkDisplayPlaneProperties2KHR, out, pProperties,
++                          pPropertyCount);
++
++   if (wsi_jarvis_probe(physicalDevice)) {
++      vk_outarray_append_typed(VkDisplayPlaneProperties2KHR, &out, prop) {
++         prop->displayPlaneProperties.currentDisplay =
++            wsi_jarvis_display_handle(wsi);
++         prop->displayPlaneProperties.currentStackIndex = 0;
++      }
++   }
++   return vk_outarray_status(&out);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++wsi_GetDisplayPlaneSupportedDisplaysKHR(VkPhysicalDevice physicalDevice,
++                                        uint32_t planeIndex,
++                                        uint32_t *pDisplayCount,
++                                        VkDisplayKHR *pDisplays)
++{
++   VK_FROM_HANDLE(vk_physical_device, pdevice, physicalDevice);
++   struct wsi_jarvis *wsi = wsi_jarvis_get(pdevice->wsi_device);
++   VK_OUTARRAY_MAKE_TYPED(VkDisplayKHR, out, pDisplays, pDisplayCount);
++
++   if (planeIndex == 0 && wsi_jarvis_probe(physicalDevice)) {
++      vk_outarray_append_typed(VkDisplayKHR, &out, display) {
++         *display = wsi_jarvis_display_handle(wsi);
++      }
++   }
++   return vk_outarray_status(&out);
++}
++
++static void
++wsi_jarvis_fill_mode(struct wsi_jarvis *wsi, VkDisplayModePropertiesKHR *prop)
++{
++   prop->displayMode = wsi_jarvis_mode_handle(wsi);
++   prop->parameters.visibleRegion.width = wsi->mode.width;
++   prop->parameters.visibleRegion.height = wsi->mode.height;
++   /* in millihertz: the host shows what it is given, at its own pace */
++   prop->parameters.refreshRate = 60000;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++wsi_GetDisplayModePropertiesKHR(VkPhysicalDevice physicalDevice,
++                                VkDisplayKHR display,
++                                uint32_t *pPropertyCount,
++                                VkDisplayModePropertiesKHR *pProperties)
++{
++   VK_FROM_HANDLE(vk_physical_device, pdevice, physicalDevice);
++   struct wsi_jarvis *wsi = wsi_jarvis_get(pdevice->wsi_device);
++   VK_OUTARRAY_MAKE_TYPED(VkDisplayModePropertiesKHR, out, pProperties,
++                          pPropertyCount);
++
++   if (display == wsi_jarvis_display_handle(wsi) &&
++       wsi_jarvis_probe(physicalDevice)) {
++      vk_outarray_append_typed(VkDisplayModePropertiesKHR, &out, prop) {
++         wsi_jarvis_fill_mode(wsi, prop);
++      }
++   }
++   return vk_outarray_status(&out);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++wsi_GetDisplayModeProperties2KHR(VkPhysicalDevice physicalDevice,
++                                 VkDisplayKHR display,
++                                 uint32_t *pPropertyCount,
++                                 VkDisplayModeProperties2KHR *pProperties)
++{
++   VK_FROM_HANDLE(vk_physical_device, pdevice, physicalDevice);
++   struct wsi_jarvis *wsi = wsi_jarvis_get(pdevice->wsi_device);
++   VK_OUTARRAY_MAKE_TYPED(VkDisplayModeProperties2KHR, out, pProperties,
++                          pPropertyCount);
++
++   if (display == wsi_jarvis_display_handle(wsi) &&
++       wsi_jarvis_probe(physicalDevice)) {
++      vk_outarray_append_typed(VkDisplayModeProperties2KHR, &out, prop) {
++         wsi_jarvis_fill_mode(wsi, &prop->displayModeProperties);
++      }
++   }
++   return vk_outarray_status(&out);
++}
++
++/* Only the screen's own mode: the size of the frame on it is the display
++ * server's to choose, before it presents.
++ */
++VKAPI_ATTR VkResult VKAPI_CALL
++wsi_CreateDisplayModeKHR(VkPhysicalDevice physicalDevice,
++                         VkDisplayKHR display,
++                         const VkDisplayModeCreateInfoKHR *pCreateInfo,
++                         const VkAllocationCallbacks *pAllocator,
++                         VkDisplayModeKHR *pMode)
++{
++   VK_FROM_HANDLE(vk_physical_device, pdevice, physicalDevice);
++   struct wsi_jarvis *wsi = wsi_jarvis_get(pdevice->wsi_device);
++   const VkExtent2D *size = &pCreateInfo->parameters.visibleRegion;
++
++   if (display != wsi_jarvis_display_handle(wsi) ||
++       !wsi_jarvis_probe(physicalDevice) || size->width != wsi->mode.width ||
++       size->height != wsi->mode.height)
++      return VK_ERROR_INITIALIZATION_FAILED;
++
++   *pMode = wsi_jarvis_mode_handle(wsi);
++   return VK_SUCCESS;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++wsi_GetDisplayPlaneCapabilitiesKHR(VkPhysicalDevice physicalDevice,
++                                   VkDisplayModeKHR mode,
++                                   uint32_t planeIndex,
++                                   VkDisplayPlaneCapabilitiesKHR *pCapabilities)
++{
++   const struct wsi_jarvis_mode *m =
++      (const struct wsi_jarvis_mode *)(uintptr_t)mode;
++
++   *pCapabilities = (VkDisplayPlaneCapabilitiesKHR){
++      .supportedAlpha = VK_DISPLAY_PLANE_ALPHA_OPAQUE_BIT_KHR,
++      .minSrcExtent = { m->width, m->height },
++      .maxSrcExtent = { m->width, m->height },
++      .minDstExtent = { m->width, m->height },
++      .maxDstExtent = { m->width, m->height },
++   };
++   return VK_SUCCESS;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++wsi_GetDisplayPlaneCapabilities2KHR(
++   VkPhysicalDevice physicalDevice,
++   const VkDisplayPlaneInfo2KHR *pDisplayPlaneInfo,
++   VkDisplayPlaneCapabilities2KHR *pCapabilities)
++{
++   return wsi_GetDisplayPlaneCapabilitiesKHR(
++      physicalDevice, pDisplayPlaneInfo->mode, pDisplayPlaneInfo->planeIndex,
++      &pCapabilities->capabilities);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++wsi_CreateDisplayPlaneSurfaceKHR(VkInstance _instance,
++                                 const VkDisplaySurfaceCreateInfoKHR *pCreateInfo,
++                                 const VkAllocationCallbacks *pAllocator,
++                                 VkSurfaceKHR *pSurface)
++{
++   VK_FROM_HANDLE(vk_instance, instance, _instance);
++
++   VkIcdSurfaceDisplay *surface =
++      vk_zalloc2(&instance->alloc, pAllocator, sizeof(*surface), 8,
++                 VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (surface == NULL)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   surface->base.platform = VK_ICD_WSI_PLATFORM_DISPLAY;
++   surface->displayMode = pCreateInfo->displayMode;
++   surface->planeIndex = pCreateInfo->planeIndex;
++   surface->planeStackIndex = pCreateInfo->planeStackIndex;
++   surface->transform = pCreateInfo->transform;
++   surface->globalAlpha = pCreateInfo->globalAlpha;
++   surface->alphaMode = pCreateInfo->alphaMode;
++   surface->imageExtent = pCreateInfo->imageExtent;
++
++   *pSurface = VkIcdSurfaceBase_to_handle(&surface->base);
++   return VK_SUCCESS;
++}
++
++/* ---- the surface ---- */
++
++static VkResult
++wsi_jarvis_surface_get_support(VkIcdSurfaceBase *surface,
++                               struct wsi_device *wsi_device,
++                               uint32_t queueFamilyIndex,
++                               VkBool32 *pSupported)
++{
++   *pSupported = wsi_jarvis_probe(wsi_device->pdevice);
++   return VK_SUCCESS;
++}
++
++static VkResult
++wsi_jarvis_surface_get_capabilities2(VkIcdSurfaceBase *surface_base,
++                                     struct wsi_device *wsi_device,
++                                     const void *info_next,
++                                     VkSurfaceCapabilities2KHR *caps)
++{
++   VkIcdSurfaceDisplay *surface = (VkIcdSurfaceDisplay *)surface_base;
++   const struct wsi_jarvis_mode *mode =
++      (const struct wsi_jarvis_mode *)(uintptr_t)surface->displayMode;
++   VkSurfaceCapabilitiesKHR *c = &caps->surfaceCapabilities;
++
++   /* One on the screen, one to draw into, and one ready. */
++   c->minImageCount = 2;
++   c->maxImageCount = 4;
++   c->currentExtent = (VkExtent2D){ mode->width, mode->height };
++   c->minImageExtent = c->currentExtent;
++   c->maxImageExtent = c->currentExtent;
++   c->maxImageArrayLayers = 1;
++   c->supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
++   c->currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
++   c->supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
++
++   const VkImageUsageFlags usage = wsi_caps_get_image_usage();
++   VkImageUsageFlags2CreateInfoKHR *usage2 =
++      vk_find_struct(caps->pNext, IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR);
++   if (usage2)
++      usage2->usage = usage;
++   else
++      c->supportedUsageFlags = usage;
++
++   vk_foreach_struct(sType, ext, caps->pNext) {
++      switch (sType) {
++      case VK_STRUCTURE_TYPE_SURFACE_PROTECTED_CAPABILITIES_KHR: {
++         VkSurfaceProtectedCapabilitiesKHR *protected = (void *)ext;
++         protected->supportsProtected = VK_FALSE;
++         break;
++      }
++      case VK_STRUCTURE_TYPE_SURFACE_PRESENT_SCALING_CAPABILITIES_KHR: {
++         VkSurfacePresentScalingCapabilitiesKHR *scaling = (void *)ext;
++         scaling->supportedPresentScaling = 0;
++         scaling->supportedPresentGravityX = 0;
++         scaling->supportedPresentGravityY = 0;
++         scaling->minScaledImageExtent = c->minImageExtent;
++         scaling->maxScaledImageExtent = c->maxImageExtent;
++         break;
++      }
++      case VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_COMPATIBILITY_KHR: {
++         VkSurfacePresentModeCompatibilityKHR *compat = (void *)ext;
++         if (compat->pPresentModes) {
++            if (compat->presentModeCount) {
++               compat->pPresentModes[0] = VK_PRESENT_MODE_FIFO_KHR;
++               compat->presentModeCount = 1;
++            }
++         } else {
++            compat->presentModeCount = 1;
++         }
++         break;
++      }
++      default:
++         break;
++      }
++   }
++
++   return VK_SUCCESS;
++}
++
++/* Blue first, as the device's screens like it, then red first. */
++static const VkFormat wsi_jarvis_formats[] = {
++   VK_FORMAT_B8G8R8A8_UNORM,
++   VK_FORMAT_B8G8R8A8_SRGB,
++   VK_FORMAT_R8G8B8A8_UNORM,
++   VK_FORMAT_R8G8B8A8_SRGB,
++};
++
++static uint32_t
++wsi_jarvis_device_format(VkFormat format)
++{
++   switch (format) {
++   case VK_FORMAT_R8G8B8A8_UNORM:
++   case VK_FORMAT_R8G8B8A8_SRGB:
++      return JARVIS_FORMAT_RGBX;
++   default:
++      return JARVIS_FORMAT_BGRX;
++   }
++}
++
++static VkResult
++wsi_jarvis_surface_get_formats(VkIcdSurfaceBase *surface,
++                               struct wsi_device *wsi_device,
++                               uint32_t *pSurfaceFormatCount,
++                               VkSurfaceFormatKHR *pSurfaceFormats)
++{
++   VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormatKHR, out, pSurfaceFormats,
++                          pSurfaceFormatCount);
++   for (unsigned i = 0; i < ARRAY_SIZE(wsi_jarvis_formats); i++) {
++      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, f) {
++         f->format = wsi_jarvis_formats[i];
++         f->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++      }
++   }
++   return vk_outarray_status(&out);
++}
++
++static VkResult
++wsi_jarvis_surface_get_formats2(VkIcdSurfaceBase *surface,
++                                struct wsi_device *wsi_device,
++                                const void *info_next,
++                                uint32_t *pSurfaceFormatCount,
++                                VkSurfaceFormat2KHR *pSurfaceFormats)
++{
++   VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormat2KHR, out, pSurfaceFormats,
++                          pSurfaceFormatCount);
++   for (unsigned i = 0; i < ARRAY_SIZE(wsi_jarvis_formats); i++) {
++      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, f) {
++         f->surfaceFormat.format = wsi_jarvis_formats[i];
++         f->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++      }
++   }
++   return vk_outarray_status(&out);
++}
++
++static VkResult
++wsi_jarvis_surface_get_present_modes(VkIcdSurfaceBase *surface,
++                                     struct wsi_device *wsi_device,
++                                     uint32_t *pPresentModeCount,
++                                     VkPresentModeKHR *pPresentModes)
++{
++   VK_OUTARRAY_MAKE_TYPED(VkPresentModeKHR, out, pPresentModes,
++                          pPresentModeCount);
++   /* The driver answers once the host has shown the frame. */
++   vk_outarray_append_typed(VkPresentModeKHR, &out, mode) {
++      *mode = VK_PRESENT_MODE_FIFO_KHR;
++   }
++   return vk_outarray_status(&out);
++}
++
++static VkResult
++wsi_jarvis_surface_get_present_rectangles(VkIcdSurfaceBase *surface_base,
++                                          struct wsi_device *wsi_device,
++                                          uint32_t *pRectCount,
++                                          VkRect2D *pRects)
++{
++   VkIcdSurfaceDisplay *surface = (VkIcdSurfaceDisplay *)surface_base;
++   const struct wsi_jarvis_mode *mode =
++      (const struct wsi_jarvis_mode *)(uintptr_t)surface->displayMode;
++   VK_OUTARRAY_MAKE_TYPED(VkRect2D, out, pRects, pRectCount);
++
++   vk_outarray_append_typed(VkRect2D, &out, rect) {
++      *rect = (VkRect2D){
++         .offset = { 0, 0 },
++         .extent = { mode->width, mode->height },
++      };
++   }
++   return vk_outarray_status(&out);
++}
++
++/* ---- the swapchain ---- */
++
++struct wsi_jarvis_image {
++   struct wsi_image base;
++   /* the application has it */
++   bool acquired;
++};
++
++struct wsi_jarvis_swapchain {
++   struct wsi_swapchain base;
++   VkExtent2D extent;
++   uint32_t device_format;
++   /* the image on the screen, or -1 */
++   int shown;
++   mtx_t mutex;
++   cnd_t released;
++   VkResult status;
++   struct wsi_jarvis_image images[0];
++};
++
++static struct wsi_image *
++wsi_jarvis_get_wsi_image(struct wsi_swapchain *wsi_chain, uint32_t index)
++{
++   struct wsi_jarvis_swapchain *chain =
++      (struct wsi_jarvis_swapchain *)wsi_chain;
++   return &chain->images[index].base;
++}
++
++/* The image's memory: optimal for drawing, and a linear buffer to show,
++ * whose memory the host can share.
++ */
++static VkResult
++wsi_jarvis_create_mem(const struct wsi_swapchain *chain,
++                      const struct wsi_image_info *info,
++                      struct wsi_image *image)
++{
++   return wsi_create_buffer_blit_context(
++      chain, info, image, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
++}
++
++static VkResult
++wsi_jarvis_acquire_next_image(struct wsi_swapchain *wsi_chain,
++                              const VkAcquireNextImageInfoKHR *info,
++                              uint32_t *image_index)
++{
++   struct wsi_jarvis_swapchain *chain =
++      (struct wsi_jarvis_swapchain *)wsi_chain;
++   VkResult result = VK_NOT_READY;
++
++   mtx_lock(&chain->mutex);
++   while (chain->status == VK_SUCCESS) {
++      for (uint32_t i = 0; i < chain->base.image_count; i++) {
++         if (!chain->images[i].acquired && (int)i != chain->shown) {
++            chain->images[i].acquired = true;
++            *image_index = i;
++            result = VK_SUCCESS;
++            goto out;
++         }
++      }
++      /* Every other image is the application's: only a present or a
++       * release frees one.
++       */
++      if (info->timeout == 0) {
++         result = VK_NOT_READY;
++         goto out;
++      }
++      if (info->timeout == UINT64_MAX) {
++         cnd_wait(&chain->released, &chain->mutex);
++      } else {
++         struct timespec end;
++         timespec_get(&end, TIME_UTC);
++         uint64_t ns = end.tv_nsec + info->timeout;
++         end.tv_sec += ns / 1000000000ull;
++         end.tv_nsec = ns % 1000000000ull;
++         if (cnd_timedwait(&chain->released, &chain->mutex, &end) ==
++             thrd_timedout) {
++            result = VK_TIMEOUT;
++            goto out;
++         }
++      }
++   }
++   result = chain->status;
++out:
++   mtx_unlock(&chain->mutex);
++   return result;
++}
++
++static VkResult
++wsi_jarvis_release_images(struct wsi_swapchain *wsi_chain,
++                          uint32_t count,
++                          const uint32_t *indices)
++{
++   struct wsi_jarvis_swapchain *chain =
++      (struct wsi_jarvis_swapchain *)wsi_chain;
++
++   mtx_lock(&chain->mutex);
++   for (uint32_t i = 0; i < count; i++)
++      chain->images[indices[i]].acquired = false;
++   cnd_broadcast(&chain->released);
++   mtx_unlock(&chain->mutex);
++   return VK_SUCCESS;
++}
++
++static VkResult
++wsi_jarvis_queue_present(struct wsi_swapchain *wsi_chain,
++                         uint32_t image_index,
++                         uint64_t present_id,
++                         const VkPresentRegionKHR *damage)
++{
++   struct wsi_jarvis_swapchain *chain =
++      (struct wsi_jarvis_swapchain *)wsi_chain;
++   const struct wsi_device *wsi = chain->base.wsi;
++   struct wsi_jarvis_image *image = &chain->images[image_index];
++
++   /* The copy into the linear buffer is done before the host shows it. */
++   VkResult result = wsi->WaitForFences(chain->base.device, 1,
++                                        &chain->base.fences[image_index],
++                                        true, UINT64_MAX);
++   if (result == VK_SUCCESS) {
++      result = wsi->jarvis.scanout(
++         chain->base.device, image->base.blit.memory, chain->extent.width,
++         chain->extent.height, image->base.row_pitches[0],
++         chain->device_format);
++   }
++
++   mtx_lock(&chain->mutex);
++   image->acquired = false;
++   if (result == VK_SUCCESS)
++      chain->shown = image_index;
++   else
++      chain->status = VK_ERROR_SURFACE_LOST_KHR;
++   cnd_broadcast(&chain->released);
++   mtx_unlock(&chain->mutex);
++
++   return result == VK_SUCCESS ? VK_SUCCESS : VK_ERROR_SURFACE_LOST_KHR;
++}
++
++static VkResult
++wsi_jarvis_wait_for_present(struct wsi_swapchain *wsi_chain,
++                            uint64_t present_id,
++                            uint64_t timeout)
++{
++   return wsi_swapchain_wait_for_present_semaphore(wsi_chain, present_id,
++                                                   timeout);
++}
++
++static VkResult
++wsi_jarvis_swapchain_destroy(struct wsi_swapchain *wsi_chain,
++                             const VkAllocationCallbacks *pAllocator)
++{
++   struct wsi_jarvis_swapchain *chain =
++      (struct wsi_jarvis_swapchain *)wsi_chain;
++
++   for (uint32_t i = 0; i < chain->base.image_count; i++) {
++      if (chain->images[i].base.image != VK_NULL_HANDLE)
++         wsi_destroy_image(&chain->base, &chain->images[i].base);
++   }
++   wsi_swapchain_finish(&chain->base);
++   cnd_destroy(&chain->released);
++   mtx_destroy(&chain->mutex);
++   vk_free(pAllocator, chain);
++   return VK_SUCCESS;
++}
++
++static VkResult
++wsi_jarvis_surface_create_swapchain(
++   VkIcdSurfaceBase *icd_surface,
++   VkDevice device,
++   struct wsi_device *wsi_device,
++   const VkSwapchainCreateInfoKHR *pCreateInfo,
++   const VkAllocationCallbacks *pAllocator,
++   struct wsi_swapchain **swapchain_out)
++{
++   VkIcdSurfaceDisplay *surface = (VkIcdSurfaceDisplay *)icd_surface;
++   const struct wsi_jarvis_mode *mode =
++      (const struct wsi_jarvis_mode *)(uintptr_t)surface->displayMode;
++
++   if (!wsi_device->jarvis.scanout ||
++       pCreateInfo->imageExtent.width != mode->width ||
++       pCreateInfo->imageExtent.height != mode->height)
++      return VK_ERROR_INITIALIZATION_FAILED;
++
++   const uint32_t count = MAX2(pCreateInfo->minImageCount, 2);
++   struct wsi_jarvis_swapchain *chain =
++      vk_zalloc(pAllocator, sizeof(*chain) + count * sizeof(chain->images[0]),
++                8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (chain == NULL)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   /* Images drawn as any are, and copied into a linear buffer to show. */
++   struct wsi_cpu_image_params params = {
++      .base.image_type = WSI_IMAGE_TYPE_CPU,
++   };
++   VkResult result = wsi_swapchain_init(wsi_device, &chain->base, device,
++                                        pCreateInfo, &params.base, pAllocator);
++   if (result != VK_SUCCESS) {
++      vk_free(pAllocator, chain);
++      return result;
++   }
++   if (chain->base.blit.type != WSI_SWAPCHAIN_BUFFER_BLIT) {
++      wsi_swapchain_finish(&chain->base);
++      vk_free(pAllocator, chain);
++      return VK_ERROR_INITIALIZATION_FAILED;
++   }
++   /* The buffer in the device's memory, shared with the host: not the
++    * CPU's, as an image read by the CPU would be.
++    */
++   chain->base.image_info.create_mem = wsi_jarvis_create_mem;
++   chain->base.image_info.select_blit_dst_memory_type =
++      wsi_select_device_memory_type;
++
++   mtx_init(&chain->mutex, mtx_plain);
++   cnd_init(&chain->released);
++   chain->extent = pCreateInfo->imageExtent;
++   chain->device_format = wsi_jarvis_device_format(pCreateInfo->imageFormat);
++   chain->shown = -1;
++   chain->status = VK_SUCCESS;
++
++   chain->base.destroy = wsi_jarvis_swapchain_destroy;
++   chain->base.get_wsi_image = wsi_jarvis_get_wsi_image;
++   chain->base.acquire_next_image = wsi_jarvis_acquire_next_image;
++   chain->base.release_images = wsi_jarvis_release_images;
++   chain->base.queue_present = wsi_jarvis_queue_present;
++   chain->base.wait_for_present = wsi_jarvis_wait_for_present;
++   chain->base.wait_for_present2 = wsi_jarvis_wait_for_present;
++   chain->base.present_mode = VK_PRESENT_MODE_FIFO_KHR;
++   chain->base.image_count = count;
++
++   for (uint32_t i = 0; i < count; i++) {
++      result = wsi_create_image(&chain->base, &chain->base.image_info,
++                                &chain->images[i].base);
++      if (result != VK_SUCCESS) {
++         chain->base.image_count = i;
++         wsi_jarvis_swapchain_destroy(&chain->base, pAllocator);
++         return result;
++      }
++   }
++
++   *swapchain_out = &chain->base;
++   return VK_SUCCESS;
++}
++
++/* ---- set up with the device ---- */
++
++VkResult
++wsi_display_init_wsi(struct wsi_device *wsi_device,
++                     const VkAllocationCallbacks *alloc,
++                     int display_fd)
++{
++   struct wsi_jarvis *wsi = vk_zalloc(alloc, sizeof(*wsi), 8,
++                                      VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
++   if (!wsi)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   wsi->alloc = alloc;
++   wsi->wsi_device = wsi_device;
++   mtx_init(&wsi->mutex, mtx_plain);
++
++   wsi->base.get_support = wsi_jarvis_surface_get_support;
++   wsi->base.get_capabilities2 = wsi_jarvis_surface_get_capabilities2;
++   wsi->base.get_formats = wsi_jarvis_surface_get_formats;
++   wsi->base.get_formats2 = wsi_jarvis_surface_get_formats2;
++   wsi->base.get_present_modes = wsi_jarvis_surface_get_present_modes;
++   wsi->base.get_present_rectangles =
++      wsi_jarvis_surface_get_present_rectangles;
++   wsi->base.create_swapchain = wsi_jarvis_surface_create_swapchain;
++
++   wsi_device->wsi[VK_ICD_WSI_PLATFORM_DISPLAY] = &wsi->base;
++   return VK_SUCCESS;
++}
++
++void
++wsi_display_finish_wsi(struct wsi_device *wsi_device,
++                       const VkAllocationCallbacks *alloc)
++{
++   struct wsi_jarvis *wsi = wsi_jarvis_get(wsi_device);
++   if (!wsi)
++      return;
++   mtx_destroy(&wsi->mutex);
++   vk_free(alloc, wsi);
++   wsi_device->wsi[VK_ICD_WSI_PLATFORM_DISPLAY] = NULL;
++}
++
++void
++wsi_display_setup_syncobj_fd(struct wsi_device *wsi_device, int fd)
++{
++}
