@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "appinfo"
+version = "0.0.1"
+dependencies = [
+ "serde",
+ "toml",
+]
+
+[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -123,6 +131,7 @@ dependencies = [
 name = "cook"
 version = "0.0.1"
 dependencies = [
+ "appinfo",
  "hex",
  "pkgar",
  "pkgar-keys",

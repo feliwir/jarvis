@@ -20,3 +20,15 @@ description = "Browse folders and files, see their size, date and contents, and 
 keywords = ["files", "folders", "file explorer", "file manager", "browse", "find file", "directory"]
 exec = "files"
 window = true
+
+# What the assistant can open it showing (see the appinfo library).
+[app.actions.show]
+description = "Show a folder, or the folder of a file with that file selected and previewed"
+args = ["--", "{path}"]
+parameters = { path = "The folder or file, as a full path like /home/user/notes.txt" }
+
+[app.actions.search]
+description = "Search for files and folders whose names contain some text, and show them"
+args = ["--search={text}", "--", "{folder}"]
+parameters = { text = "What the names contain, like report or .txt", folder = "The folder to search in (the home folder if left out)" }
+optional = ["folder"]

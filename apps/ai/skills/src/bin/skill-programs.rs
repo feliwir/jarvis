@@ -44,7 +44,10 @@ fn find_programs(arguments: &Value) -> Result<String, String> {
     let mut text = String::new();
     let windows: Vec<_> = apps.iter().filter(|app| app.opens() && fits(app)).collect();
     if !windows.is_empty() {
-        text.push_str("Programs that open in a window (open_program opens these):\n");
+        text.push_str(
+            "Programs that open in a window (open_program opens these, also with one of \
+             their actions and its arguments):\n",
+        );
         for app in &windows {
             text.push_str(&format!(
                 "- {}{}: {}. Also called: {}\n",
@@ -53,6 +56,29 @@ fn find_programs(arguments: &Value) -> Result<String, String> {
                 app.description,
                 app.keywords.join(", ")
             ));
+            for (name, action) in &app.actions {
+                let parameters: Vec<String> = action
+                    .parameters
+                    .iter()
+                    .map(|(parameter, about)| {
+                        let optional = if action.optional.contains(parameter) {
+                            ", may be left out"
+                        } else {
+                            ""
+                        };
+                        format!("{parameter} ({about}{optional})")
+                    })
+                    .collect();
+                text.push_str(&format!(
+                    "  - action \"{name}\": {}.{}\n",
+                    action.description.trim_end_matches('.'),
+                    if parameters.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" Arguments: {}", parameters.join("; "))
+                    }
+                ));
+            }
         }
     }
     let commands: Vec<_> = apps
@@ -122,9 +148,43 @@ fn open_program(arguments: &Value) -> Result<String, String> {
             ));
         }
     };
-    let opened = appinfo::desktop::open(&app.id)
+    let action = arguments["action"]
+        .as_str()
+        .map(str::trim)
+        .filter(|action| !action.is_empty());
+    let mut values = std::collections::BTreeMap::new();
+    if let Some(given) = arguments["arguments"].as_object() {
+        for (name, value) in given {
+            let value = match value {
+                Value::String(text) => text.clone(),
+                Value::Null => continue,
+                other => other.to_string(),
+            };
+            values.insert(name.clone(), value);
+        }
+    }
+    if action.is_none() && !values.is_empty() {
+        return Err(format!(
+            "arguments need an action; {} has: {}",
+            app.name,
+            app.actions.keys().cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    // Checked here too, for a clear answer before the desktop is asked.
+    if let Some(action) = action {
+        app.arguments(action, &values)?;
+    }
+    let request = appinfo::desktop::Request {
+        id: app.id.clone(),
+        action: action.map(str::to_string),
+        values,
+    };
+    let opened = appinfo::desktop::send(&request)
         .map_err(|why| format!("could not open {}: {why}", app.name))?;
-    Ok(format!("Opened {opened} in a new window."))
+    Ok(match action {
+        Some(action) => format!("Opened {opened} in a new window ({action})."),
+        None => format!("Opened {opened} in a new window."),
+    })
 }
 
 fn run_program(arguments: &Value) -> Result<String, String> {
@@ -346,8 +406,24 @@ fn main() {
             name: "open_program",
             description: "Opens an installed program in a new window on the desktop, by its name \
                           or what it is called (find_programs lists them), e.g. \"Terminal\" \
-                          for a terminal with a shell.",
-            parameters: string_parameters(&[("program", "The program's name, like \"Assistant\"")]),
+                          for a terminal with a shell. With an action (find_programs lists \
+                          each program's), it opens showing something for the user: e.g. \
+                          program \"Files\", action \"search\", arguments {\"text\": \"report\"}; \
+                          program \"Calculator\", action \"calculate\", arguments \
+                          {\"expression\": \"12*(3+4)\"}.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "program": {"type": "string", "description": "The program's name, like \"Files\""},
+                    "action": {"type": "string", "description": "One of the program's actions; may be left out"},
+                    "arguments": {
+                        "type": "object",
+                        "description": "The action's arguments by name, as text",
+                        "additionalProperties": {"type": "string"}
+                    }
+                },
+                "required": ["program"]
+            }),
             run: open_program,
         },
         Tool {

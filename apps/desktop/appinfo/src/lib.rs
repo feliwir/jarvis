@@ -17,10 +17,26 @@
 //! says `terminal = true` instead: the desktop opens it in a terminal
 //! window. A description with neither runs only from a command line.
 //!
+//! A program that opens a window can also declare *actions*: ways to be
+//! opened showing something (a folder, a calculation), which the
+//! assistant uses for the person. Each action turns named values into
+//! the program's arguments, one value per argument and never through a
+//! shell; `{name}` marks where a value goes, and an argument whose
+//! optional value is missing is left out:
+//!
+//! ```toml
+//! [actions.search]
+//! description = "Search for files by name below a folder"
+//! args = ["--search={text}", "--", "{folder}"]
+//! parameters = { text = "What the names contain", folder = "Where to look" }
+//! optional = ["folder"]
+//! ```
+//!
 //! No list is kept anywhere: a program is found because its description
 //! is installed. [`installed`] reads them all, [`pick`] finds the one
 //! someone means, and [`desktop::open`] asks the desktop to open it.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -48,6 +64,142 @@ pub struct App {
     /// Runs in a terminal: the desktop opens it in a terminal window.
     #[serde(default)]
     pub terminal: bool,
+    /// Ways to open it showing something, by name.
+    #[serde(default)]
+    pub actions: BTreeMap<String, Action>,
+}
+
+/// A way to open a program showing something (see the crate's
+/// documentation).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Action {
+    /// What it does, for the assistant.
+    pub description: String,
+    /// The program's arguments, with `{name}` where a value goes.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// The values it takes, with what each is.
+    #[serde(default)]
+    pub parameters: BTreeMap<String, String>,
+    /// The parameters that may be left out.
+    #[serde(default)]
+    pub optional: Vec<String>,
+}
+
+/// Whether `name` may name an action or a parameter: lower-case letters,
+/// digits, `_` and `-`.
+fn is_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+/// The pieces of an argument: text, and the names of the values in it.
+fn pieces(arg: &str) -> Result<Vec<(bool, &str)>, String> {
+    let mut pieces = Vec::new();
+    let mut rest = arg;
+    while let Some(open) = rest.find('{') {
+        if open > 0 {
+            pieces.push((false, &rest[..open]));
+        }
+        let close = rest[open..]
+            .find('}')
+            .ok_or_else(|| format!("{arg:?} has a {{ without a }}"))?;
+        pieces.push((true, &rest[open + 1..open + close]));
+        rest = &rest[open + close + 1..];
+    }
+    if rest.contains('}') {
+        return Err(format!("{arg:?} has a }} without a {{"));
+    }
+    if !rest.is_empty() {
+        pieces.push((false, rest));
+    }
+    Ok(pieces)
+}
+
+impl Action {
+    fn check(&self) -> Result<(), String> {
+        if self.description.trim().is_empty() {
+            return Err("needs a description".into());
+        }
+        if let Some(name) = self.parameters.keys().find(|name| !is_name(name)) {
+            return Err(format!("{name:?} is not a parameter name"));
+        }
+        if let Some(name) = self
+            .optional
+            .iter()
+            .find(|name| !self.parameters.contains_key(*name))
+        {
+            return Err(format!("{name} is optional but not a parameter"));
+        }
+        let mut used = Vec::new();
+        for arg in &self.args {
+            for (value, name) in pieces(arg)? {
+                if value {
+                    if !self.parameters.contains_key(name) {
+                        return Err(format!("{arg:?} uses {{{name}}}, which is not a parameter"));
+                    }
+                    used.push(name);
+                }
+            }
+        }
+        if let Some(name) = self
+            .parameters
+            .keys()
+            .find(|name| !used.contains(&name.as_str()))
+        {
+            return Err(format!("the parameter {name} is not used in args"));
+        }
+        Ok(())
+    }
+
+    /// The program's arguments for `values`, which must give every
+    /// parameter that is not optional, and no others.
+    pub fn arguments(&self, values: &BTreeMap<String, String>) -> Result<Vec<String>, String> {
+        if let Some(name) = values
+            .keys()
+            .find(|name| !self.parameters.contains_key(*name))
+        {
+            let known: Vec<&str> = self.parameters.keys().map(String::as_str).collect();
+            return Err(format!(
+                "it takes no {name}{}",
+                if known.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (it takes {})", known.join(", "))
+                }
+            ));
+        }
+        let given = |name: &str| values.get(name).filter(|value| !value.is_empty());
+        if let Some(name) = self
+            .parameters
+            .keys()
+            .find(|name| !self.optional.contains(name) && given(name).is_none())
+        {
+            return Err(format!("it needs {name}: {}", self.parameters[name]));
+        }
+        if values.values().any(|value| value.contains('\0')) {
+            return Err("a value holds a NUL character".into());
+        }
+        let mut arguments = Vec::new();
+        'args: for arg in &self.args {
+            let mut built = String::new();
+            for (value, piece) in pieces(arg)? {
+                if !value {
+                    built.push_str(piece);
+                } else if let Some(value) = given(piece) {
+                    built.push_str(value);
+                } else {
+                    // An optional value that was not given.
+                    continue 'args;
+                }
+            }
+            arguments.push(built);
+        }
+        Ok(arguments)
+    }
 }
 
 impl App {
@@ -60,6 +212,17 @@ impl App {
         if app.window && app.terminal {
             return Err("a program opens a window or runs in a terminal, not both".into());
         }
+        if !app.actions.is_empty() && !app.opens() {
+            return Err("only programs the desktop opens have actions".into());
+        }
+        for (name, action) in &app.actions {
+            if !is_name(name) {
+                return Err(format!("{name:?} is not an action name"));
+            }
+            action
+                .check()
+                .map_err(|why| format!("action {name}: {why}"))?;
+        }
         app.id = id.to_string();
         Ok(app)
     }
@@ -68,6 +231,29 @@ impl App {
     /// terminal window.
     pub fn opens(&self) -> bool {
         self.window || self.terminal
+    }
+
+    /// The arguments to open it with for `action`, given `values`.
+    pub fn arguments(
+        &self,
+        action: &str,
+        values: &BTreeMap<String, String>,
+    ) -> Result<Vec<String>, String> {
+        let Some(found) = self.actions.get(action) else {
+            let names: Vec<&str> = self.actions.keys().map(String::as_str).collect();
+            return Err(if names.is_empty() {
+                format!("{} has no actions", self.name)
+            } else {
+                format!(
+                    "{} has no action {action}; it has {}",
+                    self.name,
+                    names.join(", ")
+                )
+            });
+        };
+        found
+            .arguments(values)
+            .map_err(|why| format!("{} {action}: {why}", self.name))
     }
 
     /// The program file to run, found on `path` (a `PATH` value) if `exec`
@@ -170,11 +356,14 @@ pub fn pick<'a>(apps: &'a [App], wanted: &str) -> Result<&'a App, Vec<&'a App>> 
 ///
 /// The desktop listens on `$XDG_RUNTIME_DIR/jarvis-desktop` (a Unix
 /// stream socket). A request is one line, `open <id>`, naming an
-/// installed description; the answer is one line, `ok <name>` or
+/// installed description, followed for an action by a tab, its name,
+/// and a tab and `name=value` for each value (with `\\`, `\t`, `\n` and
+/// `\r` escaped as in Rust); the answer is one line, `ok <name>` or
 /// `error <why>`. The desktop reads the description itself and opens
 /// only programs it says open a window or run in a terminal (those in
-/// the `terminal` program).
+/// the `terminal` program), with the arguments of declared actions.
 pub mod desktop {
+    use std::collections::BTreeMap;
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
@@ -188,13 +377,99 @@ pub mod desktop {
         Some(Path::new(&runtime).join(SOCKET))
     }
 
+    /// What is asked: a program, and maybe an action with its values.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct Request {
+        pub id: String,
+        pub action: Option<String>,
+        pub values: BTreeMap<String, String>,
+    }
+
+    fn escape(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        for c in text.chars() {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                '\t' => out.push_str("\\t"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
+    fn unescape(text: &str) -> Result<String, String> {
+        let mut out = String::with_capacity(text.len());
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            out.push(match chars.next() {
+                Some('\\') => '\\',
+                Some('t') => '\t',
+                Some('n') => '\n',
+                Some('r') => '\r',
+                other => return Err(format!("unknown escape \\{}", other.unwrap_or(' '))),
+            });
+        }
+        Ok(out)
+    }
+
+    impl Request {
+        /// The request's line, without the line end.
+        pub fn encode(&self) -> String {
+            let mut line = format!("open {}", self.id);
+            if let Some(action) = &self.action {
+                line.push('\t');
+                line.push_str(action);
+                for (name, value) in &self.values {
+                    line.push_str(&format!("\t{name}={}", escape(value)));
+                }
+            }
+            line
+        }
+
+        /// Reads a request's line (without the line end).
+        pub fn decode(line: &str) -> Result<Self, String> {
+            let mut fields = line.split('\t');
+            let id = fields
+                .next()
+                .and_then(|first| first.strip_prefix("open "))
+                .ok_or("unknown request")?;
+            let mut request = Request {
+                id: id.to_string(),
+                ..Request::default()
+            };
+            request.action = fields.next().map(str::to_string);
+            for field in fields {
+                let (name, value) = field
+                    .split_once('=')
+                    .ok_or_else(|| format!("{field:?} is not name=value"))?;
+                request.values.insert(name.to_string(), unescape(value)?);
+            }
+            Ok(request)
+        }
+    }
+
     /// Asks the desktop to open the program described as `id`; returns
     /// the name it opened it as.
     pub fn open(id: &str) -> Result<String, String> {
+        send(&Request {
+            id: id.to_string(),
+            ..Request::default()
+        })
+    }
+
+    /// Asks the desktop to open a program as `request` says; returns the
+    /// name it opened it as.
+    pub fn send(request: &Request) -> Result<String, String> {
         let socket = socket().ok_or("XDG_RUNTIME_DIR is not set, so there is no desktop to ask")?;
         let mut stream = UnixStream::connect(&socket)
             .map_err(|e| format!("no desktop is running ({}: {e})", socket.display()))?;
-        writeln!(stream, "open {id}").map_err(|e| e.to_string())?;
+        writeln!(stream, "{}", request.encode()).map_err(|e| e.to_string())?;
         let mut answer = String::new();
         BufReader::new(stream)
             .read_line(&mut answer)
@@ -242,6 +517,109 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn actions_become_arguments() {
+        let text = r#"
+name = "Files"
+exec = "files"
+window = true
+[actions.search]
+description = "Search"
+args = ["--search={text}", "--", "{folder}"]
+parameters = { text = "What", folder = "Where" }
+optional = ["folder"]
+[actions.home]
+description = "Home"
+"#;
+        let app = App::parse("files", text).unwrap();
+        let values = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .collect()
+        };
+        assert_eq!(
+            app.arguments(
+                "search",
+                &values(&[("text", "-rf a b"), ("folder", "/x y")])
+            ),
+            Ok(vec!["--search=-rf a b".into(), "--".into(), "/x y".into()])
+        );
+        assert_eq!(
+            app.arguments("search", &values(&[("text", "report")])),
+            Ok(vec!["--search=report".into(), "--".into()])
+        );
+        assert_eq!(app.arguments("home", &values(&[])), Ok(vec![]));
+        assert!(
+            app.arguments("search", &values(&[]))
+                .unwrap_err()
+                .contains("needs text")
+        );
+        assert!(
+            app.arguments("search", &values(&[("text", "a"), ("x", "b")]))
+                .is_err()
+        );
+        assert!(
+            app.arguments("delete", &values(&[]))
+                .unwrap_err()
+                .contains("search")
+        );
+
+        let bad = |actions: &str| {
+            App::parse(
+                "x",
+                &format!("name = \"X\"\nexec = \"x\"\nwindow = true\n{actions}"),
+            )
+            .is_err()
+        };
+        assert!(bad("[actions.a]\ndescription = \"A\"\nargs = [\"{b}\"]"));
+        assert!(bad(
+            "[actions.a]\ndescription = \"A\"\nparameters = { b = \"B\" }"
+        ));
+        assert!(bad(
+            "[actions.a]\ndescription = \"A\"\nargs = [\"{b\"]\nparameters = { b = \"B\" }"
+        ));
+        assert!(bad("[actions.A]\ndescription = \"A\""));
+        assert!(bad("[actions.a]\ndescription = \"\""));
+        assert!(!bad(
+            "[actions.a]\ndescription = \"A\"\nargs = [\"-n{b}x\"]\nparameters = { b = \"B\" }"
+        ));
+        assert!(
+            App::parse(
+                "x",
+                "name = \"X\"\nexec = \"x\"\n[actions.a]\ndescription = \"A\""
+            )
+            .is_err(),
+            "a command-line program has no actions"
+        );
+    }
+
+    #[test]
+    fn requests_survive_the_line() {
+        use desktop::Request;
+        let request = Request {
+            id: "files".into(),
+            action: Some("search".into()),
+            values: [
+                ("text".to_string(), "a\tb\nc\\d=e".to_string()),
+                ("folder".to_string(), "/home".to_string()),
+            ]
+            .into(),
+        };
+        let line = request.encode();
+        assert!(!line.contains('\n'));
+        assert_eq!(Request::decode(&line), Ok(request));
+        assert_eq!(
+            Request::decode("open terminal"),
+            Ok(Request {
+                id: "terminal".into(),
+                ..Request::default()
+            })
+        );
+        assert!(Request::decode("close terminal").is_err());
+        assert!(Request::decode("open files\tsearch\ttext").is_err());
     }
 
     #[test]

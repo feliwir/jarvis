@@ -16,3 +16,15 @@ pub struct Cli {
     #[arg(value_name = "EXPRESSION")]
     pub expression: Option<String>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The arguments the recipe's action makes.
+    #[test]
+    fn the_actions_arguments_are_read() {
+        let cli = Cli::try_parse_from(["calculator", "--", "-5+3"]).unwrap();
+        assert_eq!(cli.expression.as_deref(), Some("-5+3"));
+    }
+}

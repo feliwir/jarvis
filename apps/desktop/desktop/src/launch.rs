@@ -3,7 +3,10 @@
 //!
 //! A request names an installed description (`appinfo`); only programs
 //! it says open a window, or run in a terminal (opened in the `terminal`
-//! program), are opened, so a request cannot run anything else.
+//! program), are opened, so a request cannot run anything else. A
+//! request for one of the program's actions gives values, which become
+//! arguments only as the description's action says: one value per
+//! argument, never through a shell.
 
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd};
@@ -85,21 +88,21 @@ impl Launcher {
             }
             let (mut stream, got) = self.pending.swap_remove(index);
             let line = String::from_utf8_lossy(&got);
-            let answer = match line.trim_end().split_once(' ') {
-                Some(("open", id)) => match self.open(id) {
-                    Ok(name) => format!("ok {name}\n"),
-                    Err(why) => format!("error {why}\n"),
-                },
-                _ => "error unknown request\n".to_string(),
+            let line = line.trim_end_matches(['\n', '\r']);
+            let answer = match appinfo::desktop::Request::decode(line).and_then(|r| self.open(&r)) {
+                Ok(name) => format!("ok {name}\n"),
+                Err(why) => format!("error {}\n", why.replace('\n', " ")),
             };
             let _ = stream.set_nonblocking(false);
             let _ = stream.write_all(answer.as_bytes());
         }
     }
 
-    /// Opens the program described as `id`, if the description says it
-    /// opens a window or runs in a terminal.
-    fn open(&self, id: &str) -> Result<String, String> {
+    /// Opens the program the request names, if its description says it
+    /// opens a window or runs in a terminal, with the arguments of the
+    /// action asked for.
+    fn open(&self, request: &appinfo::desktop::Request) -> Result<String, String> {
+        let id = request.id.as_str();
         if id.is_empty() || id.contains('/') || id.starts_with('.') {
             return Err(format!("{id:?} is not a program's id"));
         }
@@ -113,6 +116,11 @@ impl Launcher {
                 app.name
             ));
         }
+        let arguments = match &request.action {
+            Some(action) => app.arguments(action, &request.values)?,
+            None => Vec::new(),
+        };
+        let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
         let path = std::env::var("PATH").unwrap_or_else(|_| "/bin".into());
         let program = app
             .program(&path)
@@ -125,17 +133,19 @@ impl Launcher {
                 .map(|d| Path::new(d).join(TERMINAL))
                 .find(|file| file.is_file())
                 .ok_or_else(|| format!("no terminal is installed to run {} in", app.name))?;
+            let mut command = vec!["--", &program];
+            command.extend(&arguments);
             start(
                 &terminal.to_string_lossy(),
-                &["--", &program],
+                &command,
                 &self.display,
                 &self.runtime,
             )
         } else {
-            start(&program, &[], &self.display, &self.runtime)
+            start(&program, &arguments, &self.display, &self.runtime)
         };
         started.map_err(|e| format!("cannot start {}: {e}", app.name))?;
-        eprintln!("desktop: opened {} ({program})", app.name);
+        eprintln!("desktop: opened {} ({program} {arguments:?})", app.name);
         Ok(app.name)
     }
 }

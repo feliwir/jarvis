@@ -18,3 +18,18 @@ pub struct Cli {
     #[arg(long, value_name = "TEXT")]
     pub search: Option<String>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The arguments the recipe's actions make.
+    #[test]
+    fn the_actions_arguments_are_read() {
+        let cli = Cli::try_parse_from(["files", "--search=-x y", "--"]).unwrap();
+        assert_eq!(cli.search.as_deref(), Some("-x y"));
+        assert_eq!(cli.path, None);
+        let cli = Cli::try_parse_from(["files", "--", "-odd name"]).unwrap();
+        assert_eq!(cli.path.as_deref(), Some("-odd name"));
+    }
+}

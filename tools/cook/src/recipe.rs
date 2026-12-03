@@ -249,28 +249,12 @@ impl Recipe {
     }
 }
 
-/// An `[app]` section must be a valid program description.
+/// An `[app]` section must be a valid program description, by the
+/// rules the system reads them with (`appinfo`).
 fn check_app(text: &str) -> Result<(), String> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    #[allow(dead_code)]
-    struct App {
-        name: String,
-        #[serde(default)]
-        description: String,
-        #[serde(default)]
-        keywords: Vec<String>,
-        exec: String,
-        #[serde(default)]
-        window: bool,
-        #[serde(default)]
-        terminal: bool,
-    }
-    let app = toml::from_str::<App>(text).map_err(|e| format!("[app]: {e}"))?;
-    if app.window && app.terminal {
-        return Err("[app]: a program opens a window or runs in a terminal, not both".into());
-    }
-    Ok(())
+    appinfo::App::parse("recipe", text)
+        .map(drop)
+        .map_err(|why| format!("[app]: {why}"))
 }
 
 /// Every recipe in `dir`: one directory per recipe, named after it,

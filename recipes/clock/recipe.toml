@@ -1,6 +1,6 @@
 [package]
 version = "0.0.1"
-description = "A clock and stopwatch in a window"
+description = "A clock, timer and stopwatch in a window"
 
 [source]
 # Jarvis's own: built from this repository.
@@ -16,7 +16,17 @@ package = "clock"
 # /share/apps/clock.toml.
 [app]
 name = "Clock"
-description = "The time and date on a clock face, and a stopwatch with laps"
-keywords = ["clock", "time", "date", "stopwatch", "timer", "watch"]
+description = "The time and date on a clock face, a timer that counts down, and a stopwatch with laps"
+keywords = ["clock", "time", "date", "timer", "countdown", "alarm", "stopwatch", "watch"]
 exec = "clock"
 window = true
+
+# What the assistant can open it showing (see the appinfo library).
+[app.actions.timer]
+description = "Start a timer that counts down and shows when the time is up"
+args = ["--timer={length}"]
+parameters = { length = "How long, like 30m, 1h30m, 90s or 1:30" }
+
+[app.actions.stopwatch]
+description = "Start the stopwatch"
+args = ["--stopwatch"]

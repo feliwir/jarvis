@@ -9,6 +9,8 @@ license = "MIT OR Apache-2.0"
 [workspace]
 
 [dependencies]
+# The rules for [app] sections, shared with the system.
+appinfo = { path = "../../apps/desktop/appinfo" }
 hex = "0.4.3"
 pkgar = "0.2.4"
 pkgar-keys = "0.2.4"

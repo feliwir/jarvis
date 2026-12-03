@@ -20,3 +20,9 @@ description = "Add, subtract, multiply and divide, with brackets and percent"
 keywords = ["calculator", "calculate", "arithmetic", "maths", "math", "sum", "percent"]
 exec = "calculator"
 window = true
+
+# What the assistant can open it showing (see the appinfo library).
+[app.actions.calculate]
+description = "Show a calculation and its result, for the user to see or continue"
+args = ["--", "{expression}"]
+parameters = { expression = "The calculation with + - * / ( ) and %, like 12*(3+4) or 250*15%" }
