@@ -34,6 +34,10 @@ fn is_dev_named(relative: &Path, link: bool) -> bool {
         || text.starts_with("share/doc/")
         || text.starts_with("share/aclocal/")
         || text.starts_with("lib/cmake/")
+        // Wayland protocols as XML, and the scanner for the build machine:
+        // what generates protocol code.
+        || text.starts_with("share/wayland/")
+        || text.starts_with("share/wayland-protocols/")
         || (text.starts_with("lib/") && (name.ends_with(".a") || name.ends_with(".la")))
         // The unversioned link a linker looks for; the versioned library
         // (lib*.so.N) is what programs load.
@@ -102,6 +106,7 @@ mod tests {
             "lib/pkgconfig/libcurl.pc",
             "bin/curl-config",
             "share/man/man3/zlib.3",
+            "share/wayland-protocols/stable/xdg-shell/xdg-shell.xml",
         ] {
             assert!(is_dev_named(Path::new(dev), false), "{dev}");
         }

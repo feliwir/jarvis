@@ -1,0 +1,19 @@
+# wayland-protocols: the XML of Wayland's extension protocols (xdg-shell,
+# linux-dmabuf, ...), from which programs generate their protocol code
+# with wayland-scanner. Data only.
+[package]
+version = "1.50"
+description = "Wayland's extension protocols, as XML"
+license = "MIT"
+
+[source]
+tar = "https://gitlab.freedesktop.org/wayland/wayland-protocols/-/releases/1.50/downloads/wayland-protocols-1.50.tar.xz"
+sha256 = "4460c20cfcf68b994a5ee206ed15fc19ad312f16c96075186e83b0e3f4aa48a5"
+
+[build]
+template = "script"
+script = """
+meson setup data "$SOURCE" -Dprefix=/ -Ddatadir=share -Dtests=false > setup.log \\
+    || { tail -n 30 setup.log >&2; exit 1; }
+DESTDIR="$STAGE" ninja -C data install > /dev/null
+"""

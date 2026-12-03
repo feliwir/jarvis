@@ -1,0 +1,51 @@
+# libwayland: the Wayland protocol's C library, for programs that are
+# windows on the desktop (Mesa's Vulkan WSI, vkcube). Only the client
+# side is built for Jarvis; the desktop is the server, in Rust.
+[package]
+version = "1.26.0"
+description = "The Wayland protocol's client library"
+license = "MIT"
+
+[source]
+tar = "https://gitlab.freedesktop.org/wayland/wayland/-/releases/1.26.0/downloads/wayland-1.26.0.tar.xz"
+sha256 = "64176eaa46e4969903e286f8e5ef8331affc17fdf03ac9b58381d2b23162b7a3"
+# Jarvis as a system with the client library alone (the server's event
+# loop needs signalfd and timerfd), without wayland-cursor (relibc does
+# not declare memfd_create), and WAYLAND_DEBUG printing straight to
+# stderr (relibc has no open_memstream).
+patches = ["jarvis.patch"]
+
+[build]
+template = "script"
+dependencies = ["libffi"]
+linking = "dynamic"
+script = """
+# The cross build wants wayland-scanner of its own version on the build
+# machine: built first, for the host (needs expat), with the host's
+# compiler and libraries.
+env -u CC -u CXX -u PKG_CONFIG_LIBDIR -u PKG_CONFIG_SYSROOT_DIR \
+    meson setup native "$SOURCE" -Dprefix="$BUILD/tools" -Dlibdir=lib \\
+    -Dlibraries=false -Dtests=false -Ddocumentation=false -Ddtd_validation=false > native.log \\
+    || { tail -n 30 native.log >&2; exit 1; }
+ninja -C native install > /dev/null
+export JARVIS_NATIVE_PKG_CONFIG_PATH="$BUILD/tools/lib/pkgconfig"
+meson setup cross "$SOURCE" --cross-file "$ROOT/tools/cook/jarvis-meson.ini" \\
+    --native-file "$ROOT/tools/cook/jarvis-meson-native.ini" \\
+    -Dprefix=/ -Dlibdir=lib -Dbuildtype=release -Dscanner=false \\
+    -Dtests=false -Ddocumentation=false -Ddtd_validation=false > cross.log \\
+    || { tail -n 30 cross.log >&2; exit 1; }
+ninja -C cross -j "$JOBS"
+DESTDIR="$STAGE" ninja -C cross install > /dev/null
+# libffi is inside the library (linked statically): programs building
+# against it need not find it.
+sed -i '/^Requires.private: libffi$/d' "$STAGE/lib/pkgconfig/wayland-client.pc"
+# The scanner for the build machine, for recipes that generate protocol
+# code (Mesa wants this very version): in the development part only.
+mkdir -p "$STAGE/share/wayland/host"
+cp -a "$BUILD/tools/bin" "$BUILD/tools/lib" "$STAGE/share/wayland/host/"
+sed -i 's|^prefix=.*|prefix=${pcfiledir}/../..|' \
+    "$STAGE/share/wayland/host/lib/pkgconfig/wayland-scanner.pc"
+# The core protocol, for programs that generate their protocol code (the
+# scanner's install, which the cross build leaves out, has it).
+install -Dm644 "$SOURCE/protocol/wayland.xml" "$STAGE/share/wayland/wayland.xml"
+"""

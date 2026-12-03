@@ -1,0 +1,183 @@
+diff --git a/meson.build b/meson.build
+index 2c010be..1d06bd5 100644
+--- a/meson.build
++++ b/meson.build
+@@ -85,10 +85,16 @@ if get_option('libraries')
+ 	ffi_dep = dependency('libffi')
+ 
+ 	decls = [
+-		{ 'header': 'sys/signalfd.h', 'symbol': 'SFD_CLOEXEC' },
+-		{ 'header': 'sys/timerfd.h', 'symbol': 'TFD_CLOEXEC' },
+ 		{ 'header': 'time.h', 'symbol': 'CLOCK_MONOTONIC' },
+ 	]
++	# Jarvis has the client library alone: its programs are Wayland
++	# clients, and the server's event loop needs signalfd and timerfd.
++	if host_machine.system() != 'jarvis'
++		decls += [
++			{ 'header': 'sys/signalfd.h', 'symbol': 'SFD_CLOEXEC' },
++			{ 'header': 'sys/timerfd.h', 'symbol': 'TFD_CLOEXEC' },
++		]
++	endif
+ 
+ 	foreach d: decls
+ 		if not cc.has_header_symbol(d['header'], d['symbol'], dependencies: epoll_dep, args: cc_args)
+@@ -119,7 +125,11 @@ src_inc = include_directories('src')
+ subdir('src')
+ 
+ if get_option('libraries')
+-	subdir('cursor')
++	# Jarvis's C library does not declare memfd_create nor its sealing
++	# flags, which wayland-cursor uses; nothing on Jarvis needs it yet.
++	if host_machine.system() != 'jarvis'
++		subdir('cursor')
++	endif
+ 	subdir('egl')
+ endif
+ if get_option('tests')
+diff --git a/src/connection.c b/src/connection.c
+index 6ab20ab..e66e058 100644
+--- a/src/connection.c
++++ b/src/connection.c
+@@ -1552,9 +1552,16 @@ wl_closure_print(struct wl_closure *closure, struct wl_object *target,
+ 	char *buffer;
+ 	size_t buffer_length;
+ 
++#if defined(__redox__)
++	/* Jarvis's C library has no open_memstream: straight to stderr. */
++	(void) buffer;
++	(void) buffer_length;
++	f = stderr;
++#else
+ 	f = open_memstream(&buffer, &buffer_length);
+ 	if (f == NULL)
+ 		return;
++#endif
+ 
+ 	clock_gettime(CLOCK_REALTIME, &tp);
+ 	fprintf(f, "%s[%02u:%02u:%02u.%06u] ",
+@@ -1660,10 +1667,12 @@ wl_closure_print(struct wl_closure *closure, struct wl_object *target,
+ 
+ 	fprintf(f, ")%s\n", color ? WL_DEBUG_COLOR_RESET : "");
+ 
++#if !defined(__redox__)
+ 	if (fclose(f) == 0) {
+ 		fprintf(stderr, "%s", buffer);
+ 		free(buffer);
+ 	}
++#endif
+ }
+ 
+ static int
+diff --git a/src/meson.build b/src/meson.build
+index b3b9ea5..5dc3c96 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -169,57 +169,60 @@ if get_option('libraries')
+ 		error('We probably need to bump the SONAME of libwayland-server and -client')
+ 	endif
+ 
+-	wayland_server = library(
+-		'wayland-server',
+-		sources: [
+-			wayland_server_protocol_core_h,
+-			wayland_server_protocol_h,
+-			wayland_protocol_c,
+-			'wayland-server.c',
+-			'wayland-shm.c',
+-			'event-loop.c'
+-		],
+-		# To avoid an unnecessary SONAME bump, wayland 1.x.y produces
+-		# libwayland-server.so.0.x.y.
+-		version: '.'.join(['0', wayland_version[1], wayland_version[2]]),
+-		dependencies: [
+-			epoll_dep,
+-			ffi_dep,
+-			wayland_private_dep,
+-			wayland_util_dep,
+-			mathlib_dep,
+-			threads_dep,
+-			rt_dep
+-		],
+-		include_directories: root_inc,
+-		install: true
+-	)
++	# No server on Jarvis (see the top meson.build).
++	if host_machine.system() != 'jarvis'
++		wayland_server = library(
++			'wayland-server',
++			sources: [
++				wayland_server_protocol_core_h,
++				wayland_server_protocol_h,
++				wayland_protocol_c,
++				'wayland-server.c',
++				'wayland-shm.c',
++				'event-loop.c'
++			],
++			# To avoid an unnecessary SONAME bump, wayland 1.x.y produces
++			# libwayland-server.so.0.x.y.
++			version: '.'.join(['0', wayland_version[1], wayland_version[2]]),
++			dependencies: [
++				epoll_dep,
++				ffi_dep,
++				wayland_private_dep,
++				wayland_util_dep,
++				mathlib_dep,
++				threads_dep,
++				rt_dep
++			],
++			include_directories: root_inc,
++			install: true
++		)
+ 
+-	wayland_server_dep = declare_dependency(
+-		link_with: wayland_server,
+-		include_directories: [ root_inc, include_directories('.') ],
+-		dependencies: [ epoll_dep, ffi_dep, mathlib_dep, threads_dep ],
+-		sources: [
+-			wayland_server_protocol_core_h,
+-			wayland_server_protocol_h
+-		]
+-	)
++		wayland_server_dep = declare_dependency(
++			link_with: wayland_server,
++			include_directories: [ root_inc, include_directories('.') ],
++			dependencies: [ epoll_dep, ffi_dep, mathlib_dep, threads_dep ],
++			sources: [
++				wayland_server_protocol_core_h,
++				wayland_server_protocol_h
++			]
++		)
+ 
+-	pkgconfig.generate(
+-		wayland_server,
+-		name: 'Wayland Server',
+-		description: 'Server side implementation of the Wayland protocol',
+-		version: meson.project_version(),
+-		filebase: 'wayland-server',
+-		libraries: mathlib_dep,
+-		variables: [
+-			'datarootdir=' + join_paths('${prefix}', get_option('datadir')),
+-			'pkgdatadir=' + join_paths('${pc_sysrootdir}${datarootdir}', meson.project_name())
+-		]
+-	)
++		pkgconfig.generate(
++			wayland_server,
++			name: 'Wayland Server',
++			description: 'Server side implementation of the Wayland protocol',
++			version: meson.project_version(),
++			filebase: 'wayland-server',
++			libraries: mathlib_dep,
++			variables: [
++				'datarootdir=' + join_paths('${prefix}', get_option('datadir')),
++				'pkgdatadir=' + join_paths('${pc_sysrootdir}${datarootdir}', meson.project_name())
++			]
++		)
+ 
+-	if meson.version().version_compare('>= 0.54.0')
+-		meson.override_dependency('wayland-server', wayland_server_dep)
++		if meson.version().version_compare('>= 0.54.0')
++			meson.override_dependency('wayland-server', wayland_server_dep)
++		endif
+ 	endif
+ 
+ 	wayland_client = library(
