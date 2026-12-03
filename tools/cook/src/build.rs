@@ -670,6 +670,7 @@ pub fn toolchain(root: &Path) -> Result<String, String> {
         "tools/jarvis-cc.sh",
         "tools/jarvis-ld.sh",
         "tools/cook/jarvis.cmake",
+        "tools/cook/cmake/Platform/Jarvis.cmake",
     ] {
         hasher.update(source::sha256_file(&root.join(file))?);
     }

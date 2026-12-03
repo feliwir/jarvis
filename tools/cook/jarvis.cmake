@@ -1,8 +1,10 @@
 # CMake toolchain file for Jarvis (cook's cmake template): cross-compiling
-# with tools/jarvis-cc.sh, static libraries, the recipe's sysroot first.
-set(CMAKE_SYSTEM_NAME Generic)
+# with tools/jarvis-cc.sh, static libraries unless asked otherwise, the
+# recipe's sysroot first. What Jarvis is to CMake is in
+# cmake/Platform/Jarvis.cmake.
+set(CMAKE_SYSTEM_NAME Jarvis)
 set(CMAKE_SYSTEM_PROCESSOR x86_64)
-# A Unix all the same: CMake's Unix defaults (lib prefixes, paths).
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/cmake")
 set(UNIX 1)
 get_filename_component(_jarvis_root "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
 set(CMAKE_C_COMPILER "${_jarvis_root}/tools/jarvis-cc.sh")
@@ -13,4 +15,4 @@ set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
-set(BUILD_SHARED_LIBS OFF CACHE BOOL "Jarvis links statically for now")
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "Libraries are static unless a recipe asks")
