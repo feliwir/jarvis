@@ -9,7 +9,8 @@ use jarvis_abi::CapId;
 
 use super::kernel;
 use crate::error::{Errno, Result};
-use crate::header::errno::{EINVAL, ENOMEM};
+use crate::header::errno::{EEXIST, EFAULT, EINVAL, ENOMEM};
+use jarvis_abi::syscall::MAP_WRITE;
 
 pub const PAGE: usize = 4096;
 /// Where mappings go: far from the program, its stack and the heap of
@@ -85,9 +86,21 @@ impl Space {
     }
 }
 
-/// Maps `len` bytes of fresh zeroed memory, at `fixed` if given. Returns
-/// the address.
+/// Maps `len` bytes of fresh zeroed memory, writable, at `fixed` if
+/// given (replacing what was mapped there). Returns the address.
 pub fn map_anonymous(len: usize, fixed: Option<u64>) -> Result<u64> {
+    map_anonymous_flags(len, fixed, true, MAP_WRITE)
+}
+
+/// [`map_anonymous`] with the kernel's map `flags` (`MAP_WRITE`,
+/// `MAP_EXECUTE`), and at `fixed` only if nothing is mapped there unless
+/// `replace`.
+pub fn map_anonymous_flags(
+    len: usize,
+    fixed: Option<u64>,
+    replace: bool,
+    flags: u64,
+) -> Result<u64> {
     if len == 0 {
         return Err(Errno(EINVAL));
     }
@@ -96,16 +109,34 @@ pub fn map_anonymous(len: usize, fixed: Option<u64>) -> Result<u64> {
     // more budget is a message, which may itself need memory mapped (the
     // thread's message buffer).
     let memory = create(pages)?;
-    let mapped = with_budget(|| map_new(memory, pages, fixed));
+    let mapped = with_budget(|| map_new(memory, pages, fixed, replace, flags));
     if mapped.is_err() {
         kernel::cap_delete(memory);
     }
     mapped
 }
 
-fn map_new(memory: CapId, pages: u64, fixed: Option<u64>) -> Result<u64> {
+fn map_new(
+    memory: CapId,
+    pages: u64,
+    fixed: Option<u64>,
+    replace: bool,
+    flags: u64,
+) -> Result<u64> {
     with_space(|space| {
         let start = match fixed {
+            Some(address) if !replace => {
+                let end = address.saturating_add(pages * PAGE as u64);
+                if space
+                    .mappings
+                    .iter()
+                    .flatten()
+                    .any(|m| m.start < end && address < m.start + m.pages * PAGE as u64)
+                {
+                    return Err(Errno(EEXIST));
+                }
+                address
+            }
             Some(address) => {
                 unmap_range(space, address, pages * PAGE as u64, false);
                 address
@@ -117,7 +148,7 @@ fn map_new(memory: CapId, pages: u64, fixed: Option<u64>) -> Result<u64> {
             .iter()
             .position(Option::is_none)
             .ok_or(Errno(ENOMEM))?;
-        if let Err(error) = kernel::map(memory, start, true, false) {
+        if let Err(error) = kernel::map_flags(memory, start, flags) {
             if fixed.is_none() {
                 space.release(start, pages);
             }
@@ -237,6 +268,32 @@ fn unmap_range(space: &mut Space, address: u64, len: u64, all_or_nothing: bool) 
         }
     }
     partial
+}
+
+/// Changes what the pages of `len` bytes at `address` allow: the
+/// kernel's `MAP_WRITE`, `MAP_EXECUTE` or neither. The range may span
+/// mappings, made here or by the loader.
+pub fn protect(address: u64, len: usize, flags: u64) -> Result<()> {
+    if !address.is_multiple_of(PAGE as u64) {
+        return Err(Errno(EINVAL));
+    }
+    let pages = len.div_ceil(PAGE) as u64;
+    if pages == 0 {
+        return Ok(());
+    }
+    // Mostly within one mapping; across several the kernel wants each
+    // part on its own, and page by page finds them.
+    match kernel::protect(address, pages, flags) {
+        Err(error) if error.0 == EFAULT && pages > 1 => {
+            for page in 0..pages {
+                kernel::protect(address + page * PAGE as u64, 1, flags)
+                    .map_err(|error| if error.0 == EFAULT { Errno(ENOMEM) } else { error })?;
+            }
+            Ok(())
+        }
+        Err(error) if error.0 == EFAULT => Err(Errno(ENOMEM)),
+        result => result,
+    }
 }
 
 /// Unmaps the mappings within the range. Fails if the range covers a

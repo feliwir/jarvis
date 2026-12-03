@@ -698,12 +698,12 @@ impl Pal for Sys {
     unsafe fn mmap(
         addr: *mut c_void,
         len: usize,
-        _prot: c_int,
+        prot: c_int,
         flags: c_int,
         fildes: c_int,
         off: off_t,
     ) -> Result<*mut c_void> {
-        use crate::header::sys_mman::{MAP_ANONYMOUS, MAP_FIXED};
+        use crate::header::sys_mman::{MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE};
         if flags & MAP_ANONYMOUS == 0
             && fildes >= 0
             && let Some((cap, file)) = fd::memory(fildes)
@@ -712,8 +712,17 @@ impl Pal for Sys {
             return memfd::map(cap, &file, len, off).map(|address| address as *mut c_void);
         }
         let fixed = (flags & MAP_FIXED != 0).then_some(addr as u64);
-        let start = vm::map_anonymous(len, fixed)?;
-        if flags & MAP_ANONYMOUS == 0 && fildes >= 0 {
+        // MAP_FIXED_NOREPLACE includes MAP_FIXED's bit.
+        let replace = flags & MAP_FIXED_NOREPLACE != MAP_FIXED_NOREPLACE;
+        let file = flags & MAP_ANONYMOUS == 0 && fildes >= 0;
+        // A file's contents are copied in first: writable until then.
+        let kernel_flags = kernel::protection(prot)?;
+        let start = if file {
+            vm::map_anonymous_flags(len, fixed, replace, jarvis_abi::syscall::MAP_WRITE)?
+        } else {
+            vm::map_anonymous_flags(len, fixed, replace, kernel_flags)?
+        };
+        if file {
             // A file mapping is a private copy of the file's contents.
             let cap = fd::cap(fildes)?;
             let saved = fd::seek(cap, 0, proto::SEEK_CUR).ok();
@@ -730,6 +739,9 @@ impl Pal for Sys {
             if let Some(saved) = saved {
                 let _ = fd::seek(cap, saved as i64, proto::SEEK_SET);
             }
+            if kernel_flags != jarvis_abi::syscall::MAP_WRITE {
+                vm::protect(start, len, kernel_flags)?;
+            }
         }
         Ok(start as *mut c_void)
     }
@@ -744,8 +756,8 @@ impl Pal for Sys {
         Err(Errno(ENOMEM))
     }
 
-    unsafe fn mprotect(_addr: *mut c_void, _len: usize, _prot: c_int) -> Result<()> {
-        Ok(())
+    unsafe fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> Result<()> {
+        vm::protect(addr as u64, len, kernel::protection(prot)?)
     }
 
     unsafe fn msync(_addr: *mut c_void, _len: usize, _flags: c_int) -> Result<()> {

@@ -122,6 +122,25 @@ pub fn map_flags(memory: CapId, address: u64, flags: u64) -> Result<()> {
     check(sc::MAP, [memory.to_raw(), address, flags, 0, 0, 0]).map(drop)
 }
 
+/// The kernel's map flags for `mmap`'s and `mprotect`'s `prot`. Memory is
+/// never writable and executable at once: asking for both fails with
+/// `EACCES`. Readable is implied (there is no `PROT_NONE` mapping).
+pub fn protection(prot: core::ffi::c_int) -> Result<u64> {
+    use crate::header::sys_mman::{PROT_EXEC, PROT_WRITE};
+    match (prot & PROT_WRITE != 0, prot & PROT_EXEC != 0) {
+        (true, true) => Err(Errno(crate::header::errno::EACCES)),
+        (true, false) => Ok(sc::MAP_WRITE),
+        (false, true) => Ok(sc::MAP_EXECUTE),
+        (false, false) => Ok(0),
+    }
+}
+
+/// Changes what `pages` pages at `address`, all in one mapping, allow
+/// (`PROTECT`): `MAP_WRITE`, `MAP_EXECUTE` or neither.
+pub fn protect(address: u64, pages: u64, flags: u64) -> Result<()> {
+    check(sc::PROTECT, [address, pages, flags, 0, 0, 0]).map(drop)
+}
+
 pub fn unmap(address: u64) {
     let _ = raw(sc::UNMAP, [address, 0, 0, 0, 0, 0]);
 }
