@@ -979,3 +979,20 @@ diff a/src/virtio/vulkan/vn_renderer_jarvis.c b/src/virtio/vulkan/vn_renderer_ja
 +
 +   return VK_SUCCESS;
 +}
+diff a/src/virtio/vulkan/vn_ring.c b/src/virtio/vulkan/vn_ring.c
+--- a/src/virtio/vulkan/vn_ring.c
++++ b/src/virtio/vulkan/vn_ring.c
+@@ -480,6 +480,13 @@
+     * calls (non-trivial since submitted via virtio-gpu kernel).
+     */
+    if (status & VK_RING_STATUS_IDLE_BIT_MESA) {
++#if DETECT_OS_JARVIS
++      /* Jarvis's clock moves in timer ticks (10 ms): by it, a renderer that
++       * went idle after its timeout can seem to have been woken too
++       * recently to be idle, and would then never be woken.
++       */
++      return true;
++#endif
+       const int64_t now = os_time_get_nano();
+       if (os_time_timeout(ring->last_notify, ring->next_notify, now)) {
+          ring->last_notify = now;

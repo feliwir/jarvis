@@ -73,7 +73,13 @@ meson setup mesa "$SOURCE" --cross-file cross.ini --wrap-mode=nodownload \
     -Dbuild-tests=false > setup.log || { tail -n 40 setup.log >&2; exit 1; }
 ninja -C mesa -j "$JOBS" src/virtio/vulkan/libvulkan_virtio.a > build.log \
     || { tail -n 60 build.log >&2; exit 1; }
-install -D -m 644 mesa/src/virtio/vulkan/libvulkan_virtio.a "$STAGE/lib/libvulkan.a"
+# One object of all of them: the driver's tables name its functions
+# weakly (one that is not written stays null), and from a library of
+# separate objects the linker would not fetch any for a weak name.
+ld -r --whole-archive mesa/src/virtio/vulkan/libvulkan_virtio.a -o vulkan.o
+rm -f libvulkan.a
+ar rcs libvulkan.a vulkan.o
+install -D -m 644 libvulkan.a "$STAGE/lib/libvulkan.a"
 mkdir -p "$STAGE/include"
 cp -a "$SOURCE/include/vulkan" "$SOURCE/include/vk_video" "$STAGE/include/"
 mkdir -p "$STAGE/lib/pkgconfig"
@@ -85,7 +91,7 @@ includedir=\\${prefix}include
 Name: vulkan
 Description: Vulkan on the host's GPU (Mesa's Venus driver)
 Version: 26.3.1
-Libs: -L\\${libdir} -lvulkan
+Libs: -L\\${libdir} -lvulkan -Wl,--gc-sections
 Cflags: -I\\${includedir}
 PC
 """
