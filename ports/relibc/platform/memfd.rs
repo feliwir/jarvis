@@ -6,6 +6,11 @@
 //! A memory file starts as one page and grows by moving to a larger
 //! memory object (contents copied) while nobody else has it; once it is
 //! mapped or sent, it keeps its size limit (see `fd::MemoryFile`).
+//!
+//! Seals that keep it from shrinking or growing are kept per process: a
+//! process that seals a file it maps (as Mesa does) cannot resize it, but
+//! the seals do not travel with the file to another process. Write seals
+//! are not supported.
 
 use core::sync::atomic::Ordering;
 
@@ -15,7 +20,8 @@ use super::{fd, kernel, vm};
 use crate::{
     error::{Errno, Result},
     header::{
-        errno::{EFBIG, EINVAL},
+        errno::{EFBIG, EINVAL, EPERM},
+        fcntl::{F_SEAL_GROW, F_SEAL_SEAL, F_SEAL_SHRINK},
         unistd::{SEEK_CUR, SEEK_END, SEEK_SET},
     },
     platform::types::{c_char, c_int, c_uint, off_t},
@@ -24,6 +30,7 @@ use jarvis_proto::file as proto;
 
 const PAGE: usize = 4096;
 const MFD_CLOEXEC: c_uint = 1;
+const MFD_ALLOW_SEALING: c_uint = 2;
 
 /// `memfd_create(name, flags)`: a new, empty memory file.
 #[unsafe(no_mangle)]
@@ -35,7 +42,14 @@ pub unsafe extern "C" fn memfd_create(_name: *const c_char, flags: c_uint) -> c_
                 cap: memory,
                 cloexec: flags & MFD_CLOEXEC != 0,
                 path: None,
-                memory: Some(alloc::sync::Arc::new(fd::MemoryFile::new(0, PAGE as u64, false))),
+                memory: Some(alloc::sync::Arc::new({
+                    let file = fd::MemoryFile::new(0, PAGE as u64, false);
+                    // As on Linux: sealing only when asked for.
+                    if flags & MFD_ALLOW_SEALING == 0 {
+                        file.seals.store(F_SEAL_SEAL, Ordering::Release);
+                    }
+                    file
+                })),
             },
             0,
         )
@@ -132,6 +146,9 @@ pub fn read(cap: CapId, file: &alloc::sync::Arc<fd::MemoryFile>, out: &mut [u8])
 pub fn write(cap: CapId, file: &alloc::sync::Arc<fd::MemoryFile>, bytes: &[u8]) -> Result<usize> {
     let at = file.position.load(Ordering::Acquire) as usize;
     let end = at.checked_add(bytes.len()).ok_or(Errno(EFBIG))?;
+    if end as u64 > file.size.load(Ordering::Acquire) && sealed(file, F_SEAL_GROW) {
+        return Err(Errno(EPERM));
+    }
     let cap = grow(cap, file, end)?;
     file.bytes(cap)?[at..end].copy_from_slice(bytes);
     file.position.store(end as u64, Ordering::Release);
@@ -155,6 +172,12 @@ pub fn truncate(cap: CapId, file: &alloc::sync::Arc<fd::MemoryFile>, length: off
     if length < 0 {
         return Err(Errno(EINVAL));
     }
+    let size = file.size.load(Ordering::Acquire);
+    if ((length as u64) < size && sealed(file, F_SEAL_SHRINK))
+        || ((length as u64) > size && sealed(file, F_SEAL_GROW))
+    {
+        return Err(Errno(EPERM));
+    }
     let cap = grow(cap, file, length as usize)?;
     let old = file.size.swap(length as u64, Ordering::AcqRel) as usize;
     // Bytes beyond the end read as zero when it grows again.
@@ -162,6 +185,28 @@ pub fn truncate(cap: CapId, file: &alloc::sync::Arc<fd::MemoryFile>, length: off
         file.bytes(cap)?[length as usize..old].fill(0);
     }
     Ok(())
+}
+
+fn sealed(file: &fd::MemoryFile, seal: c_int) -> bool {
+    file.seals.load(Ordering::Acquire) & seal != 0
+}
+
+/// `fcntl(F_ADD_SEALS)`.
+pub fn add_seals(file: &fd::MemoryFile, seals: c_int) -> Result<()> {
+    if seals & !(F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW) != 0 {
+        return Err(Errno(EINVAL));
+    }
+    file.seals
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            (current & F_SEAL_SEAL == 0).then_some(current | seals)
+        })
+        .map(drop)
+        .map_err(|_| Errno(EPERM))
+}
+
+/// `fcntl(F_GET_SEALS)`.
+pub fn seals(file: &fd::MemoryFile) -> c_int {
+    file.seals.load(Ordering::Acquire)
 }
 
 pub fn stat(file: &fd::MemoryFile) -> proto::Stat {

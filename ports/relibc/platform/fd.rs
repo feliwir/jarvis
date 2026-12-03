@@ -46,6 +46,9 @@ pub struct MemoryFile {
     /// Where this process has the object mapped for `read` and `write`; 0
     /// until first needed.
     pub address: core::sync::atomic::AtomicU64,
+    /// Seals (`F_SEAL_*`) this process has put on it: they bind only this
+    /// process's descriptors, not the copies others received.
+    pub seals: core::sync::atomic::AtomicI32,
 }
 
 impl MemoryFile {
@@ -56,6 +59,7 @@ impl MemoryFile {
             capacity: core::sync::atomic::AtomicU64::new(capacity),
             shared: core::sync::atomic::AtomicBool::new(shared),
             address: core::sync::atomic::AtomicU64::new(0),
+            seals: core::sync::atomic::AtomicI32::new(0),
         }
     }
 

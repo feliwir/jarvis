@@ -418,6 +418,11 @@ impl Pal for Sys {
                 Ok(0)
             }
             F_GETLK | F_SETLK | F_SETLKW => Ok(0),
+            F_ADD_SEALS => {
+                let file = entry.memory.as_ref().ok_or(Errno(EINVAL))?;
+                memfd::add_seals(file, arg as c_int).map(|()| 0)
+            }
+            F_GET_SEALS => Ok(memfd::seals(entry.memory.as_ref().ok_or(Errno(EINVAL))?)),
             _ => Err(Errno(EINVAL)),
         }
     }

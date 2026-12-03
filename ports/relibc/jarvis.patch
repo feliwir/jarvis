@@ -348,7 +348,7 @@ index 7968202d..b29108e3 100644
  
  /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/dlerror.html>.
 diff --git a/src/header/fcntl/mod.rs b/src/header/fcntl/mod.rs
-index 4abdb6ba..fac77fa9 100644
+index 4abdb6ba..926ac48f 100644
 --- a/src/header/fcntl/mod.rs
 +++ b/src/header/fcntl/mod.rs
 @@ -22,7 +22,7 @@ use super::errno::EINVAL;
@@ -359,6 +359,39 @@ index 4abdb6ba..fac77fa9 100644
 +#[cfg(any(target_os = "redox", target_os = "jarvis"))]
  #[path = "redox.rs"]
  pub mod sys;
+ 
+@@ -50,6 +50,23 @@ pub const F_OFD_SETLK: c_int = 37;
+ pub const F_OFD_SETLKW: c_int = 38;
+ /// Duplicate file descriptor with the close-on-exec flag `FD_CLOEXEC` set.
+ pub const F_DUPFD_CLOEXEC: c_int = 1030;
++/// Non-POSIX (Linux): add seals to a memory file.
++pub const F_ADD_SEALS: c_int = 1033;
++/// Non-POSIX (Linux): a memory file's seals.
++pub const F_GET_SEALS: c_int = 1034;
++
++// Seals of a memory file (`F_ADD_SEALS`), as Linux's {
++/// No more seals.
++pub const F_SEAL_SEAL: c_int = 0x0001;
++/// The file cannot shrink.
++pub const F_SEAL_SHRINK: c_int = 0x0002;
++/// The file cannot grow.
++pub const F_SEAL_GROW: c_int = 0x0004;
++/// The file cannot be written.
++pub const F_SEAL_WRITE: c_int = 0x0008;
++/// The file cannot be written through new mappings or `write`.
++pub const F_SEAL_FUTURE_WRITE: c_int = 0x0010;
++// }
+ 
+ // Used for `l_type` to describe the type of lock {
+ /// Shared or read lock.
+@@ -116,7 +133,7 @@ pub unsafe extern "C" fn fcntl(fildes: c_int, cmd: c_int, mut __valist: ...) ->
+     // c_ulonglong
+     let arg = match cmd {
+         F_DUPFD | F_SETFD | F_SETFL | F_GETLK | F_SETLK | F_SETLKW | F_OFD_GETLK | F_OFD_SETLK
+-        | F_OFD_SETLKW | F_DUPFD_CLOEXEC => unsafe { __valist.next_arg::<c_ulonglong>() },
++        | F_OFD_SETLKW | F_DUPFD_CLOEXEC | F_ADD_SEALS => unsafe { __valist.next_arg::<c_ulonglong>() },
+         _ => 0,
+     };
  
 diff --git a/src/header/grp/mod.rs b/src/header/grp/mod.rs
 index ed474c0b..204b0940 100644
@@ -373,6 +406,65 @@ index ed474c0b..204b0940 100644
  const SEPARATOR: char = ':';
  
  /// cbindgen:ignore
+diff --git a/src/header/link/mod.rs b/src/header/link/mod.rs
+index a31d2677..55511bb5 100644
+--- a/src/header/link/mod.rs
++++ b/src/header/link/mod.rs
+@@ -29,6 +29,9 @@ pub unsafe extern "C" fn dl_iterate_phdr(
+     };
+ 
+     if tcb.linker_ptr.is_null() {
++        #[cfg(target_os = "jarvis")]
++        return unsafe { iterate_program(callback, data) };
++        #[cfg(not(target_os = "jarvis"))]
+         return 0;
+     }
+ 
+@@ -37,3 +40,44 @@ pub unsafe extern "C" fn dl_iterate_phdr(
+         linker.dl_iterate_phdr(callback, data)
+     }
+ }
++
++/// Jarvis: a program linked statically has no dynamic linker to ask, so
++/// it reports itself, from the ELF header the linker places in memory
++/// (libunwind finds the program's unwind tables this way).
++#[cfg(target_os = "jarvis")]
++unsafe fn iterate_program(callback: dl_iterate_phdr_callback, data: *mut c_void) -> c_int {
++    use object::{NativeEndian, elf, read::elf::ProgramHeader as _};
++    unsafe extern "C" {
++        static __ehdr_start: u8;
++    }
++    let Some(callback) = callback else {
++        return 0;
++    };
++    unsafe {
++        let header = core::ptr::addr_of!(__ehdr_start);
++        let phoff = header.add(32).cast::<u64>().read_unaligned() as usize;
++        let phnum = header.add(56).cast::<u16>().read_unaligned();
++        let phdr = header.add(phoff).cast::<ProgramHeader>();
++        let headers = core::slice::from_raw_parts(phdr, phnum as usize);
++        // Where the program was loaded: the header's address less the
++        // address it was linked for (that of the segment holding it).
++        let linked = headers
++            .iter()
++            .find(|ph| ph.p_type(NativeEndian) == elf::PT_LOAD && ph.p_offset(NativeEndian) == 0)
++            .map_or(0, |ph| ph.p_vaddr(NativeEndian) as usize);
++        let tls = headers
++            .iter()
++            .any(|ph| ph.p_type(NativeEndian) == elf::PT_TLS);
++        let mut info = dl_phdr_info {
++            dlpi_addr: header as usize - linked,
++            dlpi_name: c"".as_ptr(),
++            dlpi_phdr: phdr,
++            dlpi_phnum: phnum,
++            dlpi_adds: 1,
++            dlpi_subs: 0,
++            dlpi_tls_modid: usize::from(tls),
++            dlpi_tls_data: core::ptr::null_mut(),
++        };
++        callback(&mut info, core::mem::size_of::<dl_phdr_info>(), data)
++    }
++}
 diff --git a/src/header/netdb/mod.rs b/src/header/netdb/mod.rs
 index f559e442..ed047457 100644
 --- a/src/header/netdb/mod.rs
@@ -609,6 +701,26 @@ index 7f53d5f1..c2133e03 100644
 +
 +#[cfg(target_os = "jarvis")]
 +pub mod jarvis;
+diff --git a/src/header/sys_mman/cbindgen.toml b/src/header/sys_mman/cbindgen.toml
+index 704e2553..142e237c 100644
+--- a/src/header/sys_mman/cbindgen.toml
++++ b/src/header/sys_mman/cbindgen.toml
+@@ -12,6 +12,15 @@ after_includes = """
+ #include <bits/size-t.h> // for size_t from sys/types.h
+ 
+ #define MAP_FAILED ((void *) -1)
++
++// Jarvis: memory files (src/platform/jarvis/memfd.rs). Sealing is
++// accepted and not done.
++#define MFD_CLOEXEC 1U
++#define MFD_ALLOW_SEALING 2U
++#ifdef __cplusplus
++extern "C"
++#endif
++int memfd_create(const char *name, unsigned int flags);
+ """
+ language = "C"
+ style = "Tag"
 diff --git a/src/header/sys_mman/mod.rs b/src/header/sys_mman/mod.rs
 index e48d0849..d515b5b4 100644
 --- a/src/header/sys_mman/mod.rs
