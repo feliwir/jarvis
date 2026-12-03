@@ -1,0 +1,224 @@
+diff --git a/libcxx/include/CMakeLists.txt b/libcxx/include/CMakeLists.txt
+index 9e9852d..5fa5787 100644
+--- a/libcxx/include/CMakeLists.txt
++++ b/libcxx/include/CMakeLists.txt
+@@ -517,6 +517,7 @@ set(files
+   __locale_dir/locale_base_api/android.h
+   __locale_dir/locale_base_api/bsd_locale_fallbacks.h
+   __locale_dir/locale_base_api/ibm.h
++  __locale_dir/locale_base_api/jarvis.h
+   __locale_dir/locale_base_api/musl.h
+   __locale_dir/locale_base_api/openbsd.h
+   __locale_dir/messages.h
+diff --git a/libcxx/include/__config b/libcxx/include/__config
+index 699e195..42d4236 100644
+--- a/libcxx/include/__config
++++ b/libcxx/include/__config
+@@ -838,6 +838,7 @@ typedef __char32_t char32_t;
+         defined(__OpenBSD__) ||                                                                                        \
+         defined(__NuttX__) ||                                                                                          \
+         defined(__linux__) ||                                                                                          \
++        defined(__redox__) ||                                                                                          \
+         defined(__GNU__) ||                                                                                            \
+         defined(__APPLE__) ||                                                                                          \
+         defined(__MVS__) ||                                                                                            \
+@@ -925,7 +926,7 @@ typedef __char32_t char32_t;
+ #  endif
+ 
+ #  if defined(__BIONIC__) || defined(__NuttX__) || defined(__Fuchsia__) || defined(__wasi__) ||                        \
+-      _LIBCPP_HAS_MUSL_LIBC || defined(__OpenBSD__) || defined(__LLVM_LIBC__)
++      _LIBCPP_HAS_MUSL_LIBC || defined(__OpenBSD__) || defined(__LLVM_LIBC__) || defined(__redox__)
+ #    define _LIBCPP_PROVIDES_DEFAULT_RUNE_TABLE
+ #  endif
+ 
+diff --git a/libcxx/include/__locale_dir/locale_base_api.h b/libcxx/include/__locale_dir/locale_base_api.h
+index 8dbc28e..240ca85 100644
+--- a/libcxx/include/__locale_dir/locale_base_api.h
++++ b/libcxx/include/__locale_dir/locale_base_api.h
+@@ -133,6 +133,8 @@
+ #      include <__locale_dir/locale_base_api/android.h>
+ #    elif defined(__OpenBSD__)
+ #      include <__locale_dir/locale_base_api/openbsd.h>
++#    elif defined(__redox__)
++#      include <__locale_dir/locale_base_api/jarvis.h>
+ #    elif defined(__wasi__) || _LIBCPP_HAS_MUSL_LIBC
+ #      include <__locale_dir/locale_base_api/musl.h>
+ #    endif
+diff --git a/libcxx/include/__locale_dir/locale_base_api/jarvis.h b/libcxx/include/__locale_dir/locale_base_api/jarvis.h
+new file mode 100644
+index 0000000..afefeeb
+--- /dev/null
++++ b/libcxx/include/__locale_dir/locale_base_api/jarvis.h
+@@ -0,0 +1,81 @@
++// -*- C++ -*-
++//===----------------------------------------------------------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++// Jarvis's C library (relibc) has newlocale, uselocale and the narrow
++// character functions with a locale (isalpha_l, strcoll_l, ...), but not
++// these. It knows only the C locale and UTF-8, so the locale changes
++// nothing: they are the functions without one.
++//===----------------------------------------------------------------------===//
++
++#ifndef _LIBCPP___LOCALE_DIR_LOCALE_BASE_API_JARVIS_H
++#define _LIBCPP___LOCALE_DIR_LOCALE_BASE_API_JARVIS_H
++
++#include <cstdlib>
++#include <ctime>
++#include <cwchar>
++#if _LIBCPP_HAS_WIDE_CHARACTERS
++#  include <cwctype>
++#endif
++
++inline _LIBCPP_HIDE_FROM_ABI float strtof_l(const char* __nptr, char** __endptr, locale_t) {
++  return ::strtof(__nptr, __endptr);
++}
++
++inline _LIBCPP_HIDE_FROM_ABI double strtod_l(const char* __nptr, char** __endptr, locale_t) {
++  return ::strtod(__nptr, __endptr);
++}
++
++inline _LIBCPP_HIDE_FROM_ABI long double strtold_l(const char* __nptr, char** __endptr, locale_t) {
++  return ::strtold(__nptr, __endptr);
++}
++
++inline _LIBCPP_HIDE_FROM_ABI long long strtoll_l(const char* __nptr, char** __endptr, int __base, locale_t) {
++  return ::strtoll(__nptr, __endptr, __base);
++}
++
++inline _LIBCPP_HIDE_FROM_ABI unsigned long long strtoull_l(const char* __nptr, char** __endptr, int __base, locale_t) {
++  return ::strtoull(__nptr, __endptr, __base);
++}
++
++inline _LIBCPP_HIDE_FROM_ABI size_t
++strftime_l(char* __s, size_t __max, const char* __format, const struct tm* __tm, locale_t) {
++  return ::strftime(__s, __max, __format, __tm);
++}
++
++#if _LIBCPP_HAS_WIDE_CHARACTERS
++inline _LIBCPP_HIDE_FROM_ABI int wcscoll_l(const wchar_t* __s1, const wchar_t* __s2, locale_t) {
++  return ::wcscoll(__s1, __s2);
++}
++
++inline _LIBCPP_HIDE_FROM_ABI size_t wcsxfrm_l(wchar_t* __dest, const wchar_t* __src, size_t __n, locale_t) {
++  return ::wcsxfrm(__dest, __src, __n);
++}
++
++inline _LIBCPP_HIDE_FROM_ABI int iswctype_l(wint_t __ch, wctype_t __type, locale_t) {
++  return ::iswctype(__ch, __type);
++}
++
++#  define _LIBCPP_JARVIS_ISW(name)                                                                                   \
++    inline _LIBCPP_HIDE_FROM_ABI int name##_l(wint_t __ch, locale_t) { return ::name(__ch); }
++_LIBCPP_JARVIS_ISW(iswspace)
++_LIBCPP_JARVIS_ISW(iswprint)
++_LIBCPP_JARVIS_ISW(iswcntrl)
++_LIBCPP_JARVIS_ISW(iswupper)
++_LIBCPP_JARVIS_ISW(iswlower)
++_LIBCPP_JARVIS_ISW(iswalpha)
++_LIBCPP_JARVIS_ISW(iswblank)
++_LIBCPP_JARVIS_ISW(iswdigit)
++_LIBCPP_JARVIS_ISW(iswpunct)
++_LIBCPP_JARVIS_ISW(iswxdigit)
++#  undef _LIBCPP_JARVIS_ISW
++
++inline _LIBCPP_HIDE_FROM_ABI wint_t towupper_l(wint_t __ch, locale_t) { return ::towupper(__ch); }
++inline _LIBCPP_HIDE_FROM_ABI wint_t towlower_l(wint_t __ch, locale_t) { return ::towlower(__ch); }
++#endif // _LIBCPP_HAS_WIDE_CHARACTERS
++
++#endif // _LIBCPP___LOCALE_DIR_LOCALE_BASE_API_JARVIS_H
+diff --git a/libcxx/include/__locale_dir/messages.h b/libcxx/include/__locale_dir/messages.h
+index c04bf04..02fc506 100644
+--- a/libcxx/include/__locale_dir/messages.h
++++ b/libcxx/include/__locale_dir/messages.h
+@@ -22,7 +22,7 @@
+ 
+ #  if defined(__unix__) || (defined(__APPLE__) && defined(__MACH__))
+ // Most unix variants have catopen.  These are the specific ones that don't.
+-#    if !defined(__BIONIC__) && !defined(_NEWLIB_VERSION) && !defined(__EMSCRIPTEN__)
++#    if !defined(__BIONIC__) && !defined(_NEWLIB_VERSION) && !defined(__EMSCRIPTEN__) && !defined(__redox__)
+ #      define _LIBCPP_HAS_CATOPEN 1
+ #      include <nl_types.h>
+ #    else
+diff --git a/libcxx/include/module.modulemap.in b/libcxx/include/module.modulemap.in
+index 4509dc2..03b0520 100644
+--- a/libcxx/include/module.modulemap.in
++++ b/libcxx/include/module.modulemap.in
+@@ -1594,6 +1594,7 @@ module std [system] {
+       textual header "__locale_dir/locale_base_api/android.h"
+       textual header "__locale_dir/locale_base_api/bsd_locale_fallbacks.h"
+       textual header "__locale_dir/locale_base_api/ibm.h"
++      textual header "__locale_dir/locale_base_api/jarvis.h"
+       textual header "__locale_dir/locale_base_api/musl.h"
+       textual header "__locale_dir/locale_base_api/openbsd.h"
+     }
+diff --git a/libcxx/src/locale.cpp b/libcxx/src/locale.cpp
+index da73586..621128c 100644
+--- a/libcxx/src/locale.cpp
++++ b/libcxx/src/locale.cpp
+@@ -4517,7 +4517,7 @@ wstring __time_get_storage<wchar_t>::__analyze(char fmt, const ctype<wchar_t>& c
+   __locale::__strftime(buf, countof(buf), f, &t, __loc_);
+   wchar_t wbuf[100];
+   wchar_t* wbb   = wbuf;
+-  mbstate_t mb   = {0};
++  mbstate_t mb   = {};
+   const char* bb = buf;
+   size_t j       = __locale::__mbsrtowcs(wbb, &bb, countof(wbuf), &mb, __loc_);
+   if (j == size_t(-1))
+@@ -4673,7 +4673,7 @@ void __time_get_storage<wchar_t>::init(const ctype<wchar_t>& ct) {
+   char buf[100];
+   wchar_t wbuf[100];
+   wchar_t* wbe;
+-  mbstate_t mb = {0};
++  mbstate_t mb = {};
+   // __weeks_
+   for (int i = 0; i < 7; ++i) {
+     t.tm_wday = i;
+@@ -4966,7 +4966,7 @@ void __time_put::__do_put(wchar_t* __wb, wchar_t*& __we, const tm* __tm, char __
+   char __nar[100];
+   char* __ne = __nar + 100;
+   __do_put(__nar, __ne, __tm, __fmt, __mod);
+-  mbstate_t mb     = {0};
++  mbstate_t mb     = {};
+   const char* __nb = __nar;
+   size_t j         = __locale::__mbsrtowcs(__wb, &__nb, countof(__wb, __we), &mb, __loc_);
+   if (j == size_t(-1))
+@@ -5441,7 +5441,7 @@ void moneypunct_byname<wchar_t, false>::init(const char* nm) {
+     __thousands_sep_ = base::do_thousands_sep();
+   __grouping_ = lc->mon_grouping;
+   wchar_t wbuf[100];
+-  mbstate_t mb   = {0};
++  mbstate_t mb   = {};
+   const char* bb = lc->currency_symbol;
+   size_t j       = __locale::__mbsrtowcs(wbuf, &bb, countof(wbuf), &mb, loc.get());
+   if (j == size_t(-1))
+@@ -5496,7 +5496,7 @@ void moneypunct_byname<wchar_t, true>::init(const char* nm) {
+     __thousands_sep_ = base::do_thousands_sep();
+   __grouping_ = lc->mon_grouping;
+   wchar_t wbuf[100];
+-  mbstate_t mb   = {0};
++  mbstate_t mb   = {};
+   const char* bb = lc->int_curr_symbol;
+   size_t j       = __locale::__mbsrtowcs(wbuf, &bb, countof(wbuf), &mb, loc.get());
+   if (j == size_t(-1))
+diff --git a/libcxx/src/string.cpp b/libcxx/src/string.cpp
+index 55d19a6..83685a2 100644
+--- a/libcxx/src/string.cpp
++++ b/libcxx/src/string.cpp
+@@ -223,6 +223,12 @@ inline long double as_float(const string& func, const string& s, size_t* idx) {
+ }
+ 
+ #if _LIBCPP_HAS_WIDE_CHARACTERS
++#  if defined(__redox__)
++// Jarvis's C library (relibc) has wcstod alone.
++static float wcstof(const wchar_t* __s, wchar_t** __end) { return static_cast<float>(::wcstod(__s, __end)); }
++static long double wcstold(const wchar_t* __s, wchar_t** __end) { return ::wcstod(__s, __end); }
++#  endif
++
+ template <>
+ inline float as_float(const string& func, const wstring& s, size_t* idx) {
+   return as_float_helper<float>(func, s, idx, wcstof);

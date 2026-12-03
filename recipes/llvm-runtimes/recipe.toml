@@ -1,0 +1,51 @@
+# LLVM's C++ runtime: libc++ (the C++ standard library), libc++abi (the
+# C++ ABI: exceptions, RTTI) and libunwind (the unwinder exceptions go
+# through), the same version as the host's clang, which compiles C++ for
+# Jarvis (tools/jarvis-c++.sh).
+#
+# Programs link them statically, or dynamically against libc++.so.1,
+# which holds all three. A recipe that builds C++ depends on this one.
+[package]
+version = "21.1.8"
+description = "The C++ standard library: LLVM's libc++, libc++abi and libunwind"
+license = "Apache-2.0 WITH LLVM-exception"
+
+[source]
+tar = "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/llvm-project-21.1.8.src.tar.xz"
+sha256 = "4633a23617fa31a3ea51242586ea7fb1da7140e426bd62fc164261fe036aa142"
+# Jarvis (relibc, which says __redox__) as a platform libc++ knows: POSIX
+# threads, the default character tables, and the locale functions relibc
+# lacks (it knows only the C locale and UTF-8), wcstof and wcstold over
+# wcstod, no message catalogues, and relibc's empty mbstate_t.
+patches = ["jarvis.patch"]
+
+[build]
+template = "script"
+linking = "dynamic"
+script = """
+# The libraries are built with their own headers, without a C++ library
+# of their own to link.
+export JARVIS_CXX_RUNTIME=none
+cmake -G Ninja -S "$SOURCE/runtimes" -B . \\
+    -DCMAKE_TOOLCHAIN_FILE="$ROOT/tools/cook/jarvis.cmake" \\
+    -DCMAKE_BUILD_TYPE=Release \\
+    -DCMAKE_INSTALL_PREFIX=/ \\
+    -DCMAKE_INSTALL_LIBDIR=/lib -DCMAKE_INSTALL_INCLUDEDIR=/include \\
+    -DCMAKE_INSTALL_DATAROOTDIR=/share \\
+    -DLLVM_ENABLE_RUNTIMES="libcxx;libcxxabi;libunwind" \\
+    -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_DOCS=OFF \\
+    -DLIBCXX_HAS_PTHREAD_API=ON \\
+    -DLIBCXX_CXX_ABI=libcxxabi \\
+    -DLIBCXX_ENABLE_SHARED=ON -DLIBCXX_ENABLE_STATIC=ON \\
+    -DLIBCXX_ENABLE_STATIC_ABI_LIBRARY=ON \\
+    -DLIBCXX_ENABLE_TIME_ZONE_DATABASE=OFF \\
+    -DLIBCXX_INCLUDE_TESTS=OFF -DLIBCXX_INCLUDE_BENCHMARKS=OFF \\
+    -DLIBCXXABI_USE_LLVM_UNWINDER=ON -DLIBCXXABI_ENABLE_STATIC_UNWINDER=ON \\
+    -DLIBCXXABI_HAS_CXA_THREAD_ATEXIT_IMPL=ON \\
+    -DLIBCXXABI_ENABLE_SHARED=OFF -DLIBCXXABI_INCLUDE_TESTS=OFF \\
+    -DLIBUNWIND_ENABLE_SHARED=OFF -DLIBUNWIND_INCLUDE_TESTS=OFF
+ninja -j"$JOBS"
+DESTDIR="$STAGE" ninja install
+# The C++20 modules' sources are of no use without module support.
+rm -rf "$STAGE/share/libc++" "$STAGE/lib/libc++.modules.json"
+"""

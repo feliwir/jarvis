@@ -1,0 +1,26 @@
+# cxx-check: C++ programs on Jarvis, for the boot checks: exceptions (also
+# thrown from a shared library), RTTI, iostreams, std::format, threads and
+# thread-locals, with LLVM's C++ runtime linked statically
+# (cxx-check-static) and dynamically (cxx-check).
+[package]
+version = "0.0.1"
+description = "A C++ test program for the boot checks"
+dependencies = ["relibc", "llvm-runtimes"]
+
+[source]
+# Jarvis's own: built from this repository.
+path = "apps/tests/cxx-check"
+
+[build]
+template = "script"
+dependencies = ["llvm-runtimes"]
+linking = "dynamic"
+script = """
+flags=(-O2 -Wall -std=c++23)
+"$CXX" "${flags[@]}" -shared "$SOURCE/lib.cpp" -o libcxx-check.so
+"$CXX" "${flags[@]}" -DCXX_CHECK_LIBRARY "$SOURCE/main.cpp" -o cxx-check -L. -lcxx-check
+JARVIS_LINK=static "$CXX" "${flags[@]}" "$SOURCE/main.cpp" -o cxx-check-static
+install -D -m 755 cxx-check "$STAGE/bin/cxx-check"
+install -D -m 755 cxx-check-static "$STAGE/bin/cxx-check-static"
+install -D -m 755 libcxx-check.so "$STAGE/lib/libcxx-check.so"
+"""

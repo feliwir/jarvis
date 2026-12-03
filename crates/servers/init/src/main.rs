@@ -2854,7 +2854,7 @@ fn index_manuals(
 /// Programs linked dynamically, in C and in Rust: the dynamic linker
 /// loads the C library and the program's library, runs their
 /// constructors, makes thread-locals for each thread, and loads a plugin
-/// with `dlopen`.
+/// with `dlopen`. And C++ (LLVM's libc++), linked both ways.
 fn check_dynamic(
     buffer: &mut MessageBuffer,
     manager: jarvis_user::process::Manager,
@@ -2870,6 +2870,14 @@ fn check_dynamic(
         (
             "dynamic-rust",
             "a Rust program linked dynamically runs threads and loads a plugin",
+        ),
+        (
+            "cxx-check",
+            "a C++ program linked dynamically catches its library's exceptions",
+        ),
+        (
+            "cxx-check-static",
+            "a C++ program linked statically: exceptions, threads, iostreams",
         ),
     ] {
         let mut output = [0u8; 1024];

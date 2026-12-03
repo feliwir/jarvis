@@ -131,6 +131,9 @@ rm -f "$lib/libgcc_eh.a"
 ar rcs "$lib/libgcc_eh.a" "$out/unwind.o"
 # Rust programs linked dynamically ask for libgcc_s instead.
 ln -sfn libgcc_eh.a "$lib/libgcc_s.a"
+# Each C++ program and shared library has its own __dso_handle
+# (tools/jarvis-c++.sh links it in).
+cc -c -O2 -fPIC -ffreestanding -fno-stack-protector -o "$lib/dso_handle.o" "$port/dso_handle.c"
 # Compiler support routines come from Rust's compiler-builtins; math is in
 # libc. These are empty so that `-lgcc`, `-lm` and friends resolve.
 for empty in gcc m pthread dl rt; do

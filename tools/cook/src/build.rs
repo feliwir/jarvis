@@ -236,6 +236,7 @@ impl Context<'_> {
             .env("TARGET", TARGET)
             .env("JOBS", self.cook.jobs.to_string())
             .env("CC", self.cook.root.join("tools/jarvis-cc.sh"))
+            .env("CXX", self.cook.root.join("tools/jarvis-c++.sh"))
             .env(
                 "JARVIS_LINK",
                 match self.found.recipe.build.linking {
@@ -667,7 +668,9 @@ pub fn toolchain(root: &Path) -> Result<String, String> {
         "target/sysroot/lib/crt0.o",
         "target/sysroot/lib/crti.o",
         "target/sysroot/lib/crtn.o",
+        "target/sysroot/lib/dso_handle.o",
         "tools/jarvis-cc.sh",
+        "tools/jarvis-c++.sh",
         "tools/jarvis-ld.sh",
         "tools/cook/jarvis.cmake",
         "tools/cook/cmake/Platform/Jarvis.cmake",

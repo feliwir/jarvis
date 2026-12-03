@@ -9,5 +9,5 @@ dependencies = [
     "virtio-blk", "virtio-input", "virtio-gpu",
     "jsh", "coreutils", "accounts", "curl",
     "jarvisd", "infer", "jarvis", "skills",
-    "demo", "hello", "bench", "dynamic-check", "dynamic-rust",
+    "demo", "hello", "bench", "dynamic-check", "dynamic-rust", "cxx-check",
 ]
