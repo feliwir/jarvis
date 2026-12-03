@@ -152,6 +152,12 @@ pub trait App {
         false
     }
 
+    /// The window's size when it opens, in pixels; the desktop may
+    /// change it.
+    fn size(&self) -> (u32, u32) {
+        wayland::DEFAULT_SIZE
+    }
+
     /// Files to wait on besides the window: when one is readable,
     /// `tick` is called at once rather than at the next tick.
     fn wake_fds(&self) -> Vec<std::os::fd::RawFd> {

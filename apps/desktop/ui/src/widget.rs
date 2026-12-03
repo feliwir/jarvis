@@ -147,6 +147,16 @@ impl<M: 'static> Element<M> {
     pub fn align(self, x: f64, y: f64) -> Self {
         Element::new(Align::new(x, y, self))
     }
+
+    /// Placed at fraction `x` (0 left, 1 right) of the width it gets, as
+    /// tall as it is: for centring or right-aligning in a column.
+    pub fn align_x(self, x: f64) -> Self {
+        Element::new(AlignX {
+            x,
+            child: self,
+            offset: 0.0,
+        })
+    }
 }
 
 impl<M: 'static> From<&str> for Element<M> {
@@ -1294,5 +1304,241 @@ impl<M: 'static> Widget<M> for TitleBar<M> {
             }
             _ => false,
         }
+    }
+}
+
+// ---- pressable ----
+
+/// Anything that can be pressed: a list row, a key of a keypad. Drawn as a
+/// button of its kind around its content, as large as the content is.
+pub struct Pressable<M> {
+    child: Element<M>,
+    kind: ButtonKind,
+    radius: f64,
+    selected: bool,
+    on_press: Option<M>,
+    rect: Rect,
+}
+
+/// `child`, sending `on_press` when pressed (none: disabled). Subtle, as
+/// list rows are; see [`Pressable::kind`].
+pub fn pressable<M: Clone + 'static>(child: Element<M>, on_press: Option<M>) -> Pressable<M> {
+    Pressable {
+        child,
+        kind: ButtonKind::Subtle,
+        radius: RADIUS_SMALL,
+        selected: false,
+        on_press,
+        rect: Rect::ZERO,
+    }
+}
+
+impl<M: Clone + 'static> Pressable<M> {
+    pub fn kind(mut self, kind: ButtonKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    pub fn radius(mut self, radius: f64) -> Self {
+        self.radius = radius;
+        self
+    }
+
+    /// Shown as the chosen one (of a list).
+    pub fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    pub fn el(self) -> Element<M> {
+        Element::new(self)
+    }
+}
+
+impl<M: Clone + 'static> Widget<M> for Pressable<M> {
+    fn layout(&mut self, cx: &mut Context<M>, path: &Path, max: Size) -> Size {
+        let size = self.child.layout(cx, &child_path(path, 0), max);
+        self.rect = Rect::from_origin_size(Point::ORIGIN, size);
+        size
+    }
+
+    fn place(&mut self, origin: Point) {
+        self.rect = Rect::from_origin_size(origin, self.rect.size());
+        self.child.place(origin);
+    }
+
+    fn paint(&mut self, canvas: &mut Canvas, cx: &mut Context<M>, path: &Path) {
+        let pointer = cx.state.get::<Pointer>(path);
+        let (hovered, pressed) = (pointer.hovered, pointer.pressed);
+        let hovered = hovered && self.on_press.is_some();
+        let (fill, border) = match self.kind {
+            ButtonKind::Primary => (Some(if hovered { ACCENT_HOVER } else { ACCENT }), None),
+            ButtonKind::Danger => (Some(if hovered { RED[4] } else { DANGER }), None),
+            ButtonKind::Regular => (
+                Some(if hovered { SURFACE_HOVER } else { SURFACE }),
+                Some(BORDER),
+            ),
+            ButtonKind::Subtle => (hovered.then_some(SURFACE_HOVER), None),
+        };
+        let fill = if self.selected {
+            Some(ACCENT.alpha(if hovered { 0.45 } else { 0.35 }))
+        } else {
+            fill
+        };
+        let style = BoxStyle {
+            fill: fill.map(|c| {
+                if pressed {
+                    c.alpha(0.8 * c.a as f32 / 255.0)
+                } else {
+                    c
+                }
+            }),
+            border,
+            radius: self.radius,
+            shadow: 0.0,
+        };
+        paint_box(canvas, self.rect, &style);
+        self.child.paint(canvas, cx, &child_path(path, 0));
+    }
+
+    fn event(&mut self, event: &Event, cx: &mut Context<M>, path: &Path) -> bool {
+        let rect = self.rect;
+        let pointer = cx.state.get::<Pointer>(path);
+        match event {
+            Event::PointerMove(at) => {
+                let inside = rect.contains(*at);
+                if inside != pointer.hovered {
+                    pointer.hovered = inside;
+                    cx.repaint = true;
+                }
+                inside
+            }
+            Event::PointerLeave => {
+                if pointer.hovered || pointer.pressed {
+                    pointer.hovered = false;
+                    pointer.pressed = false;
+                    cx.repaint = true;
+                }
+                false
+            }
+            Event::PointerDown(at) if rect.contains(*at) => {
+                pointer.pressed = true;
+                cx.repaint = true;
+                true
+            }
+            Event::PointerUp(at) => {
+                let was = pointer.pressed;
+                pointer.pressed = false;
+                if was {
+                    cx.repaint = true;
+                    if rect.contains(*at)
+                        && let Some(message) = &self.on_press
+                    {
+                        cx.messages.push(message.clone());
+                    }
+                }
+                was
+            }
+            _ => false,
+        }
+    }
+
+    fn grow(&self) -> f64 {
+        self.child.grow_factor()
+    }
+}
+
+// ---- keys ----
+
+/// Keys typed anywhere in `child` (when no text field has the focus) go to
+/// `handler`, which turns the ones it wants into messages: a keypad's
+/// keys, a list's arrows.
+pub fn on_keys<M: 'static>(
+    child: Element<M>,
+    handler: impl Fn(&Event) -> Option<M> + 'static,
+) -> Element<M> {
+    Element::new(OnKeys {
+        child,
+        handler: Box::new(handler),
+    })
+}
+
+/// Turns a key into a message, or lets it pass.
+type KeyHandler<M> = Box<dyn Fn(&Event) -> Option<M>>;
+
+struct OnKeys<M> {
+    child: Element<M>,
+    handler: KeyHandler<M>,
+}
+
+impl<M: 'static> Widget<M> for OnKeys<M> {
+    fn layout(&mut self, cx: &mut Context<M>, path: &Path, max: Size) -> Size {
+        // Keys come here unless something else asks for the focus.
+        if cx.state.focus.is_none() {
+            cx.state.focus = Some(path.clone());
+        }
+        self.child.layout(cx, &child_path(path, 0), max)
+    }
+
+    fn place(&mut self, origin: Point) {
+        self.child.place(origin);
+    }
+
+    fn paint(&mut self, canvas: &mut Canvas, cx: &mut Context<M>, path: &Path) {
+        self.child.paint(canvas, cx, &child_path(path, 0));
+    }
+
+    fn event(&mut self, event: &Event, cx: &mut Context<M>, path: &Path) -> bool {
+        let ours = cx.state.focus.is_none() || cx.state.focus.as_ref() == Some(path);
+        if ours && matches!(event, Event::Key(_) | Event::Text(_) | Event::Chord { .. }) {
+            if let Some(message) = (self.handler)(event) {
+                cx.messages.push(message);
+                return true;
+            }
+            return false;
+        }
+        let took = self.child.event(event, cx, &child_path(path, 0));
+        // A press outside any text field gives the keys back to us.
+        if matches!(event, Event::PointerDown(_)) && cx.state.focus.is_none() {
+            cx.state.focus = Some(path.clone());
+        }
+        took
+    }
+
+    fn grow(&self) -> f64 {
+        self.child.grow_factor()
+    }
+}
+
+// ---- horizontal alignment ----
+
+struct AlignX<M> {
+    x: f64,
+    child: Element<M>,
+    offset: f64,
+}
+
+impl<M: 'static> Widget<M> for AlignX<M> {
+    fn layout(&mut self, cx: &mut Context<M>, path: &Path, max: Size) -> Size {
+        let size = self.child.layout(cx, &child_path(path, 0), max);
+        let width = if max.width.is_finite() {
+            max.width
+        } else {
+            size.width
+        };
+        self.offset = ((width - size.width) * self.x).max(0.0);
+        Size::new(width, size.height)
+    }
+    fn place(&mut self, origin: Point) {
+        self.child.place(origin + gfx::Vec2::new(self.offset, 0.0));
+    }
+    fn paint(&mut self, canvas: &mut Canvas, cx: &mut Context<M>, path: &Path) {
+        self.child.paint(canvas, cx, &child_path(path, 0));
+    }
+    fn event(&mut self, event: &Event, cx: &mut Context<M>, path: &Path) -> bool {
+        self.child.event(event, cx, &child_path(path, 0))
+    }
+    fn grow(&self) -> f64 {
+        self.child.grow_factor()
     }
 }

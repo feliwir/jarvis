@@ -24,7 +24,8 @@ use crate::keys::{self, Modifiers};
 use crate::{App, Context, Event, Frame, Request, State};
 
 /// Size of a window the compositor leaves to the application.
-const DEFAULT_SIZE: (u32, u32) = (720, 480);
+/// A window's size when the application does not say (`App::size`).
+pub const DEFAULT_SIZE: (u32, u32) = (720, 480);
 /// How often `App::tick` runs, and the longest wait for an event.
 const TICK: Duration = Duration::from_millis(100);
 /// Linux's left mouse button.
@@ -341,6 +342,7 @@ pub fn run<A: App + 'static>(app: A) -> Result<(), Error> {
     let qh = queue.handle();
     connection.display().get_registry(&qh, ());
     let mut title = app.title();
+    let first_size = app.size();
     let mut window = Window {
         app,
         compositor: None,
@@ -351,7 +353,7 @@ pub fn run<A: App + 'static>(app: A) -> Result<(), Error> {
         toplevel: None,
         configured: false,
         asked: (0, 0),
-        size: DEFAULT_SIZE,
+        size: first_size,
         buffers: Vec::new(),
         memory: None,
         buffer_size: (0, 0),
