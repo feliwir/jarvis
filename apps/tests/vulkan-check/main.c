@@ -7,11 +7,15 @@
  * rings shared with the host's renderer, memory of the host mapped here,
  * a submission to the GPU's queue and the wait for it.
  *
+ * With VULKAN_CHECK_DEBUG set it names every call it makes and turns the
+ * driver's log on.
+ *
  * Exits with 0 when the GPU did it, 2 when there is no GPU to ask (no
  * render capability, or a host without Vulkan for guests), 1 when
  * something failed on the way.
  */
 
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,9 +27,13 @@
 
 static VkInstance instance;
 
+static bool debug;
+
 static PFN_vkVoidFunction
 get(const char *name)
 {
+   if (debug)
+      fprintf(stderr, "vulkan-check: %s\n", name);
    PFN_vkVoidFunction function = vkGetInstanceProcAddr(instance, name);
    if (!function) {
       printf("vulkan-check: the driver has no %s\n", name);
@@ -48,8 +56,12 @@ check(VkResult result, const char *what)
 int
 main(void)
 {
-   if (getenv("VULKAN_CHECK_DEBUG") || 1)
-      setenv("VN_DEBUG", "init,result", 0), setenv("MESA_LOG_LEVEL", "debug", 0);
+   /* VULKAN_CHECK_DEBUG=1: every call by name, and the driver's log. */
+   debug = getenv("VULKAN_CHECK_DEBUG") != NULL;
+   if (debug) {
+      setenv("VN_DEBUG", "init,result", 0);
+      setenv("MESA_LOG_LEVEL", "debug", 0);
+   }
    const VkApplicationInfo application = {
       .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
       .pApplicationName = "vulkan-check",

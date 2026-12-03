@@ -12,6 +12,8 @@ path = "apps/tests/vulkan-check"
 template = "script"
 dependencies = ["mesa"]
 script = """
-"$CC" -O2 -Wall $CPPFLAGS "$SOURCE/main.c" -o vulkan-check $LDFLAGS -lvulkan
+# The driver is one object; the linker drops what the program never
+# reaches.
+"$CC" -O2 -Wall $CPPFLAGS "$SOURCE/main.c" -o vulkan-check $LDFLAGS -lvulkan -Wl,--gc-sections
 install -D -m 755 vulkan-check "$STAGE/bin/vulkan-check"
 """
