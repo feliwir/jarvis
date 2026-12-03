@@ -85,7 +85,12 @@ fn download(cook: &Cook, url: &str, sha256: &str) -> Result<PathBuf, String> {
         .next()
         .filter(|n| !n.is_empty())
         .ok_or("a URL without a file name")?;
-    let dir = cook.work.join("downloads");
+    // By checksum: archives of different projects share names (GitHub's
+    // v1.2.3.tar.gz).
+    if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("{url}: the recipe's sha256 is not a SHA-256"));
+    }
+    let dir = cook.work.join("downloads").join(sha256);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let file = dir.join(name);
     if !file.exists() {
