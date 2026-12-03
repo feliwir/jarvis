@@ -24,6 +24,9 @@
 #   JARVIS_DISK, JARVIS_SCRATCH  other image files for the data and scratch
 #               disks, e.g. to run a second machine next to one in use
 #   JARVIS_DISPLAY  QEMU's display (default: none, or gtk for the desktop)
+#   JARVIS_GPU  the screen: unset for virtio-gpu (2D), venus for one with
+#               the host's Vulkan, none for no screen at all (the console
+#               only; the desktop is not started)
 #   JARVIS_IMAGE  the image to boot: images/<name>.toml (default: default)
 #   JARVIS_DIST  1 to build Jarvis's programs for distribution (link-time
 #               optimised: smaller, slower to build)
@@ -220,6 +223,8 @@ if [ "${JARVIS_GPU:-}" = venus ]; then
         none) display=(-display egl-headless) ;;
         gtk*) display=(-display "${display[1]},gl=on") ;;
     esac
+elif [ "${JARVIS_GPU:-}" = none ]; then
+    gpu=()
 fi
 
 echo "run-x86: booting; the checks take a little while before the shell appears" >&2

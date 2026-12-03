@@ -138,6 +138,9 @@ extern "C" fn _start(table: u64) -> ! {
     // "desktop" is like "shell", with the graphical desktop on the screen.
     let desktop = asked("desktop");
     DESKTOP.store(desktop, core::sync::atomic::Ordering::Relaxed);
+    // "gfx=gpu": programs draw on any Vulkan device, even one on the CPU
+    // (lavapipe, as in CI).
+    GFX_GPU.store(asked("gfx=gpu"), core::sync::atomic::Ordering::Relaxed);
     let interactive = asked("shell") || desktop;
     INTERACTIVE.store(interactive, core::sync::atomic::Ordering::Relaxed);
     CHECKING.store(
@@ -559,6 +562,10 @@ fn virtio_layout(config: &mut PortConfig, address: jarvis_pci::Address) -> Optio
     Some((base, size, layout))
 }
 
+/// Whether the machine has a display controller (PCI class 03): without
+/// one there is no screen, and no framebuffer to expect.
+static SCREEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Where init maps the framebuffer for its check.
 const FRAMEBUFFER_WINDOW: u64 = 0x0000_0050_0000_0000;
 
@@ -568,7 +575,14 @@ const FRAMEBUFFER_WINDOW: u64 = 0x0000_0050_0000_0000;
 fn check_framebuffer(table: &BootTable, checks: &mut Checks) {
     use jarvis_user::syscall::{MAP_WRITE, MAP_WRITE_COMBINE};
     let Some(screen) = table.framebuffer() else {
-        checks.check(false, "the firmware set up a framebuffer");
+        if SCREEN.load(core::sync::atomic::Ordering::Relaxed) {
+            checks.check(false, "the firmware set up a framebuffer");
+        } else {
+            let _ = println!(
+                checks.console,
+                "framebuffer: none, the machine has no screen"
+            );
+        }
         return;
     };
     let _ = println!(
@@ -729,6 +743,9 @@ fn check_devices(
             function.class,
             function.subclass
         );
+        if function.class == 0x03 {
+            SCREEN.store(true, core::sync::atomic::Ordering::Relaxed);
+        }
         // Modern virtio devices: vendor 1af4, device 1040 + type.
         if function.vendor == 0x1af4
             && function.device >= 0x1040
@@ -2361,6 +2378,19 @@ static CHECKING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool
 /// Set when the kernel command line asks for the graphical desktop.
 static DESKTOP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// `gfx=gpu` on the command line: the desktop and the checks' programs get
+/// `GFX=gpu`, so gfx draws on any Vulkan device.
+static GFX_GPU: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The environment of the programs the checks run.
+fn check_env() -> &'static [&'static str] {
+    if GFX_GPU.load(core::sync::atomic::Ordering::Relaxed) {
+        &["PATH=/bin", "HOME=/", "GFX=gpu"]
+    } else {
+        &["PATH=/bin", "HOME=/"]
+    }
+}
+
 fn checking() -> bool {
     CHECKING.load(core::sync::atomic::Ordering::Relaxed)
 }
@@ -2942,7 +2972,7 @@ fn run_program(
         program,
         &path,
         args,
-        &["PATH=/bin", "HOME=/"],
+        check_env(),
         "/",
         &files[..count],
         &[],
@@ -3235,6 +3265,10 @@ fn start_desktop(
         (screenshot.is_some(), "DESKTOP_SCREENSHOT_AFTER=8"),
         (debug, "DESKTOP_DEBUG=1"),
         (debug, "UI_DEBUG=1"),
+        (
+            GFX_GPU.load(core::sync::atomic::Ordering::Relaxed),
+            "GFX=gpu",
+        ),
     ];
     for (on, entry) in wanted {
         if on {
