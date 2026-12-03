@@ -273,7 +273,8 @@ reads a file into memory of its own and copies).
 
 Needs the Rust toolchain from `rust-toolchain.toml` (installed automatically by
 rustup), `git`, `clang`, `cmake`, `perl`, `cbindgen` (`cargo install cbindgen`,
-for relibc's C headers), and for running:
+for relibc's C headers), `meson` (1.5 or newer) and `ninja` (for Mesa),
+and for running:
 
 ```
 sudo apt install qemu-system-x86 ovmf
