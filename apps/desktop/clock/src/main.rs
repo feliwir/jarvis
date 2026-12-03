@@ -1,11 +1,13 @@
 //! A clock in a window: the time on a dial and in digits, the date and
-//! the time zone (`TZ`; UTC without it), and a stopwatch with laps.
+//! the time zone (`TZ`; UTC without it), a timer, and a stopwatch with
+//! laps.
 //!
-//! The stopwatch answers the keyboard too: Space starts and stops it,
-//! L takes a lap, R resets it.
+//! The timer and the stopwatch answer the keyboard too: Space starts and
+//! stops them, R resets them, L takes a lap.
 
 mod cli;
 mod face;
+mod timer;
 
 use std::time::{Duration, Instant};
 
@@ -14,9 +16,12 @@ use gfx::TextStyle;
 use gfx::palette::*;
 use ui::*;
 
+use timer::Timer;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Clock,
+    Timer,
     Stopwatch,
 }
 
@@ -26,6 +31,10 @@ enum Message {
     StartStop,
     Lap,
     Reset,
+    /// The timer set to a length, not running.
+    SetTimer(Duration),
+    TypeLength(String),
+    SetTyped,
 }
 
 /// The local time, broken down.
@@ -137,7 +146,13 @@ struct Clock {
     mode: Mode,
     now: Now,
     stopwatch: Stopwatch,
-    /// What the stopwatch showed when last drawn.
+    timer: Timer,
+    /// Whether the timer has run out (and the window was shown it).
+    rang: bool,
+    /// A length being typed for the timer, and what is wrong with it.
+    typed: String,
+    typed_problem: Option<String>,
+    /// What the stopwatch and timer showed when last drawn.
     shown: String,
 }
 
@@ -147,6 +162,11 @@ impl App for Clock {
     fn title(&self) -> String {
         match self.mode {
             Mode::Clock => "Clock".into(),
+            Mode::Timer if self.timer.running() && self.timer.up() => "Time's up — Timer".into(),
+            Mode::Timer if self.timer.set_going() => {
+                format!("{} — Timer", timer::timer_text(self.timer.left()))
+            }
+            Mode::Timer => "Timer".into(),
             Mode::Stopwatch => "Stopwatch".into(),
         }
     }
@@ -159,6 +179,31 @@ impl App for Clock {
         let watch = &mut self.stopwatch;
         match message {
             Message::Show(mode) => self.mode = mode,
+            Message::StartStop if self.mode == Mode::Timer => {
+                if self.timer.up() {
+                    self.timer.reset();
+                } else {
+                    self.timer.start_pause();
+                }
+            }
+            Message::Reset if self.mode == Mode::Timer => self.timer.reset(),
+            Message::Lap if self.mode == Mode::Timer => {}
+            Message::SetTimer(length) => {
+                self.timer = Timer::new(length);
+                self.typed_problem = None;
+            }
+            Message::TypeLength(text) => {
+                self.typed = text;
+                self.typed_problem = None;
+            }
+            Message::SetTyped => match timer::parse_duration(&self.typed) {
+                Ok(length) => {
+                    self.timer = Timer::started(length);
+                    self.typed.clear();
+                    self.typed_problem = None;
+                }
+                Err(why) => self.typed_problem = Some(why),
+            },
             Message::StartStop => match watch.started.take() {
                 Some(start) => watch.before += start.elapsed(),
                 None => watch.started = Some(Instant::now()),
@@ -181,8 +226,20 @@ impl App for Clock {
         let now = Now::read();
         let mut changed = now != self.now;
         self.now = now;
-        let shown = stopwatch_text(self.stopwatch.elapsed());
-        if self.mode == Mode::Stopwatch && shown != self.shown {
+        // A timer that ran out is shown, whatever was.
+        if self.timer.running() && self.timer.up() && self.mode != Mode::Timer && !self.rang {
+            self.mode = Mode::Timer;
+            changed = true;
+        }
+        self.rang = self.timer.running() && self.timer.up();
+        let shown = match self.mode {
+            Mode::Clock => String::new(),
+            // Blinks once it is up.
+            Mode::Timer if self.rang => format!("{}", self.now.second % 2),
+            Mode::Timer => timer::timer_text(self.timer.left()),
+            Mode::Stopwatch => stopwatch_text(self.stopwatch.elapsed()),
+        };
+        if shown != self.shown {
             changed = true;
         }
         self.shown = shown;
@@ -204,12 +261,17 @@ impl App for Clock {
         };
         let tabs = row(
             SPACE_2,
-            vec![tab("Clock", Mode::Clock), tab("Stopwatch", Mode::Stopwatch)],
+            vec![
+                tab("Clock", Mode::Clock),
+                tab("Timer", Mode::Timer),
+                tab("Stopwatch", Mode::Stopwatch),
+            ],
         )
         .el()
         .padding_xy(SPACE_4, SPACE_2);
         let body = match self.mode {
             Mode::Clock => self.clock(),
+            Mode::Timer => self.timer(),
             Mode::Stopwatch => self.stopwatch(),
         };
         on_keys(
@@ -228,6 +290,19 @@ impl App for Clock {
 }
 
 impl Clock {
+    fn new(now: Now) -> Self {
+        Self {
+            mode: Mode::Clock,
+            now,
+            stopwatch: Stopwatch::default(),
+            timer: Timer::default(),
+            rang: false,
+            typed: String::new(),
+            typed_problem: None,
+            shown: String::new(),
+        }
+    }
+
     fn clock(&self) -> Element<Message> {
         let now = &self.now;
         column(
@@ -250,6 +325,87 @@ impl Clock {
         )
         .el()
         .padding(SPACE_4)
+    }
+
+    fn timer(&self) -> Element<Message> {
+        let timer = &self.timer;
+        let up = timer.running() && timer.up();
+        let below = if up {
+            format!("{} are over", timer::length_text(timer.length))
+        } else if timer.running() {
+            format!("of {}", timer::length_text(timer.length))
+        } else if timer.set_going() {
+            "Paused".into()
+        } else {
+            format!("Set to {}", timer::length_text(timer.length))
+        };
+        // Blinking once it is up: the ring is drawn every other second.
+        let ring = if up && self.now.second % 2 == 1 {
+            timer::ring(Duration::ZERO, timer.length, false, below)
+        } else {
+            timer::ring(timer.left(), timer.length, up, below)
+        };
+        let buttons = row(
+            SPACE_3,
+            vec![
+                spacer(),
+                button("Reset", timer.set_going().then_some(Message::Reset)).el(),
+                button(
+                    if up {
+                        "Done"
+                    } else if timer.running() {
+                        "Pause"
+                    } else if timer.set_going() {
+                        "Resume"
+                    } else {
+                        "Start"
+                    },
+                    Some(Message::StartStop),
+                )
+                .kind(if timer.running() && !up {
+                    ButtonKind::Regular
+                } else {
+                    ButtonKind::Primary
+                })
+                .el(),
+                spacer(),
+            ],
+        )
+        .el();
+        let preset = |label: &str, minutes: u64| {
+            button(
+                label,
+                Some(Message::SetTimer(Duration::from_secs(minutes * 60))),
+            )
+            .kind(ButtonKind::Subtle)
+            .el()
+            .grow(1.0)
+        };
+        let presets = row(
+            SPACE_1,
+            vec![
+                preset("1 min", 1),
+                preset("5 min", 5),
+                preset("10 min", 10),
+                preset("30 min", 30),
+                preset("1 h", 60),
+            ],
+        )
+        .el();
+        let typed = text_input(&self.typed, "Or type a length: 25m, 1h30m, 1:30", |text| {
+            Message::TypeLength(text)
+        })
+        .on_submit(Message::SetTyped)
+        .el();
+        let mut items = vec![ring.grow(1.0), buttons];
+        if !timer.set_going() {
+            items.push(presets);
+            items.push(typed);
+            if let Some(problem) = &self.typed_problem {
+                items.push(text_styled(problem.clone(), TextStyle::sans(LABEL), RED[4]));
+            }
+        }
+        column(SPACE_3, items).el().padding(SPACE_4)
     }
 
     fn stopwatch(&self) -> Element<Message> {
@@ -338,16 +494,22 @@ impl Clock {
 
 fn main() {
     let cli = cli::Cli::parse();
-    let now = Now::read();
-    let mut app = Clock {
-        mode: Mode::Clock,
-        now,
-        stopwatch: Stopwatch::default(),
-        shown: String::new(),
-    };
+    let mut app = Clock::new(Now::read());
     if cli.stopwatch {
         app.mode = Mode::Stopwatch;
         app.stopwatch.started = Some(Instant::now());
+    }
+    if let Some(length) = cli.timer {
+        match timer::parse_duration(&length) {
+            Ok(length) => {
+                app.mode = Mode::Timer;
+                app.timer = Timer::started(length);
+            }
+            Err(why) => {
+                eprintln!("clock: {why}");
+                std::process::exit(2);
+            }
+        }
     }
     if let Err(error) = ui::wayland::run(app) {
         eprintln!("clock: {error:?}");
@@ -371,21 +533,16 @@ mod tests {
 
     #[test]
     fn the_clock_is_drawn() {
-        let app = Clock {
-            mode: Mode::Clock,
-            now: Now {
-                hour: 10,
-                minute: 9,
-                second: 30,
-                weekday: 4,
-                day: 3,
-                month: 11,
-                year: 2026,
-                zone: "UTC".into(),
-            },
-            stopwatch: Stopwatch::default(),
-            shown: String::new(),
-        };
+        let mut app = Clock::new(Now {
+            hour: 10,
+            minute: 9,
+            second: 30,
+            weekday: 4,
+            day: 3,
+            month: 11,
+            year: 2026,
+            zone: "UTC".into(),
+        });
         assert_eq!(app.now.date(), "Thursday, 3 December 2026");
         let (width, height) = app.size();
         let mut fonts = Fonts::new();
@@ -413,5 +570,55 @@ mod tests {
             .filter(|p| p[..3] == [0xef, 0x44, 0x44])
             .count();
         assert!(red > 20, "{red} red pixels");
+
+        // A 30 minute timer, as `clock --timer 30m` starts it.
+        app.mode = Mode::Timer;
+        app.timer = Timer::started(timer::parse_duration("30m").unwrap());
+        app.timer.start_pause();
+        assert_eq!(app.title(), "30:00 — Timer");
+        let pixels = render(
+            &app,
+            Size::new(width as f64, height as f64),
+            &mut fonts,
+            &mut state,
+        );
+        let idle = Clock {
+            mode: Mode::Timer,
+            ..Clock::new(app.now.clone())
+        };
+        if let Ok(path) = std::env::var("UI_PNG_IDLE") {
+            let pixels = render(
+                &idle,
+                Size::new(width as f64, height as f64),
+                &mut fonts,
+                &mut state,
+            );
+            let file = std::fs::File::create(path).unwrap();
+            let mut encoder = png::Encoder::new(file, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&pixels)
+                .unwrap();
+        }
+        if let Ok(path) = std::env::var("UI_PNG_TIMER") {
+            let file = std::fs::File::create(path).unwrap();
+            let mut encoder = png::Encoder::new(file, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&pixels)
+                .unwrap();
+        }
+        // The full ring, in the accent colour.
+        let accent = pixels
+            .chunks(4)
+            .filter(|p| p[..3] == [0x3b, 0x82, 0xf6])
+            .count();
+        assert!(accent > 500, "{accent} accent pixels");
     }
 }
