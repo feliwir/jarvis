@@ -205,9 +205,26 @@ esac
 # monitor (screendump, sendkey), say.
 if [ -n "${JARVIS_DISPLAY:-}" ]; then display=(-display "$JARVIS_DISPLAY"); fi
 
+# JARVIS_GPU=venus gives the virtio GPU the host's Vulkan (Venus, through
+# virglrenderer): programs' Vulkan commands run on the host's GPU. The
+# device then needs the guest's memory shared with the renderer (a memfd),
+# a window of host memory for what the GPU maps (hostmem), and a display
+# with OpenGL.
+memory=${JARVIS_MEMORY:-12G}
+machine=(-machine q35)
+gpu=(-device virtio-vga)
+if [ "${JARVIS_GPU:-}" = venus ]; then
+    machine=(-object "memory-backend-memfd,id=ram,size=$memory" -machine q35,memory-backend=ram)
+    gpu=(-device "virtio-vga-gl,blob=on,venus=on,hostmem=${JARVIS_HOSTMEM:-4G}")
+    case "${display[1]}" in
+        none) display=(-display egl-headless) ;;
+        gtk*) display=(-display "${display[1]},gl=on") ;;
+    esac
+fi
+
 echo "run-x86: booting; the checks take a little while before the shell appears" >&2
 "$qemu" \
-    -machine q35 "${accel[@]}" -smp "$cpus" -m "${JARVIS_MEMORY:-12G}" \
+    "${machine[@]}" "${accel[@]}" -smp "$cpus" -m "$memory" \
     -drive if=pflash,format=raw,readonly=on,file="$ovmf" \
     -drive format=raw,file=fat:rw:"$esp" \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
@@ -217,7 +234,7 @@ echo "run-x86: booting; the checks take a little while before the shell appears"
     -device virtio-blk-pci,drive=scratch,disable-legacy=on \
     -netdev "user,id=net,guestfwd=tcp:$CHECK_HOST:7-cmd:cat,guestfwd=tcp:$CHECK_HOST:443-cmd:python3 $root/tools/test-tls/server.py" \
     -device virtio-net-pci,netdev=net,disable-legacy=on \
-    -vga none -device virtio-vga \
+    -vga none "${gpu[@]}" \
     -device virtio-keyboard-pci -device virtio-tablet-pci \
     "${display[@]}" -serial stdio -no-reboot \
     ${QEMU_ARGS:-} || status=$?
