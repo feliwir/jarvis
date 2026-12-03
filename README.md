@@ -154,7 +154,7 @@ programs on top.
 | `crates/drivers/virtio-blk` | The virtio block driver: a disk as a file |
 | `crates/drivers/virtio-net` | The virtio network driver: Ethernet frames in and out (a library of the network server) |
 | `crates/drivers/virtio-input` | The virtio input driver: keyboards and pointers as files of evdev events |
-| `crates/drivers/virtio-gpu` | The virtio GPU driver: the screen as a frame of memory shared with the display server, and the pointer's picture (no 3D) |
+| `crates/drivers/virtio-gpu` | The virtio GPU driver: the screen as a frame of memory shared with the display server, the pointer's picture, and the host's Vulkan for programs (Venus) |
 | **`crates/tests/`** | |
 | `crates/tests/demo` | Test program init starts in many roles |
 | `ports/relibc` | The Jarvis port of relibc: a patch and the platform layer |
@@ -234,6 +234,41 @@ dynamic linking needs (`linking = "dynamic"`, the versioned `lib*.so.N`
 in a package's runtime part, the rest in its dev part), so shared
 libraries come with Jarvis's dynamic loader without a new format.
 
+## Vulkan on the host's GPU
+
+With `JARVIS_GPU=venus`, programs on Jarvis have a Vulkan driver: Mesa's
+Venus (`recipes/mesa`), which encodes a program's Vulkan commands for the
+host's renderer to run on the host's GPU.
+
+- **The driver** is `libvulkan.a` (with Vulkan's headers and a
+  `vulkan.pc`). Programs link statically, so it takes the Vulkan
+  loader's place: a program calls `vkGetInstanceProcAddr` and gets the
+  driver's functions. Only this driver of Mesa is built, with Jarvis's
+  patch: Jarvis as a system Mesa knows, the driver as a static library,
+  and a renderer backend (`vn_renderer_jarvis.c`) that talks to the
+  screen's driver instead of Linux's DRM. Building it needs `meson`,
+  `ninja` and Python's `mako`, `yaml` and `packaging` modules on the host
+  (missing modules are installed into the build directory with pip).
+- **The screen's driver** (`jarvis-gpu`) carries it: every program
+  init starts gets a capability (`SLOT_RENDER`) with which it opens a
+  rendering context of its own. Through it the program submits commands,
+  creates memory shared with the host (which it maps cached,
+  `MAP_CACHED`, since it is the host's RAM) and waits for the host's GPU
+  at sync points. A context's resources go when the program's last
+  capability to it does. The protocol is in `crates/lib/proto/src/gpu.rs`.
+- **`vulkan-check`** (in the default image) has the host's GPU fill a
+  buffer and reads it back; a boot with `JARVIS_GPU=venus` runs it as a
+  check. `VULKAN_CHECK_DEBUG=1 vulkan-check` prints each step and the
+  driver's log.
+
+Not there yet: presenting to the screen (no window system integration:
+a program renders into memory it reads back), sharing the host's memory
+or sync points between programs, and a C++ library, so Mesa's other
+drivers and its shader compilers cannot be built. Waits with a timeout
+poll; only one without a limit sleeps until the host is done. Memory
+shared with the host cannot be the buffer of a system call (a program
+reads a file into memory of its own and copies).
+
 ## Build and run
 
 Needs the Rust toolchain from `rust-toolchain.toml` (installed automatically by
@@ -262,6 +297,12 @@ Where this user may use `/dev/kvm`, QEMU runs with hardware
 virtualisation and the host's CPU (set `JARVIS_KVM=0` to emulate instead),
 with as many processors as the host has, up to 16 (`JARVIS_CPUS`; 2 when
 emulating); the machine gets 12 GiB (`JARVIS_MEMORY`).
+
+`JARVIS_GPU=venus` gives the virtio GPU the host's Vulkan (see
+[Vulkan](#vulkan-on-the-hosts-gpu)): it needs a QEMU built with
+virglrenderer's Venus (QEMU 9.2 or newer) and a Vulkan driver on the
+host. `JARVIS_HOSTMEM` sets how much of the host's GPU memory programs
+can map (4G).
 
 The machine has two virtio disks in `target/`. `disk-x86.img` holds an
 ext2 file system labelled `data`, 8 GiB and sparse, made once from the
@@ -348,7 +389,8 @@ capabilities it needs, and verifies the outcome:
   with the assistant's window (a Wayland client over a Unix socket, its
   pixels in a memory file) and writes its screen out: the window and the
   top bar must be on it, and its frames must have gone to the screen
-  through the driver. `hello` checks poll and epoll, memory files and
+  through the driver. With `JARVIS_GPU=venus`, `vulkan-check` has the
+  host's GPU fill a buffer through Vulkan. `hello` checks poll and epoll, memory files and
   Unix sockets with a descriptor passed between two processes.
 - **Network.** The network server gets an address from QEMU by DHCP.
   **hello** connects over TCP to an echo service QEMU provides from the
@@ -380,6 +422,9 @@ editing itself is tested on the host.
   machine every wake-up interrupt costs an exit to the hypervisor.
   Inference is not held back by this: Qwen2.5-1.5B generates as fast with 2 to 8 threads (38 tokens/s)
   as memory allows; the assistant uses 8, which read prompts fastest.
+- The clock programs read moves in timer ticks of 10 ms. (Mesa's Venus
+  driver is patched for it: by such a clock it would at times not wake
+  the host's renderer.)
 - Idle processors halt and are woken by an interrupt; there is no
   power management.
 - System calls enter through `syscall` but return through `iretq`.
@@ -406,8 +451,9 @@ editing itself is tested on the host.
   threads). With a virtio GPU the screen's driver shows them, at the size
   the screen would like or `resolution=WIDTHxHEIGHT` on the kernel command
   line asks for (`cargo run-x86 -- desktop resolution=1920x1080`), and the
-  host draws the pointer; the size does not follow the host's window, and
-  nothing is drawn by a GPU yet. Without one the desktop uses the
+  host draws the pointer; the size does not follow the host's window. The
+  desktop and its programs draw nothing on a GPU yet, though programs can
+  use the host's through Vulkan (`JARVIS_GPU=venus`). Without one the desktop uses the
   firmware's framebuffer at the size it set. The desktop has no
   popups or clipboard yet, and the keyboard is read with a US layout.
   Wayland clients get pointer and keyboard; there is no login screen yet
@@ -458,7 +504,7 @@ editing itself is tested on the host.
 | 7 | AI daemon with a text frontend: local model, conversations, skills as services with tool calls, Unix users and login (done so far); next: approvals for skills that act, long-term memory |
 | 7b | Networking: virtio network, TCP/IP with DHCP, TCP and UDP sockets, TLS with rustls (done so far); next: remote model providers, a WebAssembly runtime with WASI |
 | 8 | Just-in-time apps: generate, review, approve, launch |
-| 9 | Graphics: framebuffer, input, Unix sockets and memory files, a Wayland compositor, a UI toolkit, the assistant in a window, a terminal on pseudo-terminals, the screen through virtio-gpu (2D) (done so far); next: a login screen, PS/2, drawing on the GPU (Vulkan through virtio-gpu, wgpu, vello's GPU renderer) |
+| 9 | Graphics: framebuffer, input, Unix sockets and memory files, a Wayland compositor, a UI toolkit, the assistant in a window, a terminal on pseudo-terminals, the screen through virtio-gpu (2D), Vulkan on the host's GPU through virtio-gpu (Mesa's Venus driver) (done so far); next: a login screen, PS/2, drawing on the GPU (wgpu, vello's GPU renderer) |
 | 10 | aarch64 and riscv64, real hardware |
 
 Virtio block is in milestone 6, next to virtio networking, since both need
