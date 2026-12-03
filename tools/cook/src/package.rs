@@ -10,8 +10,18 @@ use crate::{Cook, files};
 /// Whether a staged file (relative path) is for builds only: headers,
 /// static libraries, pkg-config and libtool files, `*-config` scripts,
 /// library manuals (section 3; the others go onto the system), other
-/// documentation, autoconf macros.
-pub fn is_dev(relative: &Path) -> bool {
+/// documentation, autoconf macros, and the `lib*.so` link a linker looks
+/// for (a `.so` that is a file of its own is a library or plugin some
+/// program loads by that name). `stage` is where the file lies.
+pub fn is_dev(stage: &Path, relative: &Path) -> bool {
+    let link = stage
+        .join(relative)
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_symlink());
+    is_dev_named(relative, link)
+}
+
+fn is_dev_named(relative: &Path, link: bool) -> bool {
     let text = relative.to_string_lossy();
     let name = relative
         .file_name()
@@ -27,7 +37,7 @@ pub fn is_dev(relative: &Path) -> bool {
         || (text.starts_with("lib/") && (name.ends_with(".a") || name.ends_with(".la")))
         // The unversioned link a linker looks for; the versioned library
         // (lib*.so.N) is what programs load.
-        || (text.starts_with("lib/") && name.ends_with(".so"))
+        || (text.starts_with("lib/") && name.ends_with(".so") && link)
         || (text.starts_with("bin/") && name.ends_with("-config"))
 }
 
@@ -52,7 +62,7 @@ pub fn write(cook: &Cook, found: &Found, stage: &Path) -> Result<(), String> {
         let tree = scratch.join(if dev { "dev" } else { "runtime" });
         let _ = std::fs::remove_dir_all(&tree);
         std::fs::create_dir_all(&tree).map_err(|e| e.to_string())?;
-        files::copy_some(stage, &tree, |relative| is_dev(relative) == dev)?;
+        files::copy_some(stage, &tree, |relative| is_dev(stage, relative) == dev)?;
         let target = archive(cook, found, part);
         let _ = std::fs::remove_file(&target);
         if dev && files::walk(&tree)?.is_empty() {
@@ -89,13 +99,15 @@ mod tests {
         for dev in [
             "include/openssl/ssl.h",
             "lib/libssl.a",
-            "lib/libz.so",
             "lib/pkgconfig/libcurl.pc",
             "bin/curl-config",
             "share/man/man3/zlib.3",
         ] {
-            assert!(is_dev(Path::new(dev)), "{dev}");
+            assert!(is_dev_named(Path::new(dev), false), "{dev}");
         }
+        assert!(is_dev_named(Path::new("lib/libz.so"), true));
+        assert!(!is_dev_named(Path::new("lib/libvulkan_virtio.so"), false));
+        assert!(!is_dev_named(Path::new("lib/libz.so.1"), true));
         for runtime in [
             "bin/curl",
             "lib/libz.so.1.3",
@@ -104,7 +116,7 @@ mod tests {
             "share/man/man1/curl.1",
             "boot/jarvis-fs",
         ] {
-            assert!(!is_dev(Path::new(runtime)), "{runtime}");
+            assert!(!is_dev_named(Path::new(runtime), false), "{runtime}");
         }
     }
 }

@@ -99,7 +99,8 @@ pub enum Template {
     Script,
 }
 
-/// Static until Jarvis has a dynamic loader; see the README.
+/// How programs link the C library (and others): statically by default,
+/// or dynamically, loaded by the dynamic linker; see the README.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Linking {
@@ -229,11 +230,6 @@ impl Recipe {
                 return Err("a recipe that builds something needs a [source]".into());
             }
             _ => {}
-        }
-        if self.build.linking == Linking::Dynamic {
-            return Err(
-                "dynamic linking needs a dynamic loader, which Jarvis does not have yet".into(),
-            );
         }
         if let Some(app) = &self.app {
             // The same rules the system applies when it reads them.

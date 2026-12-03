@@ -7,7 +7,7 @@ use std::process::Command;
 
 use sha2::{Digest, Sha256};
 
-use crate::recipe::{Found, Profile, Template};
+use crate::recipe::{Found, Linking, Profile, Template};
 use crate::{Cook, files, graph, package, run, source};
 
 /// The target triple of Jarvis's Unix programs: relibc keeps Redox's C
@@ -232,6 +232,13 @@ impl Context<'_> {
             .env("TARGET", TARGET)
             .env("JOBS", self.cook.jobs.to_string())
             .env("CC", self.cook.root.join("tools/jarvis-cc.sh"))
+            .env(
+                "JARVIS_LINK",
+                match self.found.recipe.build.linking {
+                    Linking::Static => "static",
+                    Linking::Dynamic => "dynamic",
+                },
+            )
             .env("AR", "ar")
             .env("RANLIB", "ranlib")
             .env("STRIP", "strip")
@@ -646,6 +653,7 @@ pub fn toolchain(root: &Path) -> Result<String, String> {
     let mut hasher = Sha256::new();
     for file in [
         "target/sysroot/lib/libc.a",
+        "target/sysroot/lib/libc.so",
         "target/sysroot/lib/crt0.o",
         "target/sysroot/lib/crti.o",
         "target/sysroot/lib/crtn.o",

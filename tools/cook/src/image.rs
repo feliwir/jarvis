@@ -41,7 +41,7 @@ pub fn assemble(cook: &Cook, image: &Path, out: &Path) -> Result<(), String> {
         for relative in files::walk(&stage)? {
             let path = stage.join(&relative);
             let meta = path.symlink_metadata().map_err(|e| e.to_string())?;
-            if meta.is_dir() || package::is_dev(&relative) {
+            if meta.is_dir() || package::is_dev(&stage, &relative) {
                 continue;
             }
             if let Ok(module) = relative.strip_prefix("boot") {
