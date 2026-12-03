@@ -52,6 +52,7 @@ mod memfd;
 mod poll;
 mod ipc;
 mod kernel;
+mod math;
 mod native;
 pub mod process;
 mod ptrace;

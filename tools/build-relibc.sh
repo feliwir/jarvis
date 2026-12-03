@@ -86,7 +86,20 @@ cargo rustc --quiet --release --no-default-features --features "no_trace math_li
 # relibc carries its own copies of core and alloc; their symbols are
 # renamed so they cannot clash with those of the program linked against it.
 NM=nm OBJCOPY=objcopy ./renamesyms.sh "$out/librelibc.a" "$out/deps/"
-OBJCOPY=objcopy ./stripcore.sh "$out/librelibc.a"
+# compiler-builtins defines some of C's math functions too (ceilf, sqrt,
+# ...; rust-lang/rust#142119). relibc's stripcore.sh takes those names
+# out of the whole library, as its own build then gets them from
+# openlibm; here they are relibc's (the math_libm feature), so only
+# compiler-builtins' copies go.
+members="$(mktemp -d)"
+(
+    cd "$members"
+    ar t "$out/librelibc.a" | grep '^compiler_builtins-' | sort -u > names
+    xargs ar x "$out/librelibc.a" < names
+    while read -r member; do OBJCOPY=objcopy "$src/stripcore.sh" "$member"; done < names
+    xargs ar r "$out/librelibc.a" < names 2>/dev/null
+)
+rm -rf "$members"
 
 for object in crt0 crti crtn; do
     cargo rustc --quiet --release --manifest-path "src/$object/Cargo.toml" "${flags[@]}" \
