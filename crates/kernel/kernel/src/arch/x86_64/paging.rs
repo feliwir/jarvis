@@ -253,7 +253,7 @@ impl AddressSpace {
     pub unsafe fn map_page(&self, virt: u64, phys: u64, flags: MapFlags) -> Result<(), MapError> {
         assert!(
             virt.is_multiple_of(PAGE_SIZE) && phys.is_multiple_of(PAGE_SIZE),
-            "unaligned mapping"
+            "unaligned mapping of {virt:#x} to {phys:#x}"
         );
         assert_eq!(
             flags.user,
