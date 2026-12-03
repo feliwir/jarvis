@@ -107,6 +107,24 @@ for object in crt0 crti crtn; do
 done
 
 cp "$out/librelibc.a" "$lib/libc.a"
+# The shared C library, which is also the dynamic linker (as upstream
+# builds it): its ld.so part runs first, loads the program's libraries,
+# and counts itself as the libc.so.6 they need. Only the names in
+# dynlst.txt may be taken over by a program or another library. The
+# dynamic linker runs each object's initialisers, the program's too, so
+# the start code finds none of its own to run (it does, linked
+# statically).
+cargo rustc --quiet --release --manifest-path ld_so/Cargo.toml "${flags[@]}" \
+    -- --emit obj="$out/ld_so.o" -C panic=abort
+ld -shared -nostdlib -e _start --gc-sections -z noexecstack -z pack-relative-relocs \
+    --dynamic-list=dynlst.txt --sort-common \
+    --defsym=__preinit_array_start=0 --defsym=__preinit_array_end=0 \
+    --defsym=__init_array_start=0 --defsym=__init_array_end=0 \
+    --defsym=__fini_array_start=0 --defsym=__fini_array_end=0 \
+    --whole-archive "$out/ld_so.o" "$out/librelibc.a" --no-whole-archive \
+    -soname libc.so.6 -o "$lib/libc.so"
+ln -sfn libc.so "$lib/libc.so.6"
+ln -sfn libc.so "$lib/ld64.so.1"
 # Panics abort, so nothing unwinds: the unwinder is a set of stubs.
 cc -c -O2 -ffreestanding -fno-stack-protector -o "$out/unwind.o" "$port/unwind.c"
 rm -f "$lib/libgcc_eh.a"

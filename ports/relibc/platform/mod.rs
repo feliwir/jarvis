@@ -62,10 +62,24 @@ mod stacks;
 pub(crate) mod socket;
 mod vm;
 
+pub use fd::set_linker_root;
+pub use ipc::ThreadExtra;
 pub use process::startup;
+
+/// Whether any thread set a thread pointer: from then on, threads have
+/// control blocks.
+static THREAD_POINTER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 pub fn set_thread_pointer(address: usize) {
     kernel::set_thread_pointer(address as u64);
+    THREAD_POINTER.store(address != 0, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a thread pointer is set: in a program linked dynamically, the
+/// dynamic linker made the main thread's control block before the program
+/// started.
+pub fn has_thread_pointer() -> bool {
+    THREAD_POINTER.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Translates `open` flags into file protocol flags.
@@ -270,14 +284,15 @@ impl Pal for Sys {
 
     unsafe fn execve(path: CStr, argv: *const *mut c_char, envp: *const *mut c_char) -> Result<()> {
         let program = process::open_executable(path_bytes(path))?;
-        let error = process::execve(program, argv, envp);
+        let absolute = process::absolute(path_bytes(path));
+        let error = process::execve(program, absolute.as_deref(), argv, envp);
         kernel::cap_delete(program);
         Err(error)
     }
 
     unsafe fn fexecve(fildes: c_int, argv: *const *mut c_char, envp: *const *mut c_char) -> Result<()> {
-        let program = fd::cap(fildes)?;
-        Err(process::execve(program, argv, envp))
+        let entry = fd::entry(fildes)?;
+        Err(process::execve(entry.cap, entry.path.as_deref(), argv, envp))
     }
 
     fn exit(status: c_int) -> ! {

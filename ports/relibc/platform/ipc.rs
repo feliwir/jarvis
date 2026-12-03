@@ -1,6 +1,7 @@
 //! Calls to servers through the calling thread's message buffer.
 
 use core::cell::Cell;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use jarvis_abi::{CapId, syscall::MESSAGE_DATA_MAX};
 use jarvis_proto::file::Error as FileError;
@@ -11,17 +12,34 @@ use crate::{
     header::errno::*,
 };
 
-/// This thread's message buffer, once installed.
-#[thread_local]
-static BUFFER: Cell<u64> = Cell::new(0);
+/// What a thread's control block holds for Jarvis: its message buffer,
+/// once installed. Not in a thread-local variable: the dynamic linker
+/// reads files before thread-local storage is set up, with a control
+/// block of its own that has none.
+#[derive(Debug, Default)]
+pub struct ThreadExtra {
+    pub ipc_buffer: Cell<u64>,
+}
+
+/// The first thread's message buffer while it has no control block.
+static EARLY: AtomicU64 = AtomicU64::new(0);
 
 /// The calling thread's message buffer, installed on first use.
 pub fn buffer() -> Result<&'static mut [u8; MESSAGE_DATA_MAX]> {
-    let mut address = BUFFER.get();
+    // SAFETY: only read once a thread pointer was set, so it names a
+    // control block (a thread's first act is to set its own).
+    let tcb = super::has_thread_pointer()
+        .then(|| unsafe { crate::ld_so::tcb::Tcb::current() })
+        .flatten();
+    let slot = tcb.map(|tcb| &tcb.os_specific.ipc_buffer);
+    let mut address = slot.map_or_else(|| EARLY.load(Ordering::Relaxed), Cell::get);
     if address == 0 {
         address = vm::map_anonymous(MESSAGE_DATA_MAX, None)?;
         kernel::set_ipc_buffer(address)?;
-        BUFFER.set(address);
+        match slot {
+            Some(slot) => slot.set(address),
+            None => EARLY.store(address, Ordering::Relaxed),
+        }
     }
     // SAFETY: the page is mapped for the life of the thread and only this
     // thread uses it.

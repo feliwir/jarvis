@@ -120,7 +120,12 @@ pub fn startup() -> (Vec<*mut c_char>, Vec<*mut c_char>) {
         let Some(cap) = reply.cap else { continue };
         let slot = reply.words[1];
         match slot {
-            proto::SLOT_ROOT => STATE.lock().root = Some(cap),
+            proto::SLOT_ROOT => {
+                // The dynamic linker's copy is no longer needed.
+                if let Some(old) = STATE.lock().root.replace(cap) {
+                    kernel::cap_delete(old);
+                }
+            }
             proto::SLOT_PIPES => STATE.lock().pipes = Some(cap),
             slot if slot < proto::SLOT_SPECIAL => {
                 let entry = Fd {
@@ -164,9 +169,11 @@ struct ChildFile {
 }
 
 /// Prepares a start in the manager and starts `program` (or replaces the
-/// caller with it).
+/// caller with it). `path` is the program's absolute path if known: the
+/// dynamic linker reads a dynamically linked program from there.
 fn start(
     program: CapId,
+    path: Option<&str>,
     args: &[&[u8]],
     env: &[&[u8]],
     cwd: &str,
@@ -200,7 +207,8 @@ fn start(
         call(proto::SPAWN_FILE, [file.slot, 0, 0], &[], Some(file.cap))?;
     }
     let flags = if replace { proto::REPLACE } else { 0 };
-    let reply = call(proto::SPAWN_START, [flags, memory_pages(env), 0], &[], Some(program))?;
+    let path = path.map_or(&[][..], str::as_bytes);
+    let reply = call(proto::SPAWN_START, [flags, memory_pages(env), 0], path, Some(program))?;
     Ok(reply.words[1] as pid_t)
 }
 
@@ -273,6 +281,7 @@ pub fn spawn(
     env: &[&[u8]],
 ) -> Result<pid_t> {
     let program_cap = open_program(program)?;
+    let path = absolute(program);
     let (mut files, mut cwd) = inherited();
     let result = (|| {
         if let Some(actions) = actions {
@@ -280,7 +289,7 @@ pub fn spawn(
                 apply(&mut files, &mut cwd, action)?;
             }
         }
-        start(program_cap, args, env, &cwd, &files, false)
+        start(program_cap, path.as_deref(), args, env, &cwd, &files, false)
     })();
     kernel::cap_delete(program_cap);
     release(files);
@@ -359,11 +368,21 @@ fn apply(files: &mut Vec<ChildFile>, cwd: &mut String, action: Action) -> Result
     Ok(())
 }
 
-pub fn execve(program: CapId, argv: *const *mut c_char, envp: *const *mut c_char) -> Errno {
+/// The absolute path `path` names, from the working directory.
+pub fn absolute(path: &[u8]) -> Option<String> {
+    fd::resolve(AT_FDCWD, path).ok()?.absolute
+}
+
+pub fn execve(
+    program: CapId,
+    path: Option<&str>,
+    argv: *const *mut c_char,
+    envp: *const *mut c_char,
+) -> Errno {
     let (files, cwd) = inherited();
     // In a child's branch after fork, the program starts as that child.
     let child = super::fork::in_child();
-    let result = start(program, &c_strings(argv), &c_strings(envp), &cwd, &files, !child);
+    let result = start(program, path, &c_strings(argv), &c_strings(envp), &cwd, &files, !child);
     release(files);
     if child && let Ok(pid) = result {
         kernel::cap_delete(program);

@@ -198,6 +198,14 @@ pub fn duplicate(fd: &Fd) -> Result<Fd> {
     })
 }
 
+/// The root the dynamic linker finds the program and its libraries
+/// below until the program fetches its own (see `ld_so::start`).
+pub fn set_linker_root(root: u64) {
+    if let Some(cap) = CapId::from_raw(root) {
+        STATE.lock().root.get_or_insert(cap);
+    }
+}
+
 /// A copy of an entry, close-on-exec flag included.
 pub fn duplicate_keeping(fd: &Fd) -> Result<Fd> {
     Ok(Fd {

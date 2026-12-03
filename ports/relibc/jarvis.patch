@@ -27,7 +27,7 @@ index e66545b6..9c2923ca 100644
   "libm",
   "libredox",
 diff --git a/Cargo.toml b/Cargo.toml
-index 2131b667..e7129ea6 100644
+index 2131b667..810bd058 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -136,6 +136,11 @@ ioslice.workspace = true
@@ -67,6 +67,67 @@ index b22b3545..7e032a59 100644
  #define INT8_C(c) __INT8_C(c)
  #undef INT16_C
  #define INT16_C(c) __INT16_C(c)
+diff --git a/ld_so/src/lib.rs b/ld_so/src/lib.rs
+index d8a8a507..d34ae28e 100644
+--- a/ld_so/src/lib.rs
++++ b/ld_so/src/lib.rs
+@@ -80,7 +80,55 @@ _start:
+ "
+ );
+ 
+-#[cfg(target_arch = "x86_64")]
++// Jarvis starts a program with its start argument, its capability to the
++// process manager and, for a dynamically linked one, its root directory
++// in rdi, rsi and rdx. The linker uses the root to find the program and
++// its libraries; the program then gets all three as it would have.
++#[cfg(all(target_arch = "x86_64", target_os = "jarvis"))]
++global_asm!(
++    "
++.weak _DYNAMIC
++.hidden _DYNAMIC
++
++.globl _start
++_start:
++    mov r12, rdi
++    mov r13, rsi
++    mov r14, rdx
++    lea rsi, [rip + _start]
++
++    # Save original stack and align stack to 16 bytes
++    mov rbp, rsp
++    and rsp, 0xfffffffffffffff0
++
++    # Call ld_so_start(stack=rdi, ld_entry=rsi, dynamic=rdx, root=rcx).
++    # The kernel starts a thread as if called: argc is one word above.
++    lea rdi, [rbp + 8]
++    lea rdx, [rip + _DYNAMIC]
++    mov rcx, r14
++    call relibc_ld_so_start
++
++    # Restore original stack and the start registers, clear the others,
++    # and jump to the program
++    mov rsp, rbp
++    mov rdi, r12
++    mov rsi, r13
++    mov rdx, r14
++    xor rcx, rcx
++    xor r8, r8
++    xor r9, r9
++    xor r10, r10
++    xor r11, r11
++    xor r12, r12
++    xor r13, r13
++    xor r14, r14
++    fninit
++    jmp rax
++    ud2
++"
++);
++
++#[cfg(all(target_arch = "x86_64", not(target_os = "jarvis")))]
+ global_asm!(
+     "
+ .weak _DYNAMIC
 diff --git a/src/crt0/src/lib.rs b/src/crt0/src/lib.rs
 index fef86f62..f0b0d66a 100644
 --- a/src/crt0/src/lib.rs
@@ -745,7 +806,7 @@ index cc5c6ba3..15d5b82f 100644
      // As long as CPUs: entry is in the first line, this is safe
      let mut buffer = [0u8; 128];
 diff --git a/src/ld_so/mod.rs b/src/ld_so/mod.rs
-index af5b90ea..ba8df54a 100644
+index af5b90ea..2d91c634 100644
 --- a/src/ld_so/mod.rs
 +++ b/src/ld_so/mod.rs
 @@ -128,7 +128,7 @@ fn static_init(
@@ -757,32 +818,85 @@ index af5b90ea..ba8df54a 100644
  pub unsafe fn init(
      sp: &'static Stack,
      #[cfg(target_os = "redox")] thr_fd: redox_rt::proc::FdGuardUpper,
-@@ -149,6 +149,11 @@ pub unsafe fn init(
+@@ -149,6 +149,13 @@ pub unsafe fn init(
              out(reg) tp,
          );
      }
-+    // Jarvis starts every program with no thread pointer; init sets it.
++    // Jarvis starts every program with no thread pointer: the dynamic
++    // linker sets it for a program linked dynamically, init here for one
++    // linked statically.
 +    #[cfg(target_os = "jarvis")]
 +    {
-+        tp = 0;
++        tp = usize::from(crate::platform::sys::has_thread_pointer());
 +    }
      #[cfg(all(target_os = "redox", target_arch = "x86"))]
      {
          let mut env = syscall::EnvRegisters::default();
-diff --git a/src/ld_so/tcb.rs b/src/ld_so/tcb.rs
-index fbb99276..ad57b14e 100644
---- a/src/ld_so/tcb.rs
-+++ b/src/ld_so/tcb.rs
-@@ -37,7 +37,7 @@ impl Master {
+diff --git a/src/ld_so/start.rs b/src/ld_so/start.rs
+index afead6c6..cf3bdeed 100644
+--- a/src/ld_so/start.rs
++++ b/src/ld_so/start.rs
+@@ -163,6 +163,8 @@ pub unsafe extern "C" fn relibc_ld_so_start(
+     sp: &'static mut Stack,
+     ld_entry: usize,
+     dynamic: *const Dyn,
++    // Jarvis: the root directory the program's files are found below.
++    #[cfg(target_os = "jarvis")] root: u64,
+ ) -> usize {
+     // Relocate ourselves.
+     //
+@@ -369,7 +371,16 @@ pub unsafe extern "C" fn relibc_ld_so_start(
+         }
      }
+ 
+-    stage2(sp, self_base, is_manual, base_addr, dyns, my_phdrs)
++    stage2(
++        sp,
++        self_base,
++        is_manual,
++        base_addr,
++        dyns,
++        my_phdrs,
++        #[cfg(target_os = "jarvis")]
++        root,
++    )
  }
  
--#[cfg(target_os = "linux")]
-+#[cfg(any(target_os = "linux", target_os = "jarvis"))]
+ fn stage2(
+@@ -379,6 +390,7 @@ fn stage2(
+     base_addr: Option<usize>,
+     my_dyns: &'static [Dyn],
+     my_phdrs: &'static [ProgramHeader],
++    #[cfg(target_os = "jarvis")] root: u64,
+ ) -> usize {
+     // Setup TCB for ourselves.
+     unsafe {
+@@ -414,6 +426,10 @@ fn stage2(
+                     .expect("failed to move thread fd to upper table"),
+             ),
+         );
++        // Files are found below the root the loader passed, until the
++        // program fetches its own.
++        #[cfg(target_os = "jarvis")]
++        crate::platform::sys::set_linker_root(root);
+         #[cfg(target_os = "redox")]
+         {
+             let proc_fd =
+diff --git a/src/ld_so/tcb.rs b/src/ld_so/tcb.rs
+index fbb99276..13022663 100644
+--- a/src/ld_so/tcb.rs
++++ b/src/ld_so/tcb.rs
+@@ -40,6 +40,9 @@ impl Master {
+ #[cfg(target_os = "linux")]
  pub type OsSpecific = ();
  
++#[cfg(target_os = "jarvis")]
++pub type OsSpecific = crate::platform::sys::ThreadExtra;
++
  #[cfg(target_os = "redox")]
-@@ -331,7 +331,7 @@ impl Tcb {
+ pub type OsSpecific = redox_rt::signal::RtSigarea;
+ 
+@@ -331,7 +334,7 @@ impl Tcb {
      ///
      /// For x86_64, the ABI page is not used.
      #[expect(clippy::type_complexity)]
@@ -791,12 +905,12 @@ index fbb99276..ad57b14e 100644
      unsafe fn os_new(
          size: usize,
      ) -> Result<(&'static mut [u8], &'static mut [u8], &'static mut [u8]), DlError> {
-@@ -364,6 +364,11 @@ impl Tcb {
+@@ -364,6 +367,11 @@ impl Tcb {
          }
      }
  
 +    #[cfg(target_os = "jarvis")]
-+    unsafe fn os_arch_activate(_os: &(), tls_end: usize, _tls_len: usize) {
++    unsafe fn os_arch_activate(_os: &OsSpecific, tls_end: usize, _tls_len: usize) {
 +        crate::platform::sys::set_thread_pointer(tls_end);
 +    }
 +
