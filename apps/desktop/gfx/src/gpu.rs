@@ -19,14 +19,16 @@ pub(crate) struct Gpu {
 
 /// The process's GPU, or `None` to draw on the CPU: there is none, it
 /// is a CPU in disguise (slower than drawing on the CPU directly), or
-/// `GFX=cpu` is set.
+/// `GFX=cpu` is set. `GFX=gpu` takes any device, a CPU in disguise too
+/// (to test the GPU's path without one).
 pub(crate) fn shared() -> Option<&'static Gpu> {
     static GPU: OnceLock<Option<Gpu>> = OnceLock::new();
     GPU.get_or_init(|| {
-        if std::env::var_os("GFX").is_some_and(|value| value == "cpu") {
+        let wanted = std::env::var("GFX").unwrap_or_default();
+        if wanted == "cpu" {
             return None;
         }
-        match pollster::block_on(Gpu::open()) {
+        match pollster::block_on(Gpu::open(wanted == "gpu")) {
             Ok(gpu) => Some(gpu),
             Err(why) => {
                 eprintln!("gfx: drawing on the CPU: {why}");
@@ -38,7 +40,7 @@ pub(crate) fn shared() -> Option<&'static Gpu> {
 }
 
 impl Gpu {
-    async fn open() -> Result<Self, String> {
+    async fn open(any_device: bool) -> Result<Self, String> {
         // No window system: what is drawn goes where the canvas's owner
         // puts it, or on the screen (see `Display`).
         let instance = display_instance().unwrap_or_else(|why| {
@@ -56,13 +58,17 @@ impl Gpu {
             .await
             .map_err(|error| format!("no GPU: {error}"))?;
         let info = adapter.get_info();
-        if info.device_type == wgpu::DeviceType::Cpu {
+        if info.device_type == wgpu::DeviceType::Cpu && !any_device {
             return Err(format!("{} is a CPU", info.name));
         }
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("gfx"),
                 required_limits: adapter.limits(),
+                // Blocks of at most 64 MiB: on Venus each is memory shared
+                // with the host (mapped through a window of limited size),
+                // which lavapipe makes with udmabuf, 64 MiB at most.
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
                 ..Default::default()
             })
             .await
