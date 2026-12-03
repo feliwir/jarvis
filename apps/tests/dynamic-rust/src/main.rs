@@ -59,7 +59,10 @@ fn main() {
         .map(|step| std::thread::spawn(move || count(step) == 1000 * step))
         .collect();
     for thread in threads {
-        check(thread.join().unwrap_or(false), "a thread's own thread-locals");
+        check(
+            thread.join().unwrap_or(false),
+            "a thread's own thread-locals",
+        );
     }
     check(count(0) == 0, "the main thread's thread-locals");
     match plugin() {

@@ -2884,7 +2884,10 @@ fn check_vulkan(
             "a Rust program loads the Vulkan loader and finds the GPU",
         ),
         ("wgpu-check", "wgpu runs a compute shader on the host's GPU"),
-        ("gfx-check", "gfx draws a frame with vello on the host's GPU"),
+        (
+            "gfx-check",
+            "gfx draws a frame with vello on the host's GPU",
+        ),
     ] {
         match root.open(buffer, &bin_path(program), READ_ACCESS, 0) {
             Ok(file) => file.close(),

@@ -49,7 +49,10 @@ async fn run() -> Result<(), (i32, String)> {
         .await
         .map_err(|error| (2, format!("no GPU: {error}")))?;
     let info = adapter.get_info();
-    println!("wgpu-check: {} ({:?}, {})", info.name, info.backend, info.driver_info);
+    println!(
+        "wgpu-check: {} ({:?}, {})",
+        info.name, info.backend, info.driver_info
+    );
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor::default())
         .await
