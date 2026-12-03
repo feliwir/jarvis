@@ -1,0 +1,52 @@
+# Khronos's Vulkan tools: vkcube and vkcubepp (a spinning cube, in C and
+# in C++, as a Wayland window on the desktop or on the whole screen with
+# --wsi display), vulkaninfo (what the drivers offer) and the mock ICD (a
+# driver that draws nothing, for testing the loader).
+[package]
+version = "1.4.369"
+description = "vkcube, vulkaninfo and the mock Vulkan driver"
+license = "Apache-2.0"
+dependencies = ["vulkan-loader", "wayland", "llvm-runtimes"]
+
+[source]
+tar = "https://github.com/KhronosGroup/Vulkan-Tools/archive/refs/tags/v1.4.369.tar.gz"
+sha256 = "d935b07da670ca0668d273ac512e6dfd3ba75dee5ed7ae8cb7dc1dc88537fa11"
+# Jarvis as a Unix with Wayland like Linux and the BSDs, the build
+# machine's wayland-scanner in a cross build, and the few evdev key codes
+# the cube needs without <linux/input.h>.
+patches = ["jarvis.patch"]
+
+[build]
+template = "cmake"
+dependencies = ["vulkan-headers", "vulkan-loader", "wayland", "wayland-protocols", "llvm-runtimes"]
+linking = "dynamic"
+args = [
+    "-DVulkanHeaders_DIR=${SYSROOT}/share/cmake/VulkanHeaders",
+    "-DVulkanLoader_DIR=${SYSROOT}/lib/cmake/VulkanLoader",
+    "-DUPDATE_DEPS=OFF",
+    "-DBUILD_TESTS=OFF",
+    "-DBUILD_WSI_XCB_SUPPORT=OFF",
+    "-DBUILD_WSI_XLIB_SUPPORT=OFF",
+    "-DBUILD_WSI_WAYLAND_SUPPORT=ON",
+    "-DBUILD_WSI_DISPLAY_SUPPORT=ON",
+    # The shaders are compiled already (cube/*.spv.h).
+    "-DCOMPILE_CUBE_SHADERS=OFF",
+    "-DINSTALL_ICD=ON",
+]
+# The mock driver only when asked for (VK_DRIVER_FILES=/share/vulkan/mock/
+# VkICD_mock_icd.json): in icd.d, every program would see a GPU that
+# draws nothing.
+post = """
+mkdir -p "$STAGE/share/vulkan/mock"
+mv "$STAGE/share/vulkan/icd.d/VkICD_mock_icd.json" "$STAGE/share/vulkan/mock/"
+rmdir "$STAGE/share/vulkan/icd.d"
+"""
+
+# How it is found and opened (see the appinfo library): the cube, in a
+# window. vulkaninfo runs in a terminal of one's own choosing.
+[app]
+name = "Vulkan Cube"
+description = "A spinning cube drawn with Vulkan on the GPU, in a window: shows that Vulkan works"
+keywords = ["vkcube", "vulkan", "cube", "gpu", "3d", "demo"]
+exec = "vkcube"
+window = true

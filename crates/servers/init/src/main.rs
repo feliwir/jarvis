@@ -449,6 +449,16 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
             assistant,
             checks,
         );
+        check_vkcube(
+            table,
+            &mut buffer,
+            manager,
+            root,
+            pipes,
+            terminal,
+            assistant,
+            checks,
+        );
     }
     if DESKTOP.load(core::sync::atomic::Ordering::Relaxed) {
         // The desktop until it ends; then the terminal's login as usual.
@@ -460,6 +470,7 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
             pipes,
             terminal,
             assistant,
+            "/bin/assistant",
             None,
         );
         match started {
@@ -2308,6 +2319,7 @@ fn check_processes(
     check_shell(buffer, manager, root, pipes, terminal, checks);
     check_dynamic(buffer, manager, root, pipes, checks);
     check_vulkan(buffer, manager, root, pipes, checks);
+    check_vulkan_tools(buffer, manager, root, pipes, checks);
     // The model checks take many seconds; before a shell they are left
     // out (`cargo run-x86 -- checks` runs them).
     if !INTERACTIVE.load(core::sync::atomic::Ordering::Relaxed) {
@@ -2945,6 +2957,50 @@ fn check_vulkan(
     }
 }
 
+/// With Vulkan-Tools in the image: vulkaninfo finds the mock driver (a
+/// Vulkan driver that draws nothing) through the loader. Needs no GPU.
+fn check_vulkan_tools(
+    buffer: &mut MessageBuffer,
+    manager: jarvis_user::process::Manager,
+    root: File,
+    pipes: File,
+    checks: &mut Checks,
+) {
+    use jarvis_user::file::READ_ACCESS;
+    match root.open(buffer, &bin_path("vulkaninfo"), READ_ACCESS, 0) {
+        Ok(file) => file.close(),
+        Err(_) => return,
+    }
+    let mut output = [0u8; 8192];
+    let (n, status) = run_program_in(
+        buffer,
+        manager,
+        root,
+        pipes,
+        &["vulkaninfo", "--summary"],
+        &[
+            "PATH=/bin",
+            "HOME=/",
+            "VK_DRIVER_FILES=/share/vulkan/mock/VkICD_mock_icd.json",
+        ],
+        b"",
+        &mut output,
+    );
+    let printed = core::str::from_utf8(&output[..n]).unwrap_or("(not text)");
+    let passed =
+        status.is_ok_and(|status| status.how == jarvis_user::process::EXITED && status.value == 0);
+    if !passed {
+        let _ = println!(checks.console, "vulkaninfo: {status:?}");
+        for line in printed.lines() {
+            let _ = println!(checks.console, "{line}");
+        }
+    }
+    checks.check(
+        passed && printed.contains("Vulkan Mock Device"),
+        "vulkaninfo finds the mock Vulkan driver",
+    );
+}
+
 /// Runs `args` (a program in /bin and its arguments) as root with `input`
 /// as its standard input, both outputs into `output`. Returns how many
 /// bytes it printed and its exit status.
@@ -2954,6 +3010,33 @@ fn run_program(
     root: File,
     pipes: File,
     args: &[&str],
+    input: &[u8],
+    output: &mut [u8],
+) -> (
+    usize,
+    Result<jarvis_user::process::Status, jarvis_user::process::Error>,
+) {
+    run_program_in(
+        buffer,
+        manager,
+        root,
+        pipes,
+        args,
+        check_env(),
+        input,
+        output,
+    )
+}
+
+/// [`run_program`] with the environment `env`.
+#[allow(clippy::too_many_arguments)]
+fn run_program_in(
+    buffer: &mut MessageBuffer,
+    manager: jarvis_user::process::Manager,
+    root: File,
+    pipes: File,
+    args: &[&str],
+    env: &[&str],
     input: &[u8],
     output: &mut [u8],
 ) -> (
@@ -2975,16 +3058,7 @@ fn run_program(
     let (files, count) = with_network(&files);
     let mut path = alloc_path::Long::new("/");
     path.push(&bin_path(args[0]));
-    let started = manager.spawn_at(
-        buffer,
-        program,
-        &path,
-        args,
-        check_env(),
-        "/",
-        &files[..count],
-        &[],
-    );
+    let started = manager.spawn_at(buffer, program, &path, args, env, "/", &files[..count], &[]);
     program.close();
     in_reader.close();
     out_writer.close();
@@ -3160,8 +3234,9 @@ fn check_tls(
 }
 
 /// Starts the desktop (/bin/desktop) on the framebuffer, with the input
-/// devices, and the assistant's window in it. With `screenshot`, the
-/// desktop writes its screen there after a few seconds and ends.
+/// devices, and `start` (a command line: the assistant's window) in it.
+/// With `screenshot`, the desktop writes its screen there after a few
+/// seconds and ends.
 #[allow(clippy::too_many_arguments)]
 fn start_desktop(
     table: &BootTable,
@@ -3171,6 +3246,7 @@ fn start_desktop(
     pipes: File,
     terminal: File,
     assistant: Option<CapId>,
+    start: &str,
     screenshot: Option<&str>,
 ) -> Result<u64, jarvis_user::process::Error> {
     use core::fmt::Write as _;
@@ -3238,6 +3314,8 @@ fn start_desktop(
         count += 1;
     }
     let (with_net, with_count) = with_network(&files[..count]);
+    let mut start_env = alloc_path::Long::new("DESKTOP_START=");
+    start_env.push(start);
     let mut screenshot_env = alloc_path::Long::new("DESKTOP_SCREENSHOT=");
     if let Some(path) = screenshot {
         screenshot_env.push(path);
@@ -3264,7 +3342,7 @@ fn start_desktop(
         (true, "HOME=/root"),
         (true, "TERM=vt100"),
         (true, "XDG_RUNTIME_DIR=/run/user/0"),
-        (true, "DESKTOP_START=/bin/assistant"),
+        (true, &start_env),
         (true, "JARVIS_MEMORY_MB=256"),
         (true, &geometry),
         (true, &input),
@@ -3344,6 +3422,7 @@ fn check_desktop(
         pipes,
         terminal,
         assistant,
+        "/bin/assistant",
         Some(SHOT),
     );
     let ended = started.and_then(|pid| manager.wait(buffer, pid as i64, 0));
@@ -3397,6 +3476,79 @@ fn check_desktop(
     checks.check(
         total == width * screen.height as usize && blue > 200 && black_bar > width / 2,
         "the desktop showed the assistant's window under its top bar",
+    );
+}
+
+/// On a machine with the host's GPU and an image with Vulkan-Tools: the
+/// desktop runs vkcube, a Vulkan program drawing in a Wayland window
+/// (Mesa's Wayland WSI), and its screenshot holds the cube's window: the
+/// grey vkcube clears to (0.2 in a UNORM format).
+#[allow(clippy::too_many_arguments)]
+fn check_vkcube(
+    table: &BootTable,
+    buffer: &mut MessageBuffer,
+    manager: jarvis_user::process::Manager,
+    root: File,
+    pipes: File,
+    terminal: File,
+    assistant: Option<CapId>,
+    checks: &mut Checks,
+) {
+    use jarvis_user::file::READ_ACCESS;
+    use jarvis_user::process::EXITED;
+    if RENDER.load(core::sync::atomic::Ordering::Relaxed) == u64::MAX
+        || table.framebuffer().is_none()
+    {
+        return;
+    }
+    match root.open(buffer, &bin_path("vkcube"), READ_ACCESS, 0) {
+        Ok(file) => file.close(),
+        Err(_) => return,
+    }
+    const SHOT: &str = "/tmp/vkcube-check.rgba";
+    let started = start_desktop(
+        table,
+        buffer,
+        manager,
+        root,
+        pipes,
+        terminal,
+        assistant,
+        "/bin/vkcube",
+        Some(SHOT),
+    );
+    let ended = started.and_then(|pid| manager.wait(buffer, pid as i64, 0));
+    checks.check(
+        ended.is_ok_and(|s| s.how == EXITED && s.value == 0),
+        "the desktop ran with vkcube and ended",
+    );
+    let Ok(file) = root.open(buffer, &SHOT[1..], READ_ACCESS, 0) else {
+        checks.check(false, "the desktop wrote a screenshot with vkcube");
+        return;
+    };
+    let mut grey = 0usize;
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = file.read(buffer, &mut chunk).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        grey += chunk[..n]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[..3] == [0x33, 0x33, 0x33])
+            .count();
+    }
+    file.close();
+    let _ = root.unlink(buffer, &SHOT[1..], false);
+    let _ = println!(
+        checks.console,
+        "vkcube: {grey} pixels of its grey on the screen"
+    );
+    checks.check(
+        grey > 50_000,
+        "vkcube draws with Vulkan in a window on the desktop",
     );
 }
 
