@@ -17,7 +17,7 @@
 use alloc::vec::Vec;
 
 use jarvis_proto::file::Error;
-use jarvis_proto::gpu as proto;
+use jarvis_proto::gpu::{self as proto, unpack};
 use jarvis_user::server::Answer;
 use jarvis_user::syscall::MAP_WRITE;
 use jarvis_user::{
@@ -45,6 +45,7 @@ const CTX_DETACH_RESOURCE: u32 = 0x0203;
 const SUBMIT_3D: u32 = 0x0207;
 const RESOURCE_MAP_BLOB: u32 = 0x0208;
 const RESOURCE_UNMAP_BLOB: u32 = 0x0209;
+const SET_SCANOUT_BLOB: u32 = 0x010d;
 const OK_CAPSET_INFO: u32 = 0x1102;
 const OK_CAPSET: u32 = 0x1103;
 const OK_MAP_INFO: u32 = 0x1106;
@@ -101,6 +102,8 @@ struct Blob {
 
 struct Context {
     badge: u64,
+    /// Opened on the screen's capability: may show its blobs.
+    screen: bool,
     /// The device's number for it.
     id: u32,
     syncs: Vec<Option<u64>>,
@@ -163,6 +166,8 @@ pub struct Render {
     next_badge: u64,
     next_resource: u32,
     next_fence: u64,
+    /// The blob on the screen, if one is: its context's badge and name.
+    pub scanned: Option<(u64, u32)>,
 }
 
 fn sync_points(data: &[u8], count: usize) -> Option<Vec<(u32, u64)>> {
@@ -229,6 +234,7 @@ impl Device {
             next_badge: CONTEXT_BADGE,
             next_resource: FIRST_BLOB,
             next_fence: 1,
+            scanned: None,
         });
     }
 
@@ -275,8 +281,9 @@ impl Device {
         self.render.as_mut().ok_or(Error::NotSupported)
     }
 
-    /// Opens a context and returns its capability.
-    fn open(&mut self) -> Result<CapId, Error> {
+    /// Opens a context and returns its capability; with `screen` one that
+    /// may show its blobs on the screen.
+    pub fn open(&mut self, screen: bool) -> Result<CapId, Error> {
         let endpoint = self.endpoint;
         let render = self.render_mut()?;
         if render.contexts.len() >= CONTEXTS_MAX {
@@ -303,6 +310,7 @@ impl Device {
         let cap = cap?;
         self.render_mut()?.contexts.push(Context {
             badge,
+            screen,
             id,
             syncs: Vec::new(),
             waiters: Vec::new(),
@@ -321,6 +329,9 @@ impl Device {
             return;
         };
         let context = render.contexts.swap_remove(index);
+        if render.scanned.is_some_and(|(owner, _)| owner == badge) {
+            self.unscan();
+        }
         for waiter in context.waiters {
             let _ = cap_delete(waiter.reply);
         }
@@ -599,6 +610,14 @@ impl Device {
     /// The context lets go of a blob: whoever has it mapped loses it, and
     /// its part of the window is free again.
     fn drop_blob(&mut self, context: u32, blob: Blob) {
+        if self
+            .render
+            .as_ref()
+            .and_then(|render| render.scanned)
+            .is_some_and(|(_, resource)| resource == blob.resource)
+        {
+            self.unscan();
+        }
         if let Some((start, pages, memory)) = blob.mapped {
             let _ = cap_revoke(memory);
             let _ = cap_delete(memory);
@@ -616,10 +635,70 @@ impl Device {
         let _ = self.simple(RESOURCE_UNREF, &[blob.resource, 0]);
     }
 
+    /// The blob on the screen goes: the frame comes back, or nothing is
+    /// shown.
+    fn unscan(&mut self) {
+        if let Some(render) = self.render.as_mut() {
+            render.scanned = None;
+        }
+        let frame = self.frame.as_ref().map(|frame| (frame.width, frame.height));
+        let _ = match frame {
+            Some((width, height)) => {
+                self.simple(crate::SET_SCANOUT, &[0, 0, width, height, 0, crate::FRAME])
+            }
+            None => self.simple(crate::SET_SCANOUT, &[0, 0, 0, 0, 0, 0]),
+        };
+    }
+
+    /// Shows the context's blob `resource` on the screen: a `width` by
+    /// `height` picture, `stride` bytes per line, in `format`.
+    fn scanout(
+        &mut self,
+        badge: u64,
+        resource: u32,
+        (width, height): (u32, u32),
+        (stride, format): (u32, u32),
+    ) -> Result<(), Error> {
+        const FORMATS: [u64; 8] = [
+            proto::FORMAT_BGRA,
+            proto::FORMAT_BGRX,
+            proto::FORMAT_ARGB,
+            proto::FORMAT_XRGB,
+            proto::FORMAT_RGBA,
+            proto::FORMAT_XBGR,
+            proto::FORMAT_ABGR,
+            proto::FORMAT_RGBX,
+        ];
+        if !FORMATS.contains(&(format as u64))
+            || width == 0
+            || height == 0
+            || width > proto::MAX_WIDTH
+            || height > proto::MAX_HEIGHT
+            || stride < width * 4
+        {
+            return Err(Error::BadRequest);
+        }
+        // The rectangle shown, the screen, the blob, its size and format,
+        // then where each plane's lines start and how long they are.
+        let mut body = [0u32; 18];
+        body[2] = width;
+        body[3] = height;
+        body[5] = resource;
+        body[6] = width;
+        body[7] = height;
+        body[8] = format;
+        body[10] = stride;
+        self.simple(SET_SCANOUT_BLOB, &body)?;
+        self.render_mut()?.scanned = Some((badge, resource));
+        self.simple(crate::RESOURCE_FLUSH, &[0, 0, width, height, resource, 0])?;
+        self.shown += 1;
+        Ok(())
+    }
+
     /// A message on the render capability.
     pub fn handle_render(&mut self, request: &Received) -> Answer {
         match request.words[0] {
-            proto::RENDER_OPEN => match self.open() {
+            proto::RENDER_OPEN => match self.open(false) {
                 Ok(cap) => Answer::ReplyWith {
                     words: [proto::OK, 0, 0, 0],
                     cap,
@@ -659,7 +738,22 @@ impl Device {
             .ok_or(Error::BadRequest)?;
         let context = &mut render.contexts[index];
         let id = context.id;
+        let screen = context.screen;
         match op {
+            proto::RENDER_SCREEN if screen => {
+                let (width, height) = match &self.frame {
+                    Some(frame) => (frame.width, frame.height),
+                    None => self.preferred(),
+                };
+                Ok(Answer::words([proto::OK, width as u64, height as u64, 0]))
+            }
+            proto::RENDER_SCANOUT if screen => {
+                if !context.blobs.iter().any(|blob| blob.resource as u64 == a) {
+                    return Err(Error::BadRequest);
+                }
+                self.scanout(badge, a as u32, unpack(b), unpack(c))?;
+                Ok(Answer::status(proto::OK))
+            }
             proto::RENDER_INFO => {
                 let window = render.window.1 * PAGE;
                 let capset = core::mem::take(&mut render.capset);

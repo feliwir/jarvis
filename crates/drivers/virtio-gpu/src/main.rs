@@ -375,6 +375,9 @@ impl Device {
     /// Drops the frame on the screen, if there is one, and its memory:
     /// whoever has it mapped loses it.
     fn drop_frame(&mut self) {
+        if let Some(render) = self.render.as_mut() {
+            render.scanned = None;
+        }
         if let Some(frame) = self.frame.take() {
             // The screen shows nothing, then the device forgets the frame.
             let _ = self.simple(SET_SCANOUT, &[0, 0, 0, 0, 0, 0]);
@@ -405,6 +408,10 @@ impl Device {
             .and_then(|()| share(memory));
         match made {
             Ok(shared) => {
+                // The frame went on the screen in place of any blob.
+                if let Some(render) = self.render.as_mut() {
+                    render.scanned = None;
+                }
                 self.frame = Some(Frame {
                     memory,
                     width,
@@ -555,6 +562,15 @@ fn handle(device: &mut Device, buffer: &mut MessageBuffer, request: Received) ->
         },
         proto::CURSOR_SET => done(device.cursor_set(unpack(c), (a as u32, b as u32))),
         proto::CURSOR_MOVE => done(device.cursor_command(MOVE_CURSOR, unpack(a), (0, 0))),
+        // A context that may show its memory on the screen.
+        proto::RENDER_OPEN => match device.open(true) {
+            Ok(cap) => Answer::ReplyWith {
+                words: [proto::OK, 0, 0, 0],
+                cap,
+                rights: Rights::SEND,
+            },
+            Err(error) => Answer::status(error as u64),
+        },
         proto::RENDER if device.render.is_some() => {
             match cap_derive(device.endpoint, Rights::SEND | Rights::GRANT, RENDER_BADGE) {
                 Ok(cap) => Answer::Reply {

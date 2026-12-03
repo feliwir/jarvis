@@ -43,7 +43,9 @@ pub const CURSOR_MOVE: u64 = 135;
 /// device has no Vulkan.
 pub const RENDER: u64 = 139;
 /// On the render capability → `[OK]`, capability: a new context. It ends
-/// when its capability is deleted.
+/// when its capability is deleted. On the screen's capability, the same,
+/// for a context that may also show its memory on the screen
+/// ([`RENDER_SCREEN`], [`RENDER_SCANOUT`]): the display server's.
 pub const RENDER_OPEN: u64 = 140;
 /// → `[OK, window]`, data: what the host's renderer can do (the Venus
 /// capability set, as the device gives it). `window` is how many bytes of
@@ -80,6 +82,30 @@ pub const SYNC_WRITE: u64 = 148;
 /// [`WAIT_ANY`]: one of them) has reached its value; with [`WAIT_POLL`]
 /// at once, with `WouldBlock` if they have not.
 pub const SYNC_WAIT: u64 = 149;
+
+/// On a context opened on the screen's capability → `[OK, width,
+/// height]`: the screen's size, that of the frame on it ([`CREATE`]) or,
+/// without one, the size it would like.
+pub const RENDER_SCREEN: u64 = 150;
+/// On a context opened on the screen's capability: `[resource, width |
+/// height << 32, bytes per line | format << 32]`. Shows the context's
+/// blob `resource` on the screen (a picture of that size, its lines one
+/// after the other from the start of the blob, in a pixel format as the
+/// device numbers them: [`FORMAT_BGRX`] and so on). Answered once the host
+/// has shown it. It stays until another is shown, a frame is made, or the
+/// blob or the context is gone; the frame comes back then.
+pub const RENDER_SCANOUT: u64 = 151;
+
+/// Pixel formats of [`RENDER_SCANOUT`], as the device numbers them: the
+/// byte order in memory, `X` unused.
+pub const FORMAT_BGRA: u64 = 1;
+pub const FORMAT_BGRX: u64 = 2;
+pub const FORMAT_ARGB: u64 = 3;
+pub const FORMAT_XRGB: u64 = 4;
+pub const FORMAT_RGBA: u64 = 67;
+pub const FORMAT_XBGR: u64 = 68;
+pub const FORMAT_ABGR: u64 = 121;
+pub const FORMAT_RGBX: u64 = 134;
 
 /// [`RENDER_SUBMIT`] flag: more commands follow.
 pub const SUBMIT_MORE: u64 = 1;
