@@ -12,7 +12,7 @@ index ceb0f9e..dcb2899 100644
  #else
  #include <sys/ioccom.h>
 diff --git a/meson.build b/meson.build
-index 59d30c8..cfa1623 100644
+index 59d30c8..0c29369 100644
 --- a/meson.build
 +++ b/meson.build
 @@ -1746,8 +1746,9 @@ endif
@@ -27,6 +27,17 @@ index 59d30c8..cfa1623 100644
      pre_args += '-DHAVE_THRD_CREATE'
      with_c11_threads = true
    endif
+@@ -2253,7 +2254,9 @@ with_wayland_bind_display = with_platform_wayland and get_option('legacy-wayland
+ if with_platform_wayland
+   dep_wl_protocols = dependency('wayland-protocols', version : '>= 1.49', default_options: [ 'tests=false' ])
+   dep_wayland_client = dependency('wayland-client', version : '>=1.18')
+-  dep_wayland_server = dependency('wayland-server', version : '>=1.18')
++  # Only EGL and GBM serve Wayland; Jarvis has the client library alone.
++  dep_wayland_server = dependency('wayland-server', version : '>=1.18',
++                                  required : host_machine.system() != 'jarvis')
+   if with_egl
+     dep_wayland_egl = dependency('wayland-egl-backend', version : '>= 3')
+     dep_wayland_egl_headers = dep_wayland_egl.partial_dependency(compile_args : true)
 diff --git a/src/util/detect_os.h b/src/util/detect_os.h
 index 7403724..af04530 100644
 --- a/src/util/detect_os.h
@@ -1924,3 +1935,134 @@ index 0000000..e3940d2
 +wsi_display_setup_syncobj_fd(struct wsi_device *wsi_device, int fd)
 +{
 +}
+diff --git a/src/vulkan/wsi/wsi_common_wayland.c b/src/vulkan/wsi/wsi_common_wayland.c
+index 8a1e86f..b23554d 100644
+--- a/src/vulkan/wsi/wsi_common_wayland.c
++++ b/src/vulkan/wsi/wsi_common_wayland.c
+@@ -59,6 +59,7 @@
+ #include <util/u_dynarray.h>
+ #include <util/anon_file.h>
+ #include <util/os_time.h>
++#include <util/detect_os.h>
+ 
+ #include <loader/loader_wayland_helper.h>
+ 
+@@ -71,6 +72,23 @@
+ 
+ struct wsi_wayland;
+ 
++/* Jarvis (relibc's Redox clock ids) has no raw monotonic clock: an id
++ * nothing reports.
++ */
++#ifndef CLOCK_MONOTONIC_RAW
++#define CLOCK_MONOTONIC_RAW ((clockid_t)-2)
++#endif
++
++/* Whether surfaces show CPU images through wl_shm rather than dma-bufs.
++ * Jarvis's desktop takes no dma-bufs: its GPUs present as software
++ * rasterizers do, the frame copied out of a host-visible buffer.
++ */
++static inline bool
++wsi_wl_uses_shm(const struct wsi_device *wsi_device)
++{
++   return wsi_device->sw || DETECT_OS_JARVIS;
++}
++
+ struct wsi_wl_format {
+    VkFormat vk_format;
+    uint32_t flags;
+@@ -1838,7 +1856,7 @@ wsi_GetPhysicalDeviceWaylandPresentationSupportKHR(VkPhysicalDevice physicalDevi
+ 
+    struct wsi_wl_display display;
+    VkResult ret = wsi_wl_display_init(wsi, &display, wl_display, false,
+-                                      wsi_device->sw, "mesa presentation support query");
++                                      wsi_wl_uses_shm(wsi_device), "mesa presentation support query");
+    if (ret == VK_SUCCESS)
+       wsi_wl_display_finish(&display);
+ 
+@@ -1914,7 +1932,7 @@ wsi_wl_surface_get_capabilities(VkIcdSurfaceBase *icd_surface,
+ 
+    if (!wsi_wl_surface->display) {
+       if (wsi_wl_display_init(wsi, &temp_display, surface->display, true,
+-                              wsi_device->sw, "mesa image count query"))
++                              wsi_wl_uses_shm(wsi_device), "mesa image count query"))
+          return VK_ERROR_SURFACE_LOST_KHR;
+       display = &temp_display;
+    }
+@@ -1971,7 +1989,7 @@ wsi_wl_surface_check_presentation(VkIcdSurfaceBase *icd_surface,
+    struct wsi_wl_display display;
+ 
+    if (wsi_wl_display_init(wsi, &display, surface->display, true,
+-                           wsi_device->sw, "mesa check wp_presentation"))
++                           wsi_wl_uses_shm(wsi_device), "mesa check wp_presentation"))
+       return VK_ERROR_SURFACE_LOST_KHR;
+ 
+    if (has_wp_presentation)
+@@ -2005,7 +2023,7 @@ wsi_wl_surface_get_present_modes(VkIcdSurfaceBase *icd_surface,
+ 
+    struct wsi_wl_display display;
+    if (wsi_wl_display_init(wsi, &display, surface->display, true,
+-                           wsi_device->sw, "mesa present modes query"))
++                           wsi_wl_uses_shm(wsi_device), "mesa present modes query"))
+       return VK_ERROR_SURFACE_LOST_KHR;
+ 
+    VkPresentModeKHR present_modes[WSI_WL_MAX_PRESENT_MODES];
+@@ -2237,7 +2255,7 @@ wsi_wl_surface_get_formats(VkIcdSurfaceBase *icd_surface,
+ 
+    struct wsi_wl_display display;
+    if (wsi_wl_display_init(wsi, &display, surface->display, true,
+-                           wsi_device->sw, "mesa formats query"))
++                           wsi_wl_uses_shm(wsi_device), "mesa formats query"))
+       return VK_ERROR_SURFACE_LOST_KHR;
+ 
+    VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormatKHR, out,
+@@ -2282,7 +2300,7 @@ wsi_wl_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
+ 
+    struct wsi_wl_display display;
+    if (wsi_wl_display_init(wsi, &display, surface->display, true,
+-                           wsi_device->sw, "mesa formats2 query"))
++                           wsi_wl_uses_shm(wsi_device), "mesa formats2 query"))
+       return VK_ERROR_SURFACE_LOST_KHR;
+ 
+    VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormat2KHR, out,
+@@ -2575,7 +2593,7 @@ static VkResult wsi_wl_surface_init(struct wsi_wl_surface *wsi_wl_surface,
+       return VK_SUCCESS;
+ 
+    result = wsi_wl_display_create(wsi, wsi_wl_surface->base.display,
+-                                  wsi_device->sw, &wsi_wl_surface->display);
++                                  wsi_wl_uses_shm(wsi_device), &wsi_wl_surface->display);
+    if (result != VK_SUCCESS)
+       goto fail;
+ 
+@@ -3380,6 +3398,17 @@ wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+ 
+    if (chain->buffer_type == WSI_WL_BUFFER_SHM_MEMCPY) {
+       struct wsi_wl_image *image = &chain->images[image_index];
++      /* A GPU's copy into the buffer may still be running (the common
++       * code waits only for software rasterizers).
++       */
++      const struct wsi_device *wsi = chain->base.wsi;
++      if (!wsi->sw) {
++         VkResult wait = wsi->WaitForFences(chain->base.device, 1,
++                                            &chain->base.fences[image_index],
++                                            true, UINT64_MAX);
++         if (wait != VK_SUCCESS)
++            return wait;
++      }
+       memcpy(image->shm_ptr, image->base.cpu_map,
+              image->base.row_pitches[0] * chain->extent.height);
+    }
+@@ -3943,11 +3972,11 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    struct wsi_drm_image_params drm_image_params;
+    uint32_t num_drm_modifiers = 0;
+    const uint64_t *drm_modifiers = NULL;
+-   if (wsi_device->sw) {
++   if (wsi_wl_uses_shm(wsi_device)) {
+       cpu_image_params = (struct wsi_cpu_image_params) {
+          .base.image_type = WSI_IMAGE_TYPE_CPU,
+       };
+-      if (wsi_device->has_import_memory_host &&
++      if (wsi_device->sw && wsi_device->has_import_memory_host &&
+           !(WSI_DEBUG & WSI_DEBUG_NOSHM)) {
+          buffer_type = WSI_WL_BUFFER_GPU_SHM;
+          cpu_image_params.alloc_shm = wsi_wl_alloc_image_shm;

@@ -1,7 +1,8 @@
 # The Khronos Vulkan loader (libvulkan.so.1): what a Vulkan program links
 # against or loads. It finds the drivers through their manifests in
 # /share/vulkan/icd.d (Mesa's Venus driver, on the host's GPU) and loads
-# them with dlopen.
+# them with dlopen. Surfaces are Wayland windows on the desktop, or the
+# screen itself (the display WSI).
 [package]
 version = "1.4.369"
 description = "The Vulkan loader"
@@ -16,7 +17,7 @@ patches = ["jarvis.patch"]
 
 [build]
 template = "cmake"
-dependencies = ["vulkan-headers"]
+dependencies = ["vulkan-headers", "wayland"]
 linking = "dynamic"
 args = [
     "-DBUILD_SHARED_LIBS=ON",
@@ -25,7 +26,7 @@ args = [
     "-DBUILD_TESTS=OFF",
     "-DBUILD_WSI_XCB_SUPPORT=OFF",
     "-DBUILD_WSI_XLIB_SUPPORT=OFF",
-    "-DBUILD_WSI_WAYLAND_SUPPORT=OFF",
+    "-DBUILD_WSI_WAYLAND_SUPPORT=ON",
     "-DBUILD_WSI_DIRECTFB_SUPPORT=OFF",
     "-DFALLBACK_DATA_DIRS=/share",
     "-DFALLBACK_CONFIG_DIRS=/etc",
