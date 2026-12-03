@@ -293,7 +293,8 @@ host's renderer to run on the host's GPU.
   (`ash::Entry::load`) and names the GPUs.
 
 **Drawing and the screen.** `gfx` draws with vello on the GPU when
-there is one (`GFX=cpu` forces the CPU) and with vello_cpu otherwise;
+there is one (`GFX=cpu` forces the CPU, `GFX=gpu` takes a Vulkan device on
+the CPU too) and with vello_cpu otherwise;
 programs do not know which. The desktop also shows its frames through
 the GPU, without reading them back:
 
@@ -355,7 +356,16 @@ emulating); the machine gets 12 GiB (`JARVIS_MEMORY`).
 [Vulkan](#vulkan-on-the-hosts-gpu)): it needs a QEMU built with
 virglrenderer's Venus (QEMU 9.2 or newer) and a Vulkan driver on the
 host. `JARVIS_HOSTMEM` sets how much of the host's GPU memory programs
-can map (4G).
+can map (4G). `JARVIS_GPU=none` boots without a screen: the console only,
+and the desktop's check is skipped.
+
+Without a GPU on the host, Mesa's lavapipe serves as the host's Vulkan
+(`VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json`), and QEMU's
+OpenGL display can be GTK on Xvfb (`JARVIS_DISPLAY=gtk` under
+`xvfb-run`). gfx passes over such a device as a CPU unless `gfx=gpu` is
+on the kernel command line (programs then get `GFX=gpu`). CI boots three
+ways: without a screen, with the desktop on the CPU, and with Venus on
+lavapipe (`checks gfx=gpu resolution=1280x800`).
 
 The machine has two virtio disks in `target/`. `disk-x86.img` holds an
 ext2 file system labelled `data`, 8 GiB and sparse, made once from the
