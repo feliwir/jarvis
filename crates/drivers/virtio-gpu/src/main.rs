@@ -1,28 +1,34 @@
 //! The virtio GPU driver.
 //!
-//! Drives one modern virtio GPU device, without its 3D side: the screen
-//! is a frame of memory the driver makes and shares with the display
-//! server, which draws into it and says which part to show (protocol in
-//! `jarvis_proto::gpu`). The device copies that part to the host and
-//! shows it. The pointer's picture is a second, small frame the host
-//! draws itself, so moving the pointer draws nothing here.
+//! Drives one modern virtio GPU device. The screen is a frame of memory
+//! the driver makes and shares with the display server, which draws into
+//! it and says which part to show (protocol in `jarvis_proto::gpu`). The
+//! device copies that part to the host and shows it. The pointer's
+//! picture is a second, small frame the host draws itself, so moving the
+//! pointer draws nothing here.
+//!
+//! Where the device offers the host's Vulkan, programs get that too: see
+//! [`render`].
 //!
 //! The frame's pages need not follow each other in physical memory: the
 //! device is told where each run of them is.
 //!
-//! Commands complete by polling the used ring. The device still
-//! interrupts when the host's window changes, and its interrupt line is
-//! shared with other devices, so a thread acknowledges every interrupt
-//! (reading the status).
+//! Commands complete by polling the used ring, but for those that wait
+//! for the host's GPU (see [`render`]). A thread acknowledges every
+//! interrupt (reading the status), as the line is shared with other
+//! devices, and wakes the serving thread to look at the ring.
 //!
 //! Started by init with its endpoint (all rights) and the device
 //! authority. Init then sends [`CONFIGURE`] with where the registers are
 //! and the device's interrupt. Badge 1 is the screen; init holds it and
-//! hands it to the display server.
+//! hands it to the display server. Badge 2 is the render capability,
+//! which opens contexts; each context has a badge of its own.
 #![no_std]
 #![no_main]
 
 extern crate alloc;
+
+mod render;
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -33,13 +39,15 @@ use jarvis_user::server::{Answer, serve};
 use jarvis_user::syscall::MAP_WRITE;
 use jarvis_user::{
     CapId, MessageBuffer, Received, Rights, cap_delete, cap_derive, cap_revoke, exit, irq_wait,
-    map, memory_create, memory_physical, recv, reply, set_name, thread_create, unmap,
+    map, memory_create, memory_physical, recv, reply, set_name, thread_create, unmap, yield_now,
 };
 use jarvis_virtio::{Layout, Queue, Transport, dma_page, read, write};
 
 /// `[CONFIGURE, BAR address, BAR size, layout]`, data: the interrupt
-/// status offset (`u16`); capability: the interrupt → `[OK, width,
-/// height]`, the size the screen would like.
+/// status offset (`u16`), then, if the device has one, its window of host
+/// memory (physical address and length, `u64`s); capability: the
+/// interrupt → `[OK, width, height, rendering]`, the size the screen
+/// would like and whether the host's Vulkan is there.
 pub const CONFIGURE: u64 = 100;
 
 const MESSAGE_BUFFER: u64 = 0x0000_0020_0000_0000;
@@ -51,10 +59,13 @@ const RESPONSE_PAGE: u64 = 0x0000_0030_1000_5000;
 /// Where the list of a frame's pages is written, while it is attached.
 const ENTRIES: u64 = 0x0000_0030_2000_0000;
 const IRQ_STACK: u64 = 0x0000_0040_0000_0000;
+const IRQ_MESSAGE_BUFFER: u64 = 0x0000_0040_1000_0000;
 const STACK_PAGES: u64 = 4;
 const PAGE: u64 = 4096;
 
 const DEVICE_BADGE: u64 = 1;
+const RENDER_BADGE: u64 = 2;
+const IRQ_BADGE: u64 = 3;
 
 // Commands, and the device's answers to them.
 const GET_DISPLAY_INFO: u32 = 0x0100;
@@ -92,21 +103,29 @@ const CURSOR: u32 = 2;
 /// What the screen is taken to like when the device does not say.
 const FALLBACK: (u32, u32) = (1280, 800);
 
+static IRQ_ENDPOINT: AtomicU64 = AtomicU64::new(u64::MAX);
 static IRQ: AtomicU64 = AtomicU64::new(u64::MAX);
 static ISR: AtomicU64 = AtomicU64::new(0);
 
 /// Waits for the device's interrupts and acknowledges each by reading the
-/// status: nothing here waits for one, but the line would stay raised
-/// for the other devices on it.
+/// status (the line would stay raised for the other devices on it). When
+/// the device has used buffers, wakes the serving thread: a command that
+/// waited for the host's GPU is answered.
 extern "C" fn irq_main(_: u64) -> ! {
+    let endpoint = CapId::from_raw(IRQ_ENDPOINT.load(Ordering::Relaxed)).expect("set first");
     let irq = CapId::from_raw(IRQ.load(Ordering::Relaxed)).expect("set first");
     let isr = ISR.load(Ordering::Relaxed);
+    let Ok(mut buffer) = MessageBuffer::install(IRQ_MESSAGE_BUFFER) else {
+        jarvis_user::thread_exit(core::ptr::null())
+    };
     loop {
         if irq_wait(irq).is_err() {
             jarvis_user::thread_exit(core::ptr::null())
         }
         // SAFETY: the registers stay mapped.
-        let _ = unsafe { read::<u8>(isr) };
+        if unsafe { read::<u8>(isr) } & 1 != 0 {
+            let _ = buffer.send(endpoint, [0; 4], None, 0);
+        }
     }
 }
 
@@ -128,12 +147,24 @@ struct Device {
     cursor_memory: Option<CapId>,
     /// Parts of a frame shown so far.
     shown: u64,
+    /// The driver's endpoint, for the capabilities it hands out.
+    endpoint: CapId,
+    /// Commands the device answered while another was waited for: those
+    /// that waited for the host's GPU (see `render`).
+    finished: Vec<u16>,
+    /// The 3D side, where the device has it.
+    render: Option<render::Render>,
 }
 
 impl Device {
-    fn start(authority: CapId, layout: &Layout) -> Option<Self> {
+    fn start(
+        endpoint: CapId,
+        authority: CapId,
+        layout: &Layout,
+        window: (u64, u64),
+    ) -> Option<Self> {
         let transport = Transport::map(authority, layout, REGISTERS)?;
-        transport.negotiate(0)?;
+        let features = transport.negotiate(render::FEATURES)?;
         let control = Queue::new(&transport, authority, 0, Queue::MAX, CONTROL_RING)?;
         let cursor = Queue::new(&transport, authority, 1, 16, CURSOR_RING)?;
         if control.size() < 3 {
@@ -145,7 +176,7 @@ impl Device {
         let request_phys = dma_page(authority, REQUEST_PAGE)?;
         let response_phys = dma_page(authority, RESPONSE_PAGE)?;
         transport.ready();
-        Some(Self {
+        let mut device = Self {
             transport,
             control,
             cursor,
@@ -155,12 +186,18 @@ impl Device {
             frame: None,
             cursor_memory: None,
             shown: 0,
-        })
+            endpoint,
+            finished: Vec::new(),
+            render: None,
+        };
+        device.start_render(features, window);
+        Some(device)
     }
 
-    /// Writes a command to the request page: its header, then `body`.
+    /// Writes a command to the request page: its header (the type, and
+    /// which context it is about; no flags, no fence), then `body`.
     /// Returns its length.
-    fn write_command(kind: u32, body: &[u32]) -> u32 {
+    fn write_command(context: u32, kind: u32, body: &[u32]) -> u32 {
         // SAFETY: the request page is mapped and shared only with the
         // device, which reads it after the notification; a command is
         // far shorter than the page.
@@ -169,6 +206,7 @@ impl Device {
             for offset in (4..HEADER).step_by(4) {
                 write::<u32>(REQUEST_PAGE + offset, 0);
             }
+            write::<u32>(REQUEST_PAGE + 16, context);
             for (index, &word) in body.iter().enumerate() {
                 write::<u32>(REQUEST_PAGE + HEADER + index as u64 * 4, word);
             }
@@ -187,7 +225,20 @@ impl Device {
         answer: u32,
         expected: u32,
     ) -> Result<(), Error> {
-        let length = Self::write_command(kind, body);
+        self.command_in(0, kind, body, more, answer, expected)
+    }
+
+    /// [`Self::command`] about a context of the 3D side.
+    fn command_in(
+        &mut self,
+        context: u32,
+        kind: u32,
+        body: &[u32],
+        more: &[(u64, u32)],
+        answer: u32,
+        expected: u32,
+    ) -> Result<(), Error> {
+        let length = Self::write_command(context, kind, body);
         let mut chain = Vec::with_capacity(more.len() + 2);
         chain.push((self.request_phys, length, false));
         chain.extend(
@@ -200,11 +251,25 @@ impl Device {
         }
         // SAFETY: the response page is mapped; the device writes it.
         unsafe { write::<u32>(RESPONSE_PAGE, 0) };
-        self.control.run(&chain).ok_or(Error::NoSpace)?;
+        self.run(&chain).ok_or(Error::NoSpace)?;
         // SAFETY: as above; the device has answered.
         match unsafe { read::<u32>(RESPONSE_PAGE) } {
             kind if kind == expected => Ok(()),
             _ => Err(Error::NotSupported),
+        }
+    }
+
+    /// Hands `chain` to the device and waits for its answer. Others that
+    /// are answered meanwhile are kept for [`Self::settle`].
+    fn run(&mut self, chain: &[(u64, u32, bool)]) -> Option<u32> {
+        let head = self.control.submit(chain)?;
+        self.control.notify();
+        loop {
+            match self.control.take_used() {
+                Some((done, length)) if done == head => return Some(length),
+                Some((done, _)) => self.finished.push(done),
+                None => yield_now(),
+            }
         }
     }
 
@@ -423,7 +488,7 @@ impl Device {
             return Err(Error::BadRequest);
         }
         // The first screen, the place, then the picture and its tip.
-        let length = Self::write_command(kind, &[0, at.0, at.1, 0, CURSOR, hot.0, hot.1, 0]);
+        let length = Self::write_command(0, kind, &[0, at.0, at.1, 0, CURSOR, hot.0, hot.1, 0]);
         self.cursor
             .run(&[(self.request_phys, length, false)])
             .map(drop)
@@ -449,13 +514,17 @@ fn share(memory: CapId) -> Result<CapId, Error> {
     cap_derive(memory, Rights::READ | Rights::WRITE | Rights::GRANT, 0).map_err(|_| Error::NoSpace)
 }
 
-fn handle(device: &mut Device, request: Received) -> Answer {
-    if request.closed {
-        return Answer::Later;
-    }
+fn handle(device: &mut Device, buffer: &mut MessageBuffer, request: Received) -> Answer {
     // No request brings a capability.
     if let Some(cap) = request.cap {
         let _ = cap_delete(cap);
+    }
+    match request.badge {
+        DEVICE_BADGE if !request.closed => {}
+        RENDER_BADGE if !request.closed => return device.handle_render(&request),
+        badge if badge >= render::CONTEXT_BADGE => return device.handle_context(buffer, &request),
+        // The interrupt thread: the serving loop looks at the ring.
+        _ => return Answer::Later,
     }
     let [op, a, b, c] = request.words;
     let memory = |shared: CapId, words: [u64; 4]| Answer::ReplyWith {
@@ -486,6 +555,16 @@ fn handle(device: &mut Device, request: Received) -> Answer {
         },
         proto::CURSOR_SET => done(device.cursor_set(unpack(c), (a as u32, b as u32))),
         proto::CURSOR_MOVE => done(device.cursor_command(MOVE_CURSOR, unpack(a), (0, 0))),
+        proto::RENDER if device.render.is_some() => {
+            match cap_derive(device.endpoint, Rights::SEND | Rights::GRANT, RENDER_BADGE) {
+                Ok(cap) => Answer::Reply {
+                    words: [proto::OK, 0, 0, 0],
+                    cap: Some(cap),
+                    length: 0,
+                },
+                Err(_) => Answer::status(Error::NoSpace as u64),
+            }
+        }
         _ => Answer::status(Error::NotSupported as u64),
     }
 }
@@ -519,10 +598,22 @@ extern "C" fn _start(_arg: u64, endpoint: u64, authority: u64) -> ! {
         }
         let data = buffer.data();
         let isr = u16::from_le_bytes([data[0], data[1]]);
-        match Device::start(authority, &Layout::unpack(bar, size, packed, isr)) {
+        let word = |at: usize| {
+            let mut bytes = [0; 8];
+            bytes.copy_from_slice(&data[at..at + 8]);
+            u64::from_le_bytes(bytes)
+        };
+        let window = if request.length >= 18 {
+            (word(2), word(10))
+        } else {
+            (0, 0)
+        };
+        let layout = Layout::unpack(bar, size, packed, isr);
+        match Device::start(endpoint, authority, &layout, window) {
             Some(mut device) => {
                 let (width, height) = device.preferred();
-                let _ = reply([proto::OK, width as u64, height as u64, 0], None);
+                let rendering = device.render.is_some() as u64;
+                let _ = reply([proto::OK, width as u64, height as u64, rendering], None);
                 break (device, request.cap);
             }
             None => {
@@ -532,16 +623,23 @@ extern "C" fn _start(_arg: u64, endpoint: u64, authority: u64) -> ! {
         }
     };
     if let Some(irq) = irq {
+        let Ok(wake) = cap_derive(endpoint, Rights::SEND, IRQ_BADGE) else {
+            exit(4)
+        };
+        IRQ_ENDPOINT.store(wake.to_raw(), Ordering::Relaxed);
         IRQ.store(irq.to_raw(), Ordering::Relaxed);
         ISR.store(
             device.transport.interrupt_status_address(),
             Ordering::Relaxed,
         );
         if start_thread(irq_main, IRQ_STACK).is_none() {
-            exit(4)
+            exit(5)
         }
     }
-    serve(endpoint, &mut buffer, |_, request| {
-        handle(&mut device, request)
+    serve(endpoint, &mut buffer, |buffer, request| {
+        let answer = handle(&mut device, buffer, request);
+        // Whatever the device has answered meanwhile.
+        device.settle();
+        answer
     })
 }

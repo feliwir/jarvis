@@ -30,6 +30,72 @@ pub const CURSOR_SET: u64 = 134;
 /// `[x | y << 32]`: moves the picture's top left corner there.
 pub const CURSOR_MOVE: u64 = 135;
 
+// ---- rendering: the host's Vulkan ----
+//
+// Where the device offers it (Venus: Vulkan commands encoded by the
+// program's Vulkan driver, run by the host's GPU), a second capability
+// to the driver, the render capability, opens contexts. A context is a
+// program's own connection to the host's renderer: its commands, the
+// memory the host shares with it (blobs), and its sync points.
+
+/// On the screen's capability → `[OK]`, capability: the render
+/// capability, to hand to programs. Fails with `NotSupported` where the
+/// device has no Vulkan.
+pub const RENDER: u64 = 139;
+/// On the render capability → `[OK]`, capability: a new context. It ends
+/// when its capability is deleted.
+pub const RENDER_OPEN: u64 = 140;
+/// → `[OK, window]`, data: what the host's renderer can do (the Venus
+/// capability set, as the device gives it). `window` is how many bytes of
+/// host memory can be mapped at once.
+pub const RENDER_INFO: u64 = 141;
+/// `[ring, sync points, flags]`, data: the sync points ([`SYNC_POINT`]
+/// bytes each: sync as `u32`, four bytes unused, value as `u64`), then
+/// commands. Hands the commands to the host's renderer; each sync is set
+/// to its value once the host has run everything submitted on `ring` so
+/// far (ring 0: once it has decoded the commands). With [`SUBMIT_MORE`]
+/// the data is all commands, kept and put before those of the context's
+/// next [`RENDER_SUBMIT`] or [`RENDER_BLOB`]: for commands larger than a
+/// message.
+pub const RENDER_SUBMIT: u64 = 142;
+/// `[size, blob id, flags]`, data: commands to run first → `[OK,
+/// resource, caching]`, with [`BLOB_MAPPABLE`] a capability: the memory.
+/// Makes host memory a resource of the context: the memory object `blob
+/// id` names in the commands, or with id 0 fresh memory shared with the
+/// host's renderer. The memory is device memory, to be mapped cached
+/// (`MAP_CACHED`); it is gone with [`RENDER_UNREF`].
+pub const RENDER_BLOB: u64 = 143;
+/// `[resource]`: the context lets go of the resource; its memory is
+/// unmapped everywhere.
+pub const RENDER_UNREF: u64 = 144;
+/// `[value]` → `[OK, sync]`: a new sync, a counter the host moves.
+pub const SYNC_CREATE: u64 = 145;
+/// `[sync]`
+pub const SYNC_DESTROY: u64 = 146;
+/// `[sync]` → `[OK, value]`
+pub const SYNC_READ: u64 = 147;
+/// `[sync, value]`
+pub const SYNC_WRITE: u64 = 148;
+/// `[flags]`, data: sync points. Answered with `OK` once every sync (with
+/// [`WAIT_ANY`]: one of them) has reached its value; with [`WAIT_POLL`]
+/// at once, with `WouldBlock` if they have not.
+pub const SYNC_WAIT: u64 = 149;
+
+/// [`RENDER_SUBMIT`] flag: more commands follow.
+pub const SUBMIT_MORE: u64 = 1;
+/// A sync point in message data, in bytes.
+pub const SYNC_POINT: usize = 16;
+/// Most sync points in one message.
+pub const SYNC_POINTS_MAX: usize = 64;
+/// Most bytes of commands in one submission, [`SUBMIT_MORE`] included.
+pub const COMMANDS_MAX: usize = 256 * 1024;
+/// [`RENDER_BLOB`] flags, as the device names them.
+pub const BLOB_MAPPABLE: u64 = 1;
+pub const BLOB_SHAREABLE: u64 = 2;
+/// [`SYNC_WAIT`] flags.
+pub const WAIT_ANY: u64 = 1;
+pub const WAIT_POLL: u64 = 2;
+
 /// The pointer's picture is this many pixels wide and high.
 pub const CURSOR_SIZE: u32 = 64;
 /// The largest frame, each way.

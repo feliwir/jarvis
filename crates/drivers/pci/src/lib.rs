@@ -192,7 +192,10 @@ pub fn bar<C: ConfigSpace>(config: &mut C, address: Address, index: u8) -> Optio
         let mask = (mask_high as u64) << 32 | mask_low as u64;
         let size = (!mask).wrapping_add(1);
         let base = (high as u64) << 32 | (low & !0xf) as u64;
-        (mask_low != 0 && size != 0).then_some(Bar::Memory {
+        // A 64-bit BAR of 4 GiB or more has all its size bits in the high
+        // half.
+        let present = if wide { mask != 0 } else { mask_low != 0 };
+        (present && size != 0).then_some(Bar::Memory {
             base,
             size,
             prefetchable: low & 8 != 0,

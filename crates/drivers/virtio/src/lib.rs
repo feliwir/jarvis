@@ -282,6 +282,16 @@ impl Queue {
         unsafe { write::<u16>(self.available, AVAIL_NO_INTERRUPT) };
     }
 
+    /// Asks the device to interrupt when it uses buffers, or not to (as
+    /// [`Self::quiet`]): for a driver that polls most answers but must
+    /// hear of some that come late.
+    pub fn interrupts(&self, on: bool) {
+        let flags = if on { 0 } else { AVAIL_NO_INTERRUPT };
+        // SAFETY: as in `quiet`.
+        unsafe { write::<u16>(self.available, flags) };
+        fence(Ordering::SeqCst);
+    }
+
     /// Free descriptors.
     pub fn free(&self) -> u16 {
         self.free_count

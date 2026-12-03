@@ -639,6 +639,42 @@ struct VirtioDevice {
     layout: (u64, u64, u64),
     isr: u16,
     line: u8,
+    /// A GPU's window of host memory (address, length), if it has one.
+    window: (u64, u64),
+}
+
+/// A virtio GPU's window of host memory: the shared memory region (a
+/// vendor capability of type 8) numbered 1, in a memory BAR of its own.
+/// Where the host's GPU maps memory for the guest.
+fn virtio_window(config: &mut PortConfig, address: jarvis_pci::Address) -> (u64, u64) {
+    use jarvis_pci::ConfigSpace as _;
+    let mut region = None;
+    jarvis_pci::capabilities(config, address, |config, offset, id| {
+        if id == 0x09
+            && config.read8(address, offset + 3) == 8
+            && config.read8(address, offset + 5) == 1
+            && region.is_none()
+        {
+            let mut wide = |low: u8, high: u8| {
+                (config.read32(address, offset + high) as u64) << 32
+                    | config.read32(address, offset + low) as u64
+            };
+            let (at, length) = (wide(8, 16), wide(12, 20));
+            region = Some((config.read8(address, offset + 4), at, length));
+        }
+    });
+    let Some((bar, at, length)) = region else {
+        return (0, 0);
+    };
+    match jarvis_pci::bar(config, address, bar) {
+        // The firmware gave the BAR an address, and the region lies in it.
+        Some(jarvis_pci::Bar::Memory { base, size, .. })
+            if base != 0 && at.checked_add(length).is_some_and(|end| end <= size) =>
+        {
+            (base + at, length)
+        }
+        _ => (0, 0),
+    }
 }
 
 /// The offset of a virtio device's interrupt status in its BAR: the
@@ -774,6 +810,7 @@ fn check_devices(
             isr: virtio_isr(&mut config, function.address)?,
             // The interrupt line register; 0xff or 0 when unassigned.
             line: config.read8(function.address, 0x3c),
+            window: (0, 0),
         })
     });
     let mut inputs: InputDevices = [None; 4];
@@ -786,6 +823,7 @@ fn check_devices(
                 layout: virtio_layout(&mut config, function.address)?,
                 isr: virtio_isr(&mut config, function.address)?,
                 line: config.read8(function.address, 0x3c),
+                window: (0, 0),
             })
         })();
     }
@@ -799,6 +837,7 @@ fn check_devices(
                 layout: virtio_layout(&mut config, function.address)?,
                 isr: virtio_isr(&mut config, function.address)?,
                 line: config.read8(function.address, 0x3c),
+                window: virtio_window(&mut config, function.address),
             })
         });
     let _ = cap_delete(ports);
@@ -812,8 +851,9 @@ static INPUTS: [core::sync::atomic::AtomicU64; 4] =
 const INPUT_DRIVER: &str = "jarvis-input";
 
 /// Starts a virtio driver (`image`) on a device and configures it: the
-/// register layout in the words, the interrupt status offset as data, the
-/// interrupt (if the device has a line) as a capability. Returns the
+/// register layout in the words, the interrupt status offset (and a
+/// GPU's window of host memory) as data, the interrupt (if the device has
+/// a line) as a capability. Returns the
 /// device's file (badge 1) and the driver's answer.
 fn start_virtio_driver(
     table: &BootTable,
@@ -839,7 +879,12 @@ fn start_virtio_driver(
         .then(|| irq_create(irq_control, device.line, true).ok())
         .flatten();
     let (bar, bar_size, layout) = device.layout;
-    let length = buffer.put(&device.isr.to_le_bytes()).unwrap_or(0);
+    let mut data = [0u8; 18];
+    data[..2].copy_from_slice(&device.isr.to_le_bytes());
+    data[2..10].copy_from_slice(&device.window.0.to_le_bytes());
+    data[10..].copy_from_slice(&device.window.1.to_le_bytes());
+    let sent = if device.window.1 == 0 { 2 } else { data.len() };
+    let length = buffer.put(&data[..sent]).unwrap_or(0);
     let reply = buffer.call(
         file.cap(),
         [100, bar, bar_size, layout],
@@ -962,6 +1007,9 @@ fn start_input(
 /// The screen's driver, once it runs, for the display server: a
 /// capability handle, `u64::MAX` for none.
 static GPU: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+/// The driver's render capability, where the device has the host's
+/// Vulkan, for programs: a capability handle, `u64::MAX` for none.
+static RENDER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
 const GPU_DRIVER: &str = "jarvis-gpu";
 /// Pages the screen's driver may use: the largest frame takes 8100.
 const GPU_BUDGET: u64 = 10240;
@@ -988,6 +1036,19 @@ fn start_gpu(
         "screen: virtio GPU (line {}), would like {}x{}", device.line, words[1], words[2]
     );
     GPU.store(file.cap().to_raw(), core::sync::atomic::Ordering::Relaxed);
+    // The host's Vulkan, where the device has it.
+    if words[3] != 0
+        && let Ok(reply) = buffer.call(file.cap(), [jarvis_proto::gpu::RENDER, 0, 0, 0], None, 0)
+        && reply.words[0] == jarvis_proto::gpu::OK
+        && let Some(render) = reply.cap
+    {
+        let _ = println!(
+            checks.console,
+            "screen: the host's Vulkan, through a window of {} MiB",
+            device.window.1 >> 20
+        );
+        RENDER.store(render.to_raw(), core::sync::atomic::Ordering::Relaxed);
+    }
     if checking() {
         let info = buffer.call(file.cap(), [jarvis_proto::gpu::INFO, 0, 0, 0], None, 0);
         checks.check(
@@ -2215,10 +2276,11 @@ fn check_processes(
 /// starts get it in `SLOT_NET`.
 static NETWORK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
 
-/// `files` with the network added, if there is one.
+/// `files` with the network added, if there is one, and the host's
+/// Vulkan, where the machine has it.
 fn with_network(files: &[(u64, CapId)]) -> ([(u64, CapId); 16], usize) {
-    // Room for the files and the two slots added here.
-    assert!(files.len() <= 14, "too many files for with_network");
+    // Room for the files and the three slots added here.
+    assert!(files.len() <= 13, "too many files for with_network");
     let mut all = [(0, files[0].1); 16];
     all[..files.len()].copy_from_slice(files);
     let mut count = files.len();
@@ -2228,6 +2290,10 @@ fn with_network(files: &[(u64, CapId)]) -> ([(u64, CapId); 16], usize) {
     }
     if let Some(local) = CapId::from_raw(LOCAL.load(core::sync::atomic::Ordering::Relaxed)) {
         all[count] = (jarvis_proto::process::SLOT_LOCAL, local);
+        count += 1;
+    }
+    if let Some(render) = CapId::from_raw(RENDER.load(core::sync::atomic::Ordering::Relaxed)) {
+        all[count] = (jarvis_proto::process::SLOT_RENDER, render);
         count += 1;
     }
     (all, count)

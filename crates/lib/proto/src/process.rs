@@ -124,6 +124,10 @@ pub const SLOT_FRAMEBUFFER: u64 = SLOT_SPECIAL + 7;
 /// inherited.
 pub const SLOT_GPU: u64 = SLOT_SPECIAL + 8;
 
+/// The host's Vulkan (the render capability of `crate::gpu`), on
+/// machines whose GPU driver has it: programs open contexts on it.
+pub const SLOT_RENDER: u64 = SLOT_SPECIAL + 9;
+
 /// The local socket server: Unix domain sockets (see `crate::local`).
 pub const SLOT_LOCAL: u64 = SLOT_SPECIAL + 6;
 
@@ -132,7 +136,7 @@ pub fn inherited(slot: u64) -> bool {
     slot < SLOT_SPECIAL
         || matches!(
             slot,
-            SLOT_ROOT | SLOT_PIPES | SLOT_ASSISTANT | SLOT_NET | SLOT_LOCAL
+            SLOT_ROOT | SLOT_PIPES | SLOT_ASSISTANT | SLOT_NET | SLOT_LOCAL | SLOT_RENDER
         )
 }
 
