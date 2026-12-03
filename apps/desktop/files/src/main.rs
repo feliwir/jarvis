@@ -297,21 +297,11 @@ impl App for Files {
     }
 
     fn view(&self) -> Element<Message> {
-        let body = row(
-            0.0,
-            vec![
-                self.sidebar(),
-                self.list().grow(1.0),
-                if self.selected.is_some() {
-                    self.details()
-                } else {
-                    spacer::<Message>().width(0.0)
-                },
-            ],
-        )
-        .cross(Cross::Stretch)
-        .el()
-        .grow(1.0);
+        let mut panes = vec![self.sidebar(), self.list().grow(1.0)];
+        if self.selected.is_some() {
+            panes.push(self.details());
+        }
+        let body = row(0.0, panes).cross(Cross::Stretch).el().grow(1.0);
         on_keys(
             column(
                 0.0,
