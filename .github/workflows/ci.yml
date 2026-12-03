@@ -73,17 +73,45 @@ jobs:
           cargo clippy --all-targets -- -D warnings
 
   boot:
-    name: Boot checks in QEMU
-    runs-on: ubuntu-24.04
+    name: Boot checks in QEMU (${{ matrix.name }})
+    # Ubuntu 26.04: its QEMU (10.2) has Venus.
+    runs-on: ubuntu-26.04
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # No screen: the console's checks only.
+          - name: console
+            gpu: none
+          # virtio-gpu without 3D: the desktop draws on the CPU.
+          - name: desktop on the CPU
+            gpu: ""
+          # Venus on the host's Vulkan, which is lavapipe (Mesa's Vulkan
+          # on the CPU): Vulkan programs, gfx and the desktop on the GPU,
+          # shown through the display WSI. QEMU needs a display with
+          # OpenGL; without a render node that is GTK on Xvfb, with
+          # llvmpipe.
+          - name: desktop on the GPU
+            gpu: venus
     env:
       CBINDGEN_VERSION: 0.29.4
+      JARVIS_GPU: ${{ matrix.gpu }}
     steps:
       - uses: actions/checkout@v7
       - name: Install QEMU and the UEFI firmware
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends qemu-system-x86 ovmf
+      - name: Install a Vulkan driver and an OpenGL display for Venus
+        if: matrix.gpu == 'venus'
+        run: |
+          sudo apt-get install --yes --no-install-recommends \
+            qemu-system-modules-opengl qemu-system-gui libvirglrenderer1 \
+            mesa-vulkan-drivers libegl-mesa0 libgl1-mesa-dri xvfb xauth
+          # lavapipe shares memory with the guest through udmabuf.
+          sudo modprobe udmabuf || true
+          if [ -e /dev/udmabuf ]; then sudo chmod 666 /dev/udmabuf; fi
       - name: Install what C builds need
         # cook's templates build C programs (curl, zlib, mandoc) with
         # clang, CMake and perl; Mesa with meson and ninja, and Python
@@ -122,8 +150,8 @@ jobs:
             target
             apps/target
             tools/cook/target
-          key: boot-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'apps/Cargo.lock', 'tools/**', 'ports/**', 'recipes/**', 'images/**') }}
-          restore-keys: boot-${{ runner.os }}-
+          key: boot-ubuntu-26.04-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'apps/Cargo.lock', 'tools/**', 'ports/**', 'recipes/**', 'images/**') }}
+          restore-keys: boot-ubuntu-26.04-
       - name: Install cbindgen
         # relibc's C headers are generated with it.
         run: |
@@ -134,7 +162,16 @@ jobs:
         # The disks are kept out of target/, which is cached.
         run: |
           export JARVIS_DISK="$RUNNER_TEMP/disk.img" JARVIS_SCRATCH="$RUNNER_TEMP/scratch.img"
-          cargo run-x86 -- checks
+          if [ "$JARVIS_GPU" = venus ]; then
+            export JARVIS_DISPLAY=gtk GDK_BACKEND=x11 \
+              VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json
+            # gfx=gpu: gfx draws on lavapipe, which it would pass over
+            # as a CPU. GTK's window would set the screen's size.
+            xvfb-run -a -s "-screen 0 1280x1024x24" \
+              cargo run-x86 -- checks gfx=gpu resolution=1280x800
+          else
+            cargo run-x86 -- checks
+          fi
 
   fuzz:
     name: Fuzz targets, briefly
