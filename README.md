@@ -165,14 +165,14 @@ programs on top.
 | `crates/drivers/virtio-blk` | The virtio block driver: a disk as a file |
 | `crates/drivers/virtio-net` | The virtio network driver: Ethernet frames in and out (a library of the network server) |
 | `crates/drivers/virtio-input` | The virtio input driver: keyboards and pointers as files of evdev events |
-| `crates/drivers/virtio-gpu` | The virtio GPU driver: the screen as a frame of memory shared with the display server, the pointer's picture, and the host's Vulkan for programs (Venus) |
+| `crates/drivers/virtio-gpu` | The virtio GPU driver: the screen as a frame of memory shared with the display server, the pointer's picture, the host's Vulkan for programs (Venus), and frames the host's GPU drew shown as they are (blob scanout) |
 | **`crates/tests/`** | |
 | `crates/tests/demo` | Test program init starts in many roles |
 | `ports/relibc` | The Jarvis port of relibc: a patch and the platform layer |
 | **`apps/`** | **Unix programs in Rust, built with `std` against relibc (a workspace of their own)** |
 | `apps/ai` | The assistant: `jarvisd`, the AI daemon; `jarvis`, its frontend; `skills`, the skill services; `llm`, the model library with conversations; `infer`, one-off inference |
 | `apps/system` | `jsh`, the shell; `accounts` (`login`, `passwd`, `useradd`, `userdel`, `su`, `id`); `native`, native calls for `std` programs |
-| `apps/desktop` | Graphics: `gfx`, drawing on the CPU (vello_cpu, parley, bundled fonts); `ui`, the toolkit (declarative views, Wayland client); `desktop`, the Wayland compositor and shell; `assistant`, the assistant in a window; `terminal`, a terminal emulator (alacritty_terminal); `appinfo`, the programs' descriptions (from their recipes' `[app]`) |
+| `apps/desktop` | Graphics: `gfx`, drawing on the GPU (vello on wgpu) or the CPU (vello_cpu), with parley and bundled fonts; `ui`, the toolkit (declarative views, Wayland client); `desktop`, the Wayland compositor and shell; `assistant`, the assistant in a window; `terminal`, a terminal emulator (alacritty_terminal); `appinfo`, the programs' descriptions (from their recipes' `[app]`) |
 | `apps/tests` | `hello`, a test of `std`; `bench`, benchmarks |
 | `fuzz` | Fuzz targets: the capability store (`kcore`) and the ELF parser (`abi`) |
 | `recipes/` | One directory per package, with its `recipe.toml`: Jarvis's own programs and servers (pointing at their sources), programs and libraries from elsewhere (curl, rustls-ffi, zlib, coreutils, CA certificates), and the meta packages `base` and `desktop-session` |
@@ -292,8 +292,29 @@ host's renderer to run on the host's GPU.
   driver's log. **`vulkan-rust`** loads the loader from Rust
   (`ash::Entry::load`) and names the GPUs.
 
-Not there yet: presenting to the screen (no window system integration:
-a program renders into memory it reads back), sharing the host's memory
+**Drawing and the screen.** `gfx` draws with vello on the GPU when
+there is one (`GFX=cpu` forces the CPU) and with vello_cpu otherwise;
+programs do not know which. The desktop also shows its frames through
+the GPU, without reading them back:
+
+- Mesa's patch adds a display WSI for Jarvis (`wsi_common_jarvis.c`):
+  `VK_KHR_display` with one screen, one mode (the screen's current size)
+  and a FIFO swapchain. It replaces Linux's DRM/KMS backend; the rest is
+  Mesa's common WSI code. Each image is copied into a linear buffer of
+  memory shared with the host, and presenting it asks the screen's
+  driver to show that memory (`RENDER_SCANOUT`, virtio-gpu's
+  `SET_SCANOUT_BLOB`): the host shows the GPU's buffer itself.
+- Only a context opened with the screen's capability (`SLOT_GPU`, the
+  desktop's) sees the screen; other programs' contexts have none.
+- `gfx::Display` makes that swapchain and shows canvases on it: a
+  region's frame is copied into the screen's frame on the GPU, which then
+  goes to the swapchain. When it cannot be opened, or stops working, the
+  desktop renders into the driver's frame in memory as before.
+
+Not there yet: client windows on the GPU (they draw on the CPU into
+shared memory; a Wayland buffer protocol for GPU memory would let them
+draw on the GPU and the desktop compose them there), sharing
+the host's memory
 or sync points between programs, and a C++ library, so Mesa's other
 drivers and its shader compilers cannot be built. Waits with a timeout
 poll; only one without a limit sleeps until the host is done. Memory
@@ -542,7 +563,7 @@ editing itself is tested on the host.
 | 7 | AI daemon with a text frontend: local model, conversations, skills as services with tool calls, Unix users and login (done so far); next: approvals for skills that act, long-term memory |
 | 7b | Networking: virtio network, TCP/IP with DHCP, TCP and UDP sockets, TLS with rustls (done so far); next: remote model providers, a WebAssembly runtime with WASI |
 | 8 | Just-in-time apps: generate, review, approve, launch |
-| 9 | Graphics: framebuffer, input, Unix sockets and memory files, a Wayland compositor, a UI toolkit, the assistant in a window, a terminal on pseudo-terminals, the screen through virtio-gpu (2D), Vulkan on the host's GPU through virtio-gpu (the Khronos loader and Mesa's Venus driver) (done so far); next: a login screen, PS/2, drawing on the GPU (wgpu, vello's GPU renderer) |
+| 9 | Graphics: framebuffer, input, Unix sockets and memory files, a Wayland compositor, a UI toolkit, the assistant in a window, a terminal on pseudo-terminals, the screen through virtio-gpu (2D), Vulkan on the host's GPU through virtio-gpu (the Khronos loader and Mesa's Venus driver), drawing on the GPU (vello on wgpu) and the desktop shown from it (done so far); next: a login screen, PS/2, client windows on the GPU |
 | 10 | aarch64 and riscv64, real hardware |
 
 Virtio block is in milestone 6, next to virtio networking, since both need
