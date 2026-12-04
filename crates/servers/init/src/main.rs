@@ -449,6 +449,16 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
             assistant,
             checks,
         );
+        check_menu(
+            table,
+            &mut buffer,
+            manager,
+            root,
+            pipes,
+            terminal,
+            assistant,
+            checks,
+        );
         check_vkcube(
             table,
             &mut buffer,
@@ -471,6 +481,7 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
             terminal,
             assistant,
             "/bin/assistant",
+            None,
             None,
         );
         match started {
@@ -3234,9 +3245,9 @@ fn check_tls(
 }
 
 /// Starts the desktop (/bin/desktop) on the framebuffer, with the input
-/// devices, and `start` (a command line: the assistant's window) in it.
-/// With `screenshot`, the desktop writes its screen there after a few
-/// seconds and ends.
+/// devices, and `start` (a command line: the assistant's window) in it;
+/// `menu` is typed into its programs menu at start. With `screenshot`,
+/// the desktop writes its screen there after a few seconds and ends.
 #[allow(clippy::too_many_arguments)]
 fn start_desktop(
     table: &BootTable,
@@ -3247,6 +3258,7 @@ fn start_desktop(
     terminal: File,
     assistant: Option<CapId>,
     start: &str,
+    menu: Option<&str>,
     screenshot: Option<&str>,
 ) -> Result<u64, jarvis_user::process::Error> {
     use core::fmt::Write as _;
@@ -3316,6 +3328,8 @@ fn start_desktop(
     let (with_net, with_count) = with_network(&files[..count]);
     let mut start_env = alloc_path::Long::new("DESKTOP_START=");
     start_env.push(start);
+    let mut menu_env = alloc_path::Long::new("DESKTOP_MENU=");
+    menu_env.push(menu.unwrap_or_default());
     let mut screenshot_env = alloc_path::Long::new("DESKTOP_SCREENSHOT=");
     if let Some(path) = screenshot {
         screenshot_env.push(path);
@@ -3335,7 +3349,7 @@ fn start_desktop(
     if let Some(size) = wanted_resolution {
         resolution.push(size);
     }
-    let mut env: [&str; 14] = [""; 14];
+    let mut env: [&str; 16] = [""; 16];
     let mut env_count = 0;
     let wanted = [
         (true, "PATH=/bin"),
@@ -3343,6 +3357,7 @@ fn start_desktop(
         (true, "TERM=vt100"),
         (true, "XDG_RUNTIME_DIR=/run/user/0"),
         (true, &start_env),
+        (menu.is_some(), &menu_env),
         (true, "JARVIS_MEMORY_MB=256"),
         (true, &geometry),
         (true, &input),
@@ -3407,7 +3422,6 @@ fn check_desktop(
     assistant: Option<CapId>,
     checks: &mut Checks,
 ) {
-    use jarvis_user::file::READ_ACCESS;
     use jarvis_user::process::EXITED;
     let Some(screen) = table.framebuffer() else {
         return;
@@ -3423,6 +3437,7 @@ fn check_desktop(
         terminal,
         assistant,
         "/bin/assistant",
+        None,
         Some(SHOT),
     );
     let ended = started.and_then(|pid| manager.wait(buffer, pid as i64, 0));
@@ -3443,32 +3458,20 @@ fn check_desktop(
         );
     }
     // Count the screenshot's accent-blue pixels and its top bar's black ones.
-    let Ok(file) = root.open(buffer, &SHOT[1..], READ_ACCESS, 0) else {
+    let (mut blue, mut black_bar) = (0usize, 0usize);
+    let width = screen.width as usize;
+    let Some(total) = read_screenshot(buffer, root, SHOT, |index, pixel| {
+        if *pixel == ACCENT_BLUE {
+            blue += 1;
+        }
+        // A line in the middle of the top bar, away from its text.
+        if index / width == 2 && *pixel == [0, 0, 0] {
+            black_bar += 1;
+        }
+    }) else {
         checks.check(false, "the desktop wrote a screenshot");
         return;
     };
-    let (mut total, mut blue, mut black_bar) = (0usize, 0usize, 0usize);
-    let width = screen.width as usize;
-    let mut chunk = [0u8; 4096];
-    loop {
-        let n = file.read(buffer, &mut chunk).unwrap_or(0);
-        if n == 0 {
-            break;
-        }
-        for pixel in chunk[..n].as_chunks::<4>().0 {
-            let index = total;
-            total += 1;
-            if pixel[..3] == [0x3b, 0x82, 0xf6] {
-                blue += 1;
-            }
-            // A line in the middle of the top bar, away from its text.
-            if index / width == 2 && pixel[..3] == [0, 0, 0] {
-                black_bar += 1;
-            }
-        }
-    }
-    file.close();
-    let _ = root.unlink(buffer, &SHOT[1..], false);
     let _ = println!(
         checks.console,
         "desktop: screenshot of {total} pixels, {blue} accent blue, top bar {black_bar} of {width}"
@@ -3515,6 +3518,7 @@ fn check_vkcube(
         terminal,
         assistant,
         "/bin/vkcube",
+        None,
         Some(SHOT),
     );
     let ended = started.and_then(|pid| manager.wait(buffer, pid as i64, 0));
@@ -3522,26 +3526,16 @@ fn check_vkcube(
         ended.is_ok_and(|s| s.how == EXITED && s.value == 0),
         "the desktop ran with vkcube and ended",
     );
-    let Ok(file) = root.open(buffer, &SHOT[1..], READ_ACCESS, 0) else {
+    let mut grey = 0usize;
+    let read = read_screenshot(buffer, root, SHOT, |_, pixel| {
+        if *pixel == [0x33, 0x33, 0x33] {
+            grey += 1;
+        }
+    });
+    if read.is_none() {
         checks.check(false, "the desktop wrote a screenshot with vkcube");
         return;
-    };
-    let mut grey = 0usize;
-    let mut chunk = [0u8; 4096];
-    loop {
-        let n = file.read(buffer, &mut chunk).unwrap_or(0);
-        if n == 0 {
-            break;
-        }
-        grey += chunk[..n]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .filter(|pixel| pixel[..3] == [0x33, 0x33, 0x33])
-            .count();
     }
-    file.close();
-    let _ = root.unlink(buffer, &SHOT[1..], false);
     let _ = println!(
         checks.console,
         "vkcube: {grey} pixels of its grey on the screen"
@@ -3549,6 +3543,96 @@ fn check_vkcube(
     checks.check(
         grey > 50_000,
         "vkcube draws with Vulkan in a window on the desktop",
+    );
+}
+
+/// The accent blue of Jarvis's palette (buttons such as the assistant's
+/// Ask and the calculator's =), as a screenshot has it.
+const ACCENT_BLUE: [u8; 3] = [0x3b, 0x82, 0xf6];
+
+/// Reads the desktop's screenshot at `path` (raw RGBA) and removes it,
+/// calling `each` with every pixel's index and colour. Returns how many
+/// pixels it had, `None` without one.
+fn read_screenshot(
+    buffer: &mut MessageBuffer,
+    root: File,
+    path: &str,
+    mut each: impl FnMut(usize, &[u8; 3]),
+) -> Option<usize> {
+    use jarvis_user::file::READ_ACCESS;
+    let file = root.open(buffer, &path[1..], READ_ACCESS, 0).ok()?;
+    let mut total = 0usize;
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = file.read(buffer, &mut chunk).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        for pixel in chunk[..n].as_chunks::<4>().0 {
+            each(total, &[pixel[0], pixel[1], pixel[2]]);
+            total += 1;
+        }
+    }
+    file.close();
+    let _ = root.unlink(buffer, &path[1..], false);
+    Some(total)
+}
+
+/// The desktop's programs menu opens a program without the assistant:
+/// the desktop starts with nothing, "calculator" and Enter are typed in
+/// its menu, and its screenshot must hold the calculator's window (the
+/// accent-blue = button).
+#[allow(clippy::too_many_arguments)]
+fn check_menu(
+    table: &BootTable,
+    buffer: &mut MessageBuffer,
+    manager: jarvis_user::process::Manager,
+    root: File,
+    pipes: File,
+    terminal: File,
+    assistant: Option<CapId>,
+    checks: &mut Checks,
+) {
+    use jarvis_user::file::READ_ACCESS;
+    use jarvis_user::process::EXITED;
+    if table.framebuffer().is_none() {
+        return;
+    }
+    match root.open(buffer, &bin_path("calculator"), READ_ACCESS, 0) {
+        Ok(file) => file.close(),
+        Err(_) => return,
+    }
+    const SHOT: &str = "/tmp/menu-check.rgba";
+    let started = start_desktop(
+        table,
+        buffer,
+        manager,
+        root,
+        pipes,
+        terminal,
+        assistant,
+        "",
+        Some("calculator\n"),
+        Some(SHOT),
+    );
+    let ended = started.and_then(|pid| manager.wait(buffer, pid as i64, 0));
+    checks.check(
+        ended.is_ok_and(|s| s.how == EXITED && s.value == 0),
+        "the desktop ran with its menu and ended",
+    );
+    let mut blue = 0usize;
+    let read = read_screenshot(buffer, root, SHOT, |_, pixel| {
+        if *pixel == ACCENT_BLUE {
+            blue += 1;
+        }
+    });
+    let _ = println!(
+        checks.console,
+        "menu: {blue} accent-blue pixels after opening the calculator"
+    );
+    checks.check(
+        read.is_some() && blue > 200,
+        "the desktop's menu opens the calculator",
     );
 }
 
