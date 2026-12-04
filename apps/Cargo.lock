@@ -190,10 +190,12 @@ dependencies = [
 name = "assistant"
 version = "0.0.1"
 dependencies = [
+ "appinfo",
  "gfx",
  "jarvis-native",
  "jarvis-proto",
  "libc",
+ "serde_json",
  "ui",
 ]
 
@@ -3260,6 +3262,8 @@ dependencies = [
  "rustix",
  "wayland-client",
  "wayland-protocols",
+ "wayland-scanner",
+ "wayland-server",
 ]
 
 [[package]]

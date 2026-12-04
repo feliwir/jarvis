@@ -7,6 +7,13 @@
 //! paced by the compositor's frame callbacks. The window draws its own
 //! frame (a [`title_bar`](crate::title_bar) in the view).
 //!
+//! A server that shows the program inside another's window (see
+//! [`crate::host`]) offers `jarvis_embedding_v1`: the program then shows
+//! its compact view ([`crate::embedded`]), and when that server says
+//! `move_to`, it connects to the server named and opens there as an
+//! ordinary window. The application and what it keeps (its state, scroll
+//! positions, text being typed) stay as they are; only the window is new.
+//!
 //! Only the pure-Rust side of `wayland-client` is used: no libwayland.
 
 use std::os::fd::{AsFd, OwnedFd};
@@ -21,11 +28,15 @@ use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, deleg
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 use crate::keys::{self, Modifiers};
+use crate::protocols::client::jarvis_embedding_v1::{self, JarvisEmbeddingV1};
 use crate::{App, Context, Event, Frame, Request, State};
 
 /// Size of a window the compositor leaves to the application.
 /// A window's size when the application does not say (`App::size`).
 pub const DEFAULT_SIZE: (u32, u32) = (720, 480);
+/// A compact view's size when the application does not say
+/// (`App::embedded_size`).
+pub const EMBEDDED_SIZE: (u32, u32) = (440, 260);
 /// How often `App::tick` runs, and the longest wait for an event.
 const TICK: Duration = Duration::from_millis(100);
 /// Linux's left mouse button.
@@ -71,6 +82,10 @@ struct Window<A: App> {
     shm: Option<wl_shm::WlShm>,
     seat: Option<wl_seat::WlSeat>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
+    /// Offered when shown inside another program's window.
+    embedding: Option<JarvisEmbeddingV1>,
+    /// The server that showed it inside a window asked it to move here.
+    move_to: Option<String>,
     surface: Option<wl_surface::WlSurface>,
     toplevel: Option<xdg_toplevel::XdgToplevel>,
     configured: bool,
@@ -144,6 +159,10 @@ impl<A: App + 'static> Window<A> {
             self.repaint = true;
         }
         for request in requests {
+            if self.embedding.is_some() && request != Request::Close {
+                // Its host's window is moved, not it.
+                continue;
+            }
             match request {
                 Request::Close => self.closed = true,
                 Request::Move => {
@@ -311,7 +330,7 @@ fn changed_area(old: &[u8], new: &[u8], stride: usize) -> Option<(usize, usize, 
 
 /// A new, empty memory file for window contents.
 #[cfg(not(target_os = "redox"))]
-fn memory_file() -> std::io::Result<OwnedFd> {
+pub(crate) fn memory_file() -> std::io::Result<OwnedFd> {
     Ok(rustix::fs::memfd_create(
         "jarvis-window",
         rustix::fs::MemfdFlags::CLOEXEC,
@@ -321,7 +340,7 @@ fn memory_file() -> std::io::Result<OwnedFd> {
 /// A new, empty memory file for window contents: Jarvis's C library has
 /// `memfd_create`, which rustix offers only on Linux.
 #[cfg(target_os = "redox")]
-fn memory_file() -> std::io::Result<OwnedFd> {
+pub(crate) fn memory_file() -> std::io::Result<OwnedFd> {
     use std::os::fd::FromRawFd;
     unsafe extern "C" {
         fn memfd_create(name: *const std::ffi::c_char, flags: std::ffi::c_uint) -> std::ffi::c_int;
@@ -337,31 +356,71 @@ fn memory_file() -> std::io::Result<OwnedFd> {
 
 /// Runs `app` in a window until it is closed.
 pub fn run<A: App + 'static>(app: A) -> Result<(), Error> {
-    let connection = Connection::connect_to_env().map_err(|e| Error::Connect(e.to_string()))?;
+    let mut kept = (app, State::default(), Fonts::new());
+    // The environment's server first; then wherever it is asked to move.
+    let mut display: Option<String> = None;
+    loop {
+        let connection = connect(display.as_deref())?;
+        let (app, state, fonts) = kept;
+        let (ended, app, state, fonts) = session(app, state, fonts, connection)?;
+        kept = (app, state, fonts);
+        match ended {
+            Some(next) => display = Some(next),
+            None => return Ok(()),
+        }
+    }
+}
+
+/// A connection to the server `display` names (a socket name in
+/// `XDG_RUNTIME_DIR`, or a full path), or to `WAYLAND_DISPLAY`'s.
+fn connect(display: Option<&str>) -> Result<Connection, Error> {
+    let Some(display) = display else {
+        return Connection::connect_to_env().map_err(|e| Error::Connect(e.to_string()));
+    };
+    let path = if display.starts_with('/') {
+        std::path::PathBuf::from(display)
+    } else {
+        std::path::PathBuf::from(std::env::var("XDG_RUNTIME_DIR").unwrap_or_default()).join(display)
+    };
+    let stream = std::os::unix::net::UnixStream::connect(&path)
+        .map_err(|e| Error::Connect(format!("{}: {e}", path.display())))?;
+    Connection::from_socket(stream).map_err(|e| Error::Connect(e.to_string()))
+}
+
+/// Runs `app` in a window on `connection` until it is closed (`None`) or
+/// asked to move to another server (its name).
+#[allow(clippy::type_complexity)]
+fn session<A: App + 'static>(
+    app: A,
+    state: State,
+    fonts: Fonts,
+    connection: Connection,
+) -> Result<(Option<String>, A, State, Fonts), Error> {
     let mut queue: EventQueue<Window<A>> = connection.new_event_queue();
     let qh = queue.handle();
     connection.display().get_registry(&qh, ());
     let mut title = app.title();
-    let first_size = app.size();
     let mut window = Window {
         app,
         compositor: None,
         shm: None,
         seat: None,
         wm_base: None,
+        embedding: None,
+        move_to: None,
         surface: None,
         toplevel: None,
         configured: false,
         asked: (0, 0),
-        size: first_size,
+        size: (0, 0),
         buffers: Vec::new(),
         memory: None,
         buffer_size: (0, 0),
         canvas: Canvas::new(1, 1),
         last: Vec::new(),
         next: Vec::new(),
-        fonts: Fonts::new(),
-        state: State::default(),
+        fonts,
+        state,
         frame: None,
         dirty: true,
         repaint: true,
@@ -381,6 +440,12 @@ pub fn run<A: App + 'static>(app: A) -> Result<(), Error> {
     if debug {
         eprintln!("ui: globals bound");
     }
+    crate::set_embedded(window.embedding.is_some());
+    window.size = if window.embedding.is_some() {
+        window.app.embedded_size()
+    } else {
+        window.app.size()
+    };
     let compositor = window
         .compositor
         .clone()
@@ -401,7 +466,7 @@ pub fn run<A: App + 'static>(app: A) -> Result<(), Error> {
 
     let mut last_tick = Instant::now();
     let mut caret_shown = crate::caret_visible();
-    while !window.closed {
+    while !window.closed && window.move_to.is_none() {
         let drew = window.dirty || window.repaint;
         let drawing = std::time::Instant::now();
         window.draw(&qh)?;
@@ -469,7 +534,19 @@ pub fn run<A: App + 'static>(app: A) -> Result<(), Error> {
             caret_shown = shown;
         }
     }
-    Ok(())
+    let Window {
+        app,
+        state,
+        fonts,
+        move_to,
+        closed,
+        ..
+    } = window;
+    if debug && let Some(display) = &move_to {
+        eprintln!("ui: moving to {display}");
+    }
+    // The connection goes with the queue: the old server sees it leave.
+    Ok((move_to.filter(|_| !closed), app, state, fonts))
 }
 
 // ---- protocol events ----
@@ -496,6 +573,9 @@ impl<A: App + 'static> Dispatch<wl_registry::WlRegistry, ()> for Window<A> {
                 "wl_shm" => window.shm = Some(registry.bind(name, 1, qh, ())),
                 "wl_seat" => window.seat = Some(registry.bind(name, version.min(7), qh, ())),
                 "xdg_wm_base" => window.wm_base = Some(registry.bind(name, 1, qh, ())),
+                "jarvis_embedding_v1" => {
+                    window.embedding = Some(registry.bind(name, 1, qh, ()));
+                }
                 _ => {}
             }
         }
@@ -680,6 +760,7 @@ impl<A: App + 'static> Dispatch<wl_keyboard::WlKeyboard, ()> for Window<A> {
                 ..
             } => {
                 let pressed = state == wl_keyboard::KeyState::Pressed;
+                window.handle_events(vec![Event::KeyCode { code: key, pressed }]);
                 if window.modifiers.update(key, pressed) || !pressed {
                     return;
                 }
@@ -700,6 +781,20 @@ impl<A: App + 'static> Dispatch<wl_keyboard::WlKeyboard, ()> for Window<A> {
             wl_keyboard::Event::Leave { .. } => window.modifiers = Modifiers::default(),
             _ => {}
         }
+    }
+}
+
+impl<A: App + 'static> Dispatch<JarvisEmbeddingV1, ()> for Window<A> {
+    fn event(
+        window: &mut Self,
+        _: &JarvisEmbeddingV1,
+        event: jarvis_embedding_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let jarvis_embedding_v1::Event::MoveTo { display } = event;
+        window.move_to = Some(display);
     }
 }
 

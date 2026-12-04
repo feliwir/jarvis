@@ -1210,6 +1210,10 @@ pub struct TitleBar<M> {
 }
 
 pub fn title_bar<M: 'static>(title: impl Into<String>) -> Element<M> {
+    // Shown inside another program's window, which has its own.
+    if crate::embedded() {
+        return Element::new(Space);
+    }
     Element::new(TitleBar {
         title: text_line(title, TextStyle::sans(BODY).semibold(), TEXT),
         rect: Rect::ZERO,

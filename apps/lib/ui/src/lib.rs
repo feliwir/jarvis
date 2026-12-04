@@ -16,7 +16,9 @@
 //! backend, so an application runs on Jarvis's desktop and on any Wayland
 //! desktop alike. [`render`] draws a view without a window, for tests.
 
+pub mod host;
 pub mod keys;
+pub mod protocols;
 pub mod wayland;
 pub mod widget;
 
@@ -37,6 +39,22 @@ pub fn caret_visible() -> bool {
     (now.as_millis() / CARET_BLINK.as_millis()).is_multiple_of(2)
 }
 
+/// Whether this program is shown inside another's window (the
+/// assistant's chat) rather than in a window of its own: views show a
+/// compact form of themselves then, without a title bar. It changes when
+/// the program moves to the desktop; the view is built again then.
+pub fn embedded() -> bool {
+    EMBEDDED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static EMBEDDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says the program is shown inside another's window, or not: the
+/// Wayland backend does this; tests do, to draw compact views.
+pub fn set_embedded(on: bool) {
+    EMBEDDED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// What a user did, as a widget sees it: positions are in the window.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
@@ -55,6 +73,13 @@ pub enum Event {
     Chord {
         modifiers: keys::Modifiers,
         character: char,
+    },
+    /// Any key going down or up, as the keyboard sent it (Linux's
+    /// `KEY_*`), before it becomes one of the events above: for a widget
+    /// that passes keys on to a program it shows (see [`host`]).
+    KeyCode {
+        code: u32,
+        pressed: bool,
     },
 }
 
@@ -156,6 +181,11 @@ pub trait App {
     /// change it.
     fn size(&self) -> (u32, u32) {
         wayland::DEFAULT_SIZE
+    }
+    /// The size of its compact view, shown inside another program's
+    /// window (see [`embedded`]).
+    fn embedded_size(&self) -> (u32, u32) {
+        wayland::EMBEDDED_SIZE
     }
 
     /// Files to wait on besides the window: when one is readable,

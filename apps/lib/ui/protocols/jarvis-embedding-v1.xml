@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="jarvis_embedding_v1">
+  <copyright>
+    Part of Jarvis; same license as the rest of it.
+  </copyright>
+
+  <interface name="jarvis_embedding_v1" version="1">
+    <description summary="being shown inside another program">
+      Offered by a program that shows other programs inside its own
+      window (the assistant's chat), on a Wayland server of its own for
+      each. A program that binds it knows it is shown that way: its
+      toplevel is a part of the host's window, in a compact view, and the
+      host may ask it to move to the desktop.
+    </description>
+
+    <request name="destroy" type="destructor">
+      <description summary="no longer interested"/>
+    </request>
+
+    <event name="move_to">
+      <description summary="open on another Wayland server">
+        Leave this server and open as an ordinary window on the one named
+        (a WAYLAND_DISPLAY value: a socket name in XDG_RUNTIME_DIR, or a
+        full path), keeping everything else: the program goes on as it
+        was, only its window moves. The host forgets the program once it
+        disconnects.
+      </description>
+      <arg name="display" type="string" summary="the WAYLAND_DISPLAY to connect to"/>
+    </event>
+  </interface>
+</protocol>

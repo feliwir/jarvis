@@ -8,7 +8,10 @@ license.workspace = true
 [dependencies]
 gfx = { path = "../gfx" }
 wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client"] }
+# Showing other programs inside a window (see `host`).
+wayland-server = "0.31"
+wayland-scanner = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "server"] }
 rustix = { version = "1", features = ["fs", "mm", "event"] }
 
 [dev-dependencies]
