@@ -559,7 +559,10 @@ fn main() {
                 let mut rest = Vec::new();
                 stream.read_to_end(&mut rest).is_ok_and(|n| n == 0)
             });
-            check(ended, "unix: a connection whose client left is accepted, and ends");
+            check(
+                ended,
+                "unix: a connection whose client left is accepted, and ends",
+            );
             let again = UnixStream::connect(SOCKET_NAME).is_ok() && listener.accept().is_ok();
             check(again, "unix: connections work after a client left early");
         }

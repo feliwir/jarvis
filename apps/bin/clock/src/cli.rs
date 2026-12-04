@@ -25,6 +25,10 @@ mod tests {
     fn the_actions_arguments_are_read() {
         let cli = Cli::try_parse_from(["clock", "--timer=1h 30m"]).unwrap();
         assert_eq!(cli.timer.as_deref(), Some("1h 30m"));
-        assert!(Cli::try_parse_from(["clock", "--stopwatch"]).unwrap().stopwatch);
+        assert!(
+            Cli::try_parse_from(["clock", "--stopwatch"])
+                .unwrap()
+                .stopwatch
+        );
     }
 }
