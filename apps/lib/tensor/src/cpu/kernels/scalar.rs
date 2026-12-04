@@ -38,3 +38,11 @@ pub(super) unsafe fn q5k(w: &[u8], a: &[u8], stride: usize, out: &mut [f32]) {
 pub(super) unsafe fn q6k(w: &[u8], a: &[u8], stride: usize, out: &mut [f32]) {
     by_rows(DType::Q6K, w, a, stride, out);
 }
+
+pub(super) unsafe fn quantize_q8_0(values: &[f32], out: &mut [u8]) {
+    quant::quantize(DType::Q8_0, values, out);
+}
+
+pub(super) unsafe fn quantize_q8k(values: &[f32], out: &mut [u8]) {
+    quant::quantize(DType::Q8K, values, out);
+}

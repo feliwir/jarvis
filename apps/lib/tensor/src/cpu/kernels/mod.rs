@@ -24,6 +24,9 @@ type DotF32 = unsafe fn(&[f32], &[f32]) -> f32;
 /// [`quant::activation_format`], starting at `a`, `stride` bytes apart.
 type DotQuantized = unsafe fn(w: &[u8], a: &[u8], stride: usize, out: &mut [f32]);
 
+/// Rows of f32 values (whole blocks) encoded as activations of one format.
+type Quantize = unsafe fn(values: &[f32], out: &mut [u8]);
+
 /// The products of a strip of tiled weights (see [`super::pack`]) with
 /// `out.len()` rows of activations (1 to [`ROWS`]), as for
 /// [`DotQuantized`]: 16 outputs per row of activations.
@@ -49,6 +52,8 @@ pub(super) struct Kernels {
     q4k_tiles: Option<TileProduct>,
     q8_0_tiles: Option<TileProduct>,
     q6k_tiles: Option<TileProduct>,
+    quantize_q8_0: Quantize,
+    quantize_q8k: Quantize,
 }
 
 static SCALAR: Kernels = Kernels {
@@ -62,6 +67,8 @@ static SCALAR: Kernels = Kernels {
     q4k_tiles: None,
     q8_0_tiles: None,
     q6k_tiles: None,
+    quantize_q8_0: scalar::quantize_q8_0,
+    quantize_q8k: scalar::quantize_q8k,
 };
 
 /// No SSE4.1 kernels yet: the scalar ones.
@@ -82,6 +89,8 @@ static AVX2: Kernels = Kernels {
     q4k_tiles: Some(x86::avx2::q4k_tiles_avx2),
     q8_0_tiles: Some(x86::avx2::q8_0_tiles_avx2),
     q6k_tiles: Some(x86::avx2::q6k_tiles_avx2),
+    quantize_q8_0: x86::avx2::quantize_q8_0_avx2,
+    quantize_q8k: x86::avx2::quantize_q8k_avx2,
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -148,6 +157,19 @@ impl Kernels {
         let dot = self.dot_quantized(dtype).expect("a quantized format");
         // SAFETY: as in `Kernels::dot`.
         unsafe { dot(w, a, stride, out) }
+    }
+
+    /// Encodes `values` (whole blocks) as activations of `dtype`
+    /// ([`DType::Q8_0`] or [`DType::Q8K`]), as [`quant::quantize`] does.
+    pub(super) fn quantize(&self, dtype: DType, values: &[f32], out: &mut [u8]) {
+        let quantize = match dtype {
+            DType::Q8_0 => self.quantize_q8_0,
+            DType::Q8K => self.quantize_q8k,
+            other => panic!("activations as {other:?}"),
+        };
+        assert_eq!(dtype.bytes(values.len()), Some(out.len()), "lengths");
+        // SAFETY: as in `Kernels::dot`.
+        unsafe { quantize(values, out) }
     }
 
     /// The kernel for tiled weights of `dtype`, if this level has one: the
@@ -218,7 +240,7 @@ pub(super) fn matmul_part(
                 unsafe { product(strip, a, *row_bytes, &mut sums[..count]) };
                 for (r, sums) in sums[..count].iter().enumerate() {
                     let at = (i + r) * n + s * TILE_ROWS;
-                    out.part(at..at + TILE_ROWS).copy_from_slice(sums);
+                    out.write(at, sums);
                 }
             }
         }
@@ -290,6 +312,26 @@ impl<T> Out<T> {
         }
     }
 
+    /// An output not yet written: only [`Out::set`] and [`Out::write`]
+    /// may be used on it.
+    pub(super) fn uninit(buffer: &mut [std::mem::MaybeUninit<T>]) -> Self {
+        Self {
+            start: buffer.as_mut_ptr().cast(),
+            len: buffer.len(),
+        }
+    }
+
+    /// Writes `values` at `at`, as [`Out::set`] each.
+    fn write(&self, at: usize, values: &[T])
+    where
+        T: Copy,
+    {
+        assert!(at <= self.len && values.len() <= self.len - at);
+        // SAFETY: in bounds, and written by this thread alone; `values`
+        // is not in the output.
+        unsafe { std::ptr::copy_nonoverlapping(values.as_ptr(), self.start.add(at), values.len()) };
+    }
+
     /// Writes element `index`. No other thread writes it during the same
     /// split: each computes its own rows of weights, and so its own
     /// columns of the output.
@@ -300,7 +342,7 @@ impl<T> Out<T> {
     }
 
     /// The elements `range`, which no other thread touches during the
-    /// same split.
+    /// same split. Not for an [`Out::uninit`].
     #[allow(clippy::mut_from_ref)]
     fn part(&self, range: std::ops::Range<usize>) -> &mut [T] {
         assert!(range.start <= range.end && range.end <= self.len);
@@ -330,7 +372,13 @@ pub(super) enum Prepared {
 
 /// Prepares `x` (rows of `k`) for products with weights of `dtype`,
 /// quantizing its rows on all of `pool`'s threads.
-pub(super) fn prepare(dtype: DType, x: &[f32], k: usize, pool: &super::pool::Pool) -> Prepared {
+pub(super) fn prepare(
+    kernels: &Kernels,
+    dtype: DType,
+    x: &[f32],
+    k: usize,
+    pool: &super::pool::Pool,
+) -> Prepared {
     match quant::activation_format(dtype) {
         Some(act) => {
             let row_bytes = act.bytes(k).expect("whole blocks");
@@ -341,7 +389,7 @@ pub(super) fn prepare(dtype: DType, x: &[f32], k: usize, pool: &super::pool::Poo
                 let out = shared.part(range.start * row_bytes..range.end * row_bytes);
                 let values = &x[range.start * k..range.end * k];
                 for (values, out) in values.chunks_exact(k).zip(out.chunks_exact_mut(row_bytes)) {
-                    quant::quantize(act, values, out);
+                    kernels.quantize(act, values, out);
                 }
             };
             if m == 1 {

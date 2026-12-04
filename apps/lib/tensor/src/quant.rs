@@ -199,7 +199,7 @@ pub fn quantize(dtype: DType, values: &[f32], out: &mut [u8]) {
 /// within `i32`. `f32::round` is a call into libm on the baseline x86-64
 /// target, one per value; this is a conversion and a comparison, and
 /// exact: `v` less its integer part is.
-fn round_small(v: f32) -> i32 {
+pub(crate) fn round_small(v: f32) -> i32 {
     let whole = v as i32;
     let rest = v - whole as f32;
     whole + (rest >= 0.5) as i32 - (rest <= -0.5) as i32

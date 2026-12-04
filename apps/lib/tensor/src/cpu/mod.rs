@@ -350,6 +350,34 @@ mod tests {
         }
     }
 
+    /// Every level encodes activations byte for byte as the reference
+    /// does: ties, both signs of the largest magnitude, zero blocks.
+    #[test]
+    fn quantize_matches_the_reference() {
+        let k = 1024;
+        let mut x: Vec<f32> = (0..k)
+            .map(|i| ((i as f32) * 0.618_034).sin() * 3.0)
+            .collect();
+        // Exact halves after scaling (Q8_0: amax 127 makes the scale 1).
+        x[5] = 127.0;
+        x[6] = 2.5;
+        x[7] = -3.5;
+        // A block whose largest magnitude comes negative first, then
+        // positive; and a block of zeros.
+        x[256] = -4.0;
+        x[300] = 4.0;
+        x[512..768].fill(0.0);
+        for act in [DType::Q8_0, DType::Q8K] {
+            let mut reference = vec![0u8; act.bytes(k).unwrap()];
+            quant::quantize(act, &x, &mut reference);
+            for level in Level::ALL.into_iter().filter(|&l| l <= Level::detect()) {
+                let mut got = vec![0xaau8; reference.len()];
+                kernels::Kernels::for_level(level).quantize(act, &x, &mut got);
+                assert!(got == reference, "{act:?} at {level:?}");
+            }
+        }
+    }
+
     /// A few operations on small values against hand-computed results.
     #[test]
     fn operations_compute_what_they_say() {

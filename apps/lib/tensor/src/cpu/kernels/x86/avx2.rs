@@ -435,3 +435,140 @@ fn q6k_tiles<const N: usize>(strip: &[u8], a: [&[u8]; N]) -> [[f32; 16]; N] {
 super::by_tiles!(q6k_tiles_avx2 = q6k_tiles, "avx2,fma,f16c");
 super::by_tiles!(q4k_tiles_avx2 = q4k_tiles, "avx2,fma,f16c");
 super::by_tiles!(q8_0_tiles_avx2 = q8_0_tiles, "avx2,fma,f16c");
+
+/// `v` rounded half away from zero, as `quant::round_small`: truncated,
+/// then one up or down by what was cut off (exactly, in f32).
+#[target_feature(enable = "avx2,fma,f16c")]
+fn round_small(v: __m256) -> __m256i {
+    let whole = _mm256_cvttps_epi32(v);
+    let rest = _mm256_sub_ps(v, _mm256_cvtepi32_ps(whole));
+    // The comparisons are all ones (-1) where true.
+    let up = _mm256_castps_si256(_mm256_cmp_ps(rest, _mm256_set1_ps(0.5), _CMP_GE_OQ));
+    let down = _mm256_castps_si256(_mm256_cmp_ps(rest, _mm256_set1_ps(-0.5), _CMP_LE_OQ));
+    _mm256_add_epi32(_mm256_sub_epi32(whole, up), down)
+}
+
+/// 32 32-bit integers in four vectors as bytes, in order, saturated to
+/// -128..=127.
+#[target_feature(enable = "avx2")]
+fn to_bytes(q: [__m256i; 4]) -> __m256i {
+    let words = _mm256_packs_epi16(
+        _mm256_packs_epi32(q[0], q[1]),
+        _mm256_packs_epi32(q[2], q[3]),
+    );
+    // The packs work within 128-bit halves: groups of four in the order
+    // 0 2 4 6 1 3 5 7.
+    _mm256_permutevar8x32_epi32(words, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7))
+}
+
+/// The 8 values at `at` of `values`.
+#[target_feature(enable = "avx2")]
+fn load8(values: &[f32], at: usize) -> __m256 {
+    let values: &[f32; 8] = values[at..at + 8].try_into().expect("8 values");
+    // SAFETY: 8 f32s.
+    unsafe { _mm256_loadu_ps(values.as_ptr()) }
+}
+
+#[target_feature(enable = "avx2")]
+fn abs(v: __m256) -> __m256 {
+    _mm256_andnot_ps(_mm256_set1_ps(-0.0), v)
+}
+
+#[target_feature(enable = "avx2")]
+fn hmax(v: __m256) -> f32 {
+    let quad = _mm_max_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    let pair = _mm_max_ps(quad, _mm_movehl_ps(quad, quad));
+    _mm_cvtss_f32(_mm_max_ss(pair, _mm_shuffle_ps(pair, pair, 0x55)))
+}
+
+/// Rows of values as Q8_0 activations, as `quant::quantize` encodes them.
+///
+/// # Safety
+/// See [`super`].
+#[target_feature(enable = "avx2,fma,f16c")]
+pub(crate) unsafe fn quantize_q8_0_avx2(values: &[f32], out: &mut [u8]) {
+    assert_eq!(values.len() / 32 * 34, out.len());
+    for (values, block) in values
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<34>().0)
+    {
+        let v: [__m256; 4] = core::array::from_fn(|i| load8(values, 8 * i));
+        let amax = hmax(_mm256_max_ps(
+            _mm256_max_ps(abs(v[0]), abs(v[1])),
+            _mm256_max_ps(abs(v[2]), abs(v[3])),
+        ));
+        let d = amax / 127.0;
+        let id = _mm256_set1_ps(if d != 0.0 { 1.0 / d } else { 0.0 });
+        let half = _mm_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm_set_ss(d));
+        block[0..2].copy_from_slice(&(_mm_cvtsi128_si32(half) as u16).to_le_bytes());
+        let q = to_bytes(v.map(|v| round_small(_mm256_mul_ps(v, id))));
+        // SAFETY: the block's 32 values follow its scale.
+        unsafe { _mm256_storeu_si256(block.as_mut_ptr().add(2).cast(), q) };
+    }
+}
+
+/// Rows of values as Q8_K activations, as `quant::quantize` encodes them:
+/// scaled so that the first of the largest magnitude maps to -128.
+///
+/// # Safety
+/// See [`super`].
+#[target_feature(enable = "avx2,fma,f16c")]
+pub(crate) unsafe fn quantize_q8k_avx2(values: &[f32], out: &mut [u8]) {
+    assert_eq!(values.len() / 256 * 292, out.len());
+    for (values, block) in values
+        .as_chunks::<256>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<292>().0)
+    {
+        let mut most = _mm256_setzero_ps();
+        for i in 0..32 {
+            most = _mm256_max_ps(most, abs(load8(values, 8 * i)));
+        }
+        let amax = hmax(most);
+        if amax == 0.0 {
+            block.fill(0);
+            continue;
+        }
+        let first = (0..32)
+            .find_map(|i| {
+                let hit =
+                    _mm256_cmp_ps(abs(load8(values, 8 * i)), _mm256_set1_ps(amax), _CMP_EQ_OQ);
+                let mask = _mm256_movemask_ps(hit);
+                (mask != 0).then(|| 8 * i + mask.trailing_zeros() as usize)
+            })
+            .expect("the largest magnitude is one of the values");
+        let iscale = -128.0 / values[first];
+        block[0..4].copy_from_slice(&(1.0 / iscale).to_le_bytes());
+        let scale = _mm256_set1_ps(iscale);
+        for chunk in 0..8 {
+            let q: [__m256i; 4] = core::array::from_fn(|i| {
+                round_small(_mm256_mul_ps(load8(values, 32 * chunk + 8 * i), scale))
+            });
+            // SAFETY: 32 values per chunk, after the 4-byte scale.
+            unsafe {
+                _mm256_storeu_si256(block.as_mut_ptr().add(4 + 32 * chunk).cast(), to_bytes(q))
+            };
+            // Sums of 16, of the values as stored (saturated as above).
+            for pair in 0..2 {
+                let clamp = |v| {
+                    _mm256_max_epi32(
+                        _mm256_min_epi32(v, _mm256_set1_epi32(127)),
+                        _mm256_set1_epi32(-128),
+                    )
+                };
+                let sum = _mm256_add_epi32(clamp(q[2 * pair]), clamp(q[2 * pair + 1]));
+                let sum = _mm_add_epi32(
+                    _mm256_castsi256_si128(sum),
+                    _mm256_extracti128_si256(sum, 1),
+                );
+                let sum = _mm_add_epi32(sum, _mm_shuffle_epi32(sum, 0b01_00_11_10));
+                let sum = _mm_add_epi32(sum, _mm_shuffle_epi32(sum, 0b10_11_00_01));
+                let at = 260 + 2 * (2 * chunk + pair);
+                block[at..at + 2].copy_from_slice(&(_mm_cvtsi128_si32(sum) as i16).to_le_bytes());
+            }
+        }
+    }
+}
