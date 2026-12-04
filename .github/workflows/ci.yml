@@ -108,7 +108,10 @@ jobs:
         run: |
           sudo apt-get install --yes --no-install-recommends \
             qemu-system-modules-opengl qemu-system-gui libvirglrenderer1 \
-            mesa-vulkan-drivers libegl-mesa0 libgl1-mesa-dri xvfb xauth
+            mesa-vulkan-drivers libegl1 libegl-mesa0 libgl1 libglx-mesa0 \
+            libgl1-mesa-dri xvfb xauth
+          # QEMU opens libEGL.so.1 (libegl1) only when it runs, so no
+          # package of its depends on it.
           # lavapipe shares memory with the guest through udmabuf.
           sudo modprobe udmabuf || true
           if [ -e /dev/udmabuf ]; then sudo chmod 666 /dev/udmabuf; fi
