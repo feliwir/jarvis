@@ -22,7 +22,9 @@
 #               limit; 2 without KVM)
 #   JARVIS_DISK_SIZE  size of a newly made data disk (default 8G, sparse)
 #   JARVIS_DISK, JARVIS_SCRATCH  other image files for the data and scratch
-#               disks, e.g. to run a second machine next to one in use
+#               disks. A second machine next to one in use needs none:
+#               it sees the data disk as it is and keeps no changes to
+#               it, and gets a scratch disk of its own
 #   JARVIS_DISPLAY  QEMU's display (default: none, or gtk for the desktop)
 #   JARVIS_GPU  the screen: 2d for virtio-gpu without 3D, venus for one
 #               with the host's Vulkan, none for no screen at all (the
@@ -139,10 +141,17 @@ fi
 # An existing data disk is brought up to date, unless another machine has
 # it open: it grows to the configured size, and files in disk/ that it
 # lacks are copied onto it. Nothing on it is overwritten or removed.
+#
+# One that another machine has open (it holds QEMU's write lock) is used
+# as a snapshot: read without the lock, and this machine's writes go to
+# a temporary file in target/ (TMPDIR) that QEMU deletes when it ends.
 tool() { command -v "$1" || echo "/usr/sbin/$1"; }
-in_use=$(find /proc/[0-9]*/fd -lname "$(realpath "$disk")" -print -quit 2>/dev/null || true)
-if [ -n "$in_use" ]; then
-    echo "run-x86: the data disk is in use by another machine; not updating it" >&2
+in_use() { find /proc/[0-9]*/fd -lname "$(realpath "$1")" -print -quit 2>/dev/null || true; }
+disk_options=
+if [ -n "$(in_use "$disk")" ]; then
+    echo "run-x86: the data disk is in use by another machine; this one sees it as it is and keeps no changes to it" >&2
+    disk_options=,snapshot=on,file.locking=off
+    export TMPDIR="$root/target"
 else
     want=$(numfmt --from=iec "${JARVIS_DISK_SIZE:-8G}")
     if [ "$(stat -c %s "$disk")" -lt "$want" ]; then
@@ -178,6 +187,11 @@ else
 fi
 
 scratch=${JARVIS_SCRATCH:-$root/target/scratch-x86.img}
+if [ -f "$scratch" ] && [ -n "$(in_use "$scratch")" ]; then
+    # Another machine writes to it: this one gets its own for this run.
+    scratch=$root/target/scratch-x86.$$.img
+    trap 'rm -rf "$esp"; rm -f "$scratch"' EXIT
+fi
 if [ ! -f "$scratch" ]; then
     truncate -s 64M "$scratch"
 fi
@@ -250,7 +264,7 @@ echo "run-x86: booting; the checks take a little while before the shell appears"
     -drive if=pflash,format=raw,readonly=on,file="$ovmf" \
     -drive format=raw,file=fat:rw:"$esp" \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
-    -drive if=none,id=disk,format=raw,file="$disk" \
+    -drive if=none,id=disk,format=raw,file="$disk"$disk_options \
     -device virtio-blk-pci,drive=disk,disable-legacy=on \
     -drive if=none,id=scratch,format=raw,file="$scratch" \
     -device virtio-blk-pci,drive=scratch,disable-legacy=on \
