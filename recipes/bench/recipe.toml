@@ -4,7 +4,7 @@ description = "Benchmarks: computing, memory, threads"
 
 [source]
 # Jarvis's own: built from this repository.
-path = "apps/tests/bench"
+path = "apps/bin/bench"
 
 [build]
 template = "cargo"

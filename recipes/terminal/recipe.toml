@@ -4,7 +4,7 @@ description = "A terminal in a window"
 
 [source]
 # Jarvis's own: built from this repository.
-path = "apps/desktop/terminal"
+path = "apps/bin/terminal"
 
 [build]
 template = "cargo"

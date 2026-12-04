@@ -6,7 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-gfx = { path = "../../desktop/gfx", features = ["gpu"] }
+gfx = { path = "../../lib/gfx", features = ["gpu"] }
 # wgpu turns its Vulkan backend on only for systems it knows; the recipe
 # passes `--cfg vulkan`, and this gives wgpu-hal the backend to go with
 # it.

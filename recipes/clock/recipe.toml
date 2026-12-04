@@ -4,7 +4,7 @@ description = "A clock, timer and stopwatch in a window"
 
 [source]
 # Jarvis's own: built from this repository.
-path = "apps/desktop/clock"
+path = "apps/bin/clock"
 
 [build]
 template = "cargo"

@@ -1,16 +1,19 @@
 [package]
-name = "jarvis"
-description = "Talk to the AI daemon from the shell"
+name = "files"
+description = "A file explorer in a window: folders, details and previews, and searching by name"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
+gfx = { path = "../../lib/gfx" }
+ui = { path = "../../lib/ui" }
 libc = "0.2"
-jarvis-native = { path = "../../system/native" }
-jarvis-proto = { path = "../../../crates/lib/proto" }
 clap = { version = "4.6.10", features = ["derive"] }
 
 [build-dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
 clap_mangen = "0.3.4"
+
+[dev-dependencies]
+png = "0.17"

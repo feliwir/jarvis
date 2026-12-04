@@ -4,7 +4,7 @@ description = "The assistant in a window"
 
 [source]
 # Jarvis's own: built from this repository.
-path = "apps/desktop/assistant"
+path = "apps/bin/assistant"
 
 [build]
 template = "cargo"

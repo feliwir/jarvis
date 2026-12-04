@@ -8,7 +8,7 @@ dependencies = ["relibc", "dynamic-check"]
 
 [source]
 # Jarvis's own: built from this repository.
-path = "apps/tests/dynamic-rust"
+path = "apps/bin/dynamic-rust"
 
 [build]
 template = "cargo"

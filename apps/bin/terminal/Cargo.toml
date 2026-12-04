@@ -6,8 +6,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-gfx = { path = "../gfx" }
-ui = { path = "../ui" }
+gfx = { path = "../../lib/gfx" }
+ui = { path = "../../lib/ui" }
 libc = "0.2"
 alacritty_terminal = { version = "0.26.0", default-features = false }
 clap = { version = "4.6.10", features = ["derive"] }

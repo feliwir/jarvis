@@ -4,7 +4,7 @@ description = "Asks the AI daemon from the shell"
 
 [source]
 # Jarvis's own: built from this repository.
-path = "apps/ai/jarvis"
+path = "apps/bin/jarvis"
 
 [build]
 template = "cargo"

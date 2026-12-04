@@ -4,7 +4,7 @@ description = "Runs the language model once on a prompt, for checks"
 
 [source]
 # Jarvis's own: built from this repository.
-path = "apps/ai/infer"
+path = "apps/bin/infer"
 
 [build]
 template = "cargo"

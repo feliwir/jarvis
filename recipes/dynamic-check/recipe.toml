@@ -8,7 +8,7 @@ dependencies = ["relibc"]
 
 [source]
 # Jarvis's own: built from this repository.
-path = "apps/tests/dynamic-check"
+path = "apps/bin/dynamic-check"
 
 [build]
 template = "script"

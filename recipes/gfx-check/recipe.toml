@@ -8,7 +8,7 @@ dependencies = ["vulkan-loader", "mesa"]
 
 [source]
 # Jarvis's own: built from this repository.
-path = "apps/tests/gfx-check"
+path = "apps/bin/gfx-check"
 
 [build]
 template = "cargo"

@@ -4,7 +4,7 @@ description = "The AI daemon: keeps the model loaded and answers questions with 
 
 [source]
 # Jarvis's own: built from this repository.
-path = "apps/ai/jarvisd"
+path = "apps/bin/jarvisd"
 
 [build]
 template = "cargo"

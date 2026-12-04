@@ -6,7 +6,7 @@
 # (tools/build-relibc.sh).
 [workspace]
 resolver = "3"
-members = ["desktop/gfx", "desktop/appinfo", "desktop/ui", "desktop/desktop", "desktop/assistant", "desktop/terminal", "desktop/calculator", "desktop/clock", "desktop/files", "tests/hello", "tests/dynamic-rust", "tests/vulkan-rust", "tests/wgpu-check", "tests/gfx-check", "system/jsh", "system/accounts", "ai/infer", "ai/llm", "system/native", "ai/jarvisd", "ai/jarvis", "ai/skills", "tests/bench"]
+members = ["lib/appinfo", "lib/gfx", "lib/llm", "lib/native", "lib/ui", "bin/accounts", "bin/assistant", "bin/bench", "bin/calculator", "bin/clock", "bin/desktop", "bin/dynamic-rust", "bin/files", "bin/gfx-check", "bin/hello", "bin/infer", "bin/jarvis", "bin/jarvisd", "bin/jsh", "bin/skills", "bin/terminal", "bin/vulkan-rust", "bin/wgpu-check"]
 
 [workspace.package]
 version = "0.0.1"

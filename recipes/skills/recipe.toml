@@ -6,7 +6,7 @@ dependencies = ["mandoc"]
 
 [source]
 # Jarvis's own: built from this repository.
-path = "apps/ai/skills"
+path = "apps/bin/skills"
 
 [build]
 template = "cargo"

@@ -173,10 +173,8 @@ programs on top.
 | `crates/tests/demo` | Test program init starts in many roles |
 | `ports/relibc` | The Jarvis port of relibc: a patch and the platform layer |
 | **`apps/`** | **Unix programs in Rust, built with `std` against relibc (a workspace of their own)** |
-| `apps/ai` | The assistant: `jarvisd`, the AI daemon; `jarvis`, its frontend; `skills`, the skill services; `llm`, the model library with conversations; `infer`, one-off inference |
-| `apps/system` | `jsh`, the shell; `accounts` (`login`, `passwd`, `useradd`, `userdel`, `su`, `id`); `native`, native calls for `std` programs |
-| `apps/desktop` | Graphics: `gfx`, drawing on the GPU (vello on wgpu) or the CPU (vello_cpu), with parley and bundled fonts; `ui`, the toolkit (declarative views, Wayland client); `desktop`, the Wayland compositor and shell; `assistant`, the assistant in a window; `terminal`, a terminal emulator (alacritty_terminal); `appinfo`, the programs' descriptions (from their recipes' `[app]`) |
-| `apps/tests` | `hello`, a test of `std`; `bench`, benchmarks |
+| `apps/lib` | Libraries for programs, one per folder: `gfx`, drawing on the GPU (vello on wgpu) or the CPU (vello_cpu), with parley and bundled fonts; `ui`, the toolkit (declarative views, Wayland client); `appinfo`, the programs' descriptions (from their recipes' `[app]`); `llm`, the model library with conversations; `native`, native calls for `std` programs |
+| `apps/bin` | Programs, one per folder: `jarvisd`, the AI daemon; `jarvis`, its frontend; `skills`, the skill services; `infer`, one-off inference; `jsh`, the shell; `accounts` (`login`, `passwd`, `useradd`, `userdel`, `su`, `id`); `desktop`, the Wayland compositor and shell; `assistant`, the assistant in a window; `terminal`, a terminal emulator (alacritty_terminal); `calculator`, `clock`, `files`; `hello`, a test of `std`; `bench`, benchmarks; and the check programs the boot runs (`*-check`, `dynamic-rust`, `vulkan-rust`) |
 | `fuzz` | Fuzz targets: the capability store (`kcore`) and the ELF parser (`abi`) |
 | `recipes/` | One directory per package, with its `recipe.toml`: Jarvis's own programs and servers (pointing at their sources), programs and libraries from elsewhere (curl, rustls-ffi, zlib, coreutils, CA certificates), and the meta packages `base` and `desktop-session` |
 | `images/` | Images: which packages a system boots with (`default`, `minimal`) |

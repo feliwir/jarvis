@@ -4,7 +4,7 @@ description = "Accounts: login, passwd, useradd, userdel, su, id"
 
 [source]
 # Jarvis's own: built from this repository.
-path = "apps/system/accounts"
+path = "apps/bin/accounts"
 
 [build]
 template = "cargo"

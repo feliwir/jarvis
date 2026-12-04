@@ -9,7 +9,7 @@ dependencies = ["vulkan-loader", "mesa"]
 
 [source]
 # Jarvis's own: built from this repository.
-path = "apps/tests/wgpu-check"
+path = "apps/bin/wgpu-check"
 
 [build]
 template = "cargo"

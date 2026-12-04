@@ -9,7 +9,7 @@ dependencies = ["relibc", "llvm-runtimes"]
 
 [source]
 # Jarvis's own: built from this repository.
-path = "apps/tests/cxx-check"
+path = "apps/bin/cxx-check"
 
 [build]
 template = "script"

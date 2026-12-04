@@ -7,15 +7,15 @@ license.workspace = true
 
 [dependencies]
 # Drawing on the GPU when there is one, and showing frames through it.
-gfx = { path = "../gfx", features = ["gpu"] }
-ui = { path = "../ui" }
-appinfo = { path = "../appinfo" }
+gfx = { path = "../../lib/gfx", features = ["gpu"] }
+ui = { path = "../../lib/ui" }
+appinfo = { path = "../../lib/appinfo" }
 wayland-server = "0.31"
 wayland-protocols = { version = "0.32", features = ["server"] }
 rustix = { version = "1", features = ["fs", "mm", "event", "net"] }
 
 [target.'cfg(target_os = "redox")'.dependencies]
-jarvis-native = { path = "../../system/native" }
+jarvis-native = { path = "../../lib/native" }
 # wgpu turns its Vulkan backend on only for systems it knows; the recipe
 # passes `--cfg vulkan`, and this gives wgpu-hal the backend to go with
 # it.

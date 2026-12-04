@@ -6,10 +6,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-gfx = { path = "../gfx" }
-ui = { path = "../ui" }
+gfx = { path = "../../lib/gfx" }
+ui = { path = "../../lib/ui" }
 libc = "0.2"
 
 [target.'cfg(target_os = "redox")'.dependencies]
-jarvis-native = { path = "../../system/native" }
+jarvis-native = { path = "../../lib/native" }
 jarvis-proto = { path = "../../../crates/lib/proto" }

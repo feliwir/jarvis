@@ -4,7 +4,7 @@ description = "A calculator in a window"
 
 [source]
 # Jarvis's own: built from this repository.
-path = "apps/desktop/calculator"
+path = "apps/bin/calculator"
 
 [build]
 template = "cargo"

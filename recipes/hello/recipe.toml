@@ -4,7 +4,7 @@ description = "A Rust std test program for the boot checks"
 
 [source]
 # Jarvis's own: built from this repository.
-path = "apps/tests/hello"
+path = "apps/bin/hello"
 
 [build]
 template = "cargo"

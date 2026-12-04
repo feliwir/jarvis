@@ -9,7 +9,7 @@ dependencies = ["vulkan-loader", "mesa"]
 
 [source]
 # Jarvis's own: built from this repository.
-path = "apps/tests/vulkan-rust"
+path = "apps/bin/vulkan-rust"
 
 [build]
 template = "cargo"

@@ -7,7 +7,7 @@ dependencies = ["vulkan-loader", "mesa"]
 
 [source]
 # Jarvis's own: built from this repository.
-path = "apps/desktop/desktop"
+path = "apps/bin/desktop"
 
 [build]
 template = "cargo"

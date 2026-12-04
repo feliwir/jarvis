@@ -4,7 +4,7 @@ description = "The shell"
 
 [source]
 # Jarvis's own: built from this repository.
-path = "apps/system/jsh"
+path = "apps/bin/jsh"
 
 [build]
 template = "cargo"
