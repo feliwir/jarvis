@@ -164,17 +164,7 @@ impl Calculator {
     /// and `-` too) and its result, as if typed and then `=`.
     pub fn show(&mut self, expression: &str) {
         *self = Self::default();
-        self.expression = expression
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .map(|c| match c {
-                '-' => '−',
-                '*' | 'x' | 'X' => '×',
-                '/' | ':' => '÷',
-                ',' => '.',
-                c => c,
-            })
-            .collect();
+        self.expression = normalize(expression);
         self.press(Key::Equals);
         if self.problem.is_none() && self.previous.is_none() {
             // Not finished: shown as it is, to be completed.
@@ -237,6 +227,35 @@ impl Calculator {
             self.expression.insert(start, '−');
         }
     }
+}
+
+/// `expression` as written by people or programs (`*`, `/`, `-`, `,`
+/// and spaces too), the way the display writes it.
+fn normalize(expression: &str) -> String {
+    expression
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| match c {
+            '-' => '−',
+            '*' | 'x' | 'X' => '×',
+            '/' | ':' => '÷',
+            ',' => '.',
+            c => c,
+        })
+        .collect()
+}
+
+/// `expression` and its result as one line of plain text, like
+/// `12*(3+4) = 84`, for `calculator --print`: the result is worked out
+/// and written as the display does, but with an ASCII minus, which is
+/// what programs and the assistant expect to read.
+pub fn answer(expression: &str) -> Result<String, Problem> {
+    let value = evaluate(&normalize(expression))?;
+    Ok(format!(
+        "{} = {}",
+        expression.trim(),
+        format_number(value).replace('−', "-")
+    ))
 }
 
 /// Works out `expression`. Brackets left open are closed at the end.
@@ -487,6 +506,20 @@ mod tests {
         assert_eq!(calculator.expression, "83.75");
         calculator.show("7/0");
         assert_eq!(calculator.problem, Some(Problem::DivisionByZero));
+    }
+
+    #[test]
+    fn answered_as_text() {
+        assert_eq!(answer("12*(3+4)").unwrap(), "12*(3+4) = 84");
+        assert_eq!(answer(" 250 * 15% ").unwrap(), "250 * 15% = 37.5");
+        assert_eq!(answer("1/3").unwrap(), "1/3 = 0.333333333333");
+        assert_eq!(answer("2-5").unwrap(), "2-5 = -3", "an ASCII minus");
+        assert_eq!(answer("1,5x2").unwrap(), "1,5x2 = 3");
+        assert_eq!(answer("1e20*1e5").unwrap(), "1e20*1e5 = 1e25");
+        assert_eq!(answer("7/0"), Err(Problem::DivisionByZero));
+        assert_eq!(answer("2+"), Err(Problem::Incomplete));
+        assert_eq!(answer("2^3"), Err(Problem::Incomplete));
+        assert_eq!(answer(""), Err(Problem::Incomplete));
     }
 
     #[test]

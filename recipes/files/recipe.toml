@@ -32,3 +32,13 @@ description = "Search for files and folders whose names contain some text, and s
 args = ["--search={text}", "--", "{folder}"]
 parameters = { text = "What the names contain, like report or .txt", folder = "The folder to search in (the home folder if left out)" }
 optional = ["folder"]
+
+# What the assistant can ask it, without a window (see the appinfo
+# library): it runs `files --list` and reads what it prints.
+[app.tools.search]
+description = "Find files and folders by name: those whose names contain some text, below a folder (the home folder if left out), with their full paths and sizes. Use it to find where a file is or which files there are with a name."
+args = ["--list", "--search={text}", "--", "{folder}"]
+parameters = { text = "What the names contain, like report or .txt", folder = "The folder to search in (the home folder if left out)" }
+optional = ["folder"]
+# The chat shows the program itself with the answer, opened this way.
+show = "search"

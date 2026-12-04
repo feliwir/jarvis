@@ -1,10 +1,26 @@
 //! Reading folders, searching them, and describing what is in them.
 
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 /// Most results a search collects.
 pub const SEARCH_MOST: usize = 500;
+
+/// Longest a search looks: searching the whole computer would take
+/// long, and the window waits for it (as does the assistant, which gives
+/// the program 30 seconds).
+pub const SEARCH_TIME: Duration = Duration::from_secs(10);
+
+/// What a search found.
+#[derive(Clone, Debug, Default)]
+pub struct Found {
+    /// Folders first, then by name.
+    pub entries: Vec<Entry>,
+    /// It stopped at [`SEARCH_MOST`]: there are more.
+    pub more: bool,
+    /// It stopped after [`SEARCH_TIME`]: there may be more.
+    pub unfinished: bool,
+}
 
 /// A file or folder.
 #[derive(Clone, Debug)]
@@ -59,11 +75,13 @@ impl Entry {
     }
 }
 
-/// Folders first, then by name, ignoring case.
+/// Folders first, then by name, ignoring case; search results with the
+/// same name by where they are.
 fn order(a: &Entry, b: &Entry) -> std::cmp::Ordering {
     b.folder
         .cmp(&a.folder)
         .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        .then_with(|| a.path.cmp(&b.path))
 }
 
 /// What is in `folder`.
@@ -78,13 +96,18 @@ pub fn list(folder: &Path) -> Result<Vec<Entry>, String> {
 }
 
 /// Files and folders under `root` whose names contain `text` (ignoring
-/// case), at most [`SEARCH_MOST`]; whether there were more. Links are
-/// not followed, so a search ends.
-pub fn search(root: &Path, text: &str, hidden: bool) -> (Vec<Entry>, bool) {
+/// case), at most [`SEARCH_MOST`] and for at most [`SEARCH_TIME`].
+/// Links are not followed, so a search ends.
+pub fn search(root: &Path, text: &str, hidden: bool) -> Found {
     let wanted = text.to_lowercase();
-    let mut found = Vec::new();
+    let deadline = Instant::now() + SEARCH_TIME;
+    let mut found = Found::default();
     let mut folders = vec![root.to_path_buf()];
-    while let Some(folder) = folders.pop() {
+    'search: while let Some(folder) = folders.pop() {
+        if Instant::now() > deadline {
+            found.unfinished = true;
+            break;
+        }
         let Ok(entries) = std::fs::read_dir(&folder) else {
             continue;
         };
@@ -101,18 +124,19 @@ pub fn search(root: &Path, text: &str, hidden: bool) -> (Vec<Entry>, bool) {
             if name.to_lowercase().contains(&wanted)
                 && let Some(found_entry) = Entry::read(&entry.path())
             {
-                if found.len() == SEARCH_MOST {
-                    return (found, true);
+                if found.entries.len() == SEARCH_MOST {
+                    found.more = true;
+                    break 'search;
                 }
-                found.push(found_entry);
+                found.entries.push(found_entry);
             }
             if kind.is_dir() && !kind.is_symlink() {
                 folders.push(entry.path());
             }
         }
     }
-    found.sort_by(order);
-    (found, false)
+    found.entries.sort_by(order);
+    found
 }
 
 /// A size as people read it: `512 B`, `1.5 KB`, `3.2 GB`.
@@ -220,10 +244,10 @@ mod tests {
         std::fs::write(root.join(".hidden-b"), "x").unwrap();
         let names: Vec<_> = list(&root).unwrap().into_iter().map(|e| e.name).collect();
         assert_eq!(names, ["Notes", ".hidden-b", "A.bin", "b.txt"]);
-        let (found, more) = search(&root, "B", false);
-        let found: Vec<_> = found.into_iter().map(|e| e.name).collect();
+        let found = search(&root, "B", false);
+        assert!(!found.more && !found.unfinished);
+        let found: Vec<_> = found.entries.into_iter().map(|e| e.name).collect();
         assert_eq!(found, ["A.bin", "b.txt", "note-b.md"]);
-        assert!(!more);
         assert_eq!(preview(&root.join("b.txt"), 1).as_deref(), Some("hello"));
         assert_eq!(preview(&root.join("A.bin"), 5), None);
         std::fs::remove_dir_all(&root).unwrap();

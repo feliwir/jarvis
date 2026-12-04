@@ -7,10 +7,11 @@
 //! selected program is ended with End process (or Delete) once that is
 //! confirmed; init, which every other program depends on, is not offered.
 //! See `cli.rs` for how it is started, also by the assistant (the
-//! recipe's `[app]` actions), and `source.rs` for where the list comes
-//! from.
+//! recipe's `[app]` actions and tool), `report.rs` for the list as text,
+//! and `source.rs` for where the list comes from.
 
 mod cli;
+mod report;
 mod source;
 
 use std::collections::HashMap;
@@ -31,6 +32,8 @@ const PAGE: i32 = 10;
 const PID_WIDTH: f64 = 72.0;
 const USER_WIDTH: f64 = 96.0;
 const PARENT_WIDTH: f64 = 180.0;
+/// Programs the assistant's chat shows; the rest are counted.
+const COMPACT_ROWS: usize = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Column {
@@ -218,6 +221,10 @@ impl App for Processes {
         (780, 560)
     }
 
+    fn embedded_size(&self) -> (u32, u32) {
+        (440, 260)
+    }
+
     fn tick(&mut self) -> bool {
         if self.last_read.elapsed() < REFRESH {
             return false;
@@ -259,6 +266,9 @@ impl App for Processes {
     }
 
     fn view(&self) -> Element<Message> {
+        if ui::embedded() {
+            return self.compact();
+        }
         let confirming = self.confirming.is_some();
         on_keys(
             column(
@@ -288,7 +298,9 @@ impl App for Processes {
 }
 
 impl Processes {
-    fn toolbar(&self) -> Element<Message> {
+    /// How long the machine has been up, its free memory, its processors
+    /// and how many programs run, as far as they are known.
+    fn facts(&self) -> Vec<String> {
         let mut facts = Vec::new();
         if let Some(uptime) = self.snapshot.uptime {
             facts.push(format!("Up {}", duration_text(uptime)));
@@ -302,11 +314,82 @@ impl Processes {
                 if cpus == 1 { "" } else { "s" }
             ));
         }
-        let count = self.snapshot.processes.len();
-        facts.push(format!(
-            "{count} program{}",
-            if count == 1 { "" } else { "s" }
-        ));
+        facts.push(report::programs(self.snapshot.processes.len()));
+        facts
+    }
+
+    /// Shown inside the assistant's chat: the machine's facts and the
+    /// first programs the filter keeps, small. Nothing is ended here; the
+    /// chat's "Open in Processes" makes this the window, which can.
+    fn compact(&self) -> Element<Message> {
+        let mut lines = vec![text_line(
+            self.facts().join("  ·  "),
+            TextStyle::sans(LABEL),
+            TEXT_MUTED,
+        )];
+        let shown = self.shown();
+        if let Some(problem) = &self.problem {
+            lines.push(text_styled(
+                format!("Cannot read the list: {problem}"),
+                TextStyle::sans(BODY),
+                RED[4],
+            ));
+        } else if shown.is_empty() {
+            lines.push(text_styled(
+                format!("No program’s name contains “{}”.", self.filter.trim()),
+                TextStyle::sans(BODY),
+                TEXT_MUTED,
+            ));
+        }
+        // The window's columns, without the parent's, which does not fit.
+        let cells = |name, pid, user, style: TextStyle| {
+            row(
+                SPACE_3,
+                vec![
+                    text_line(name, style, TEXT).grow(1.0),
+                    text_line(pid, style, TEXT_MUTED)
+                        .align_x(1.0)
+                        .width(PID_WIDTH),
+                    text_line(user, style, TEXT_MUTED).width(USER_WIDTH),
+                ],
+            )
+            .el()
+        };
+        if !shown.is_empty() {
+            let heading = TextStyle::sans(LABEL).semibold();
+            lines.push(cells(
+                "Name".into(),
+                "Process".into(),
+                "User".into(),
+                heading,
+            ));
+        }
+        for process in shown.iter().take(COMPACT_ROWS) {
+            lines.push(cells(
+                process.name.clone(),
+                process.pid.to_string(),
+                self.user(process.uid),
+                TextStyle::sans(BODY),
+            ));
+        }
+        if shown.len() > COMPACT_ROWS {
+            lines.push(text_line(
+                format!("…and {} more", shown.len() - COMPACT_ROWS),
+                TextStyle::sans(LABEL),
+                TEXT_MUTED,
+            ));
+        }
+        let (_, height) = self.embedded_size();
+        column(SPACE_2, lines)
+            .el()
+            .padding(SPACE_3)
+            .height(height as f64)
+            .background(SURFACE)
+            .el()
+    }
+
+    fn toolbar(&self) -> Element<Message> {
+        let facts = self.facts();
         row(
             SPACE_3,
             vec![
@@ -510,6 +593,9 @@ fn main() {
     if let Some(filter) = cli.filter {
         app.filter = filter;
     }
+    if cli.list {
+        std::process::exit(report::run(&app));
+    }
     if let Err(error) = ui::wayland::run(app) {
         eprintln!("processes: {error:?}");
         std::process::exit(1);
@@ -517,14 +603,14 @@ fn main() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex;
 
     /// What the fake machine runs; tests change it between refreshes.
     static RUNNING: Mutex<Vec<(u64, u64, &str, u32)>> = Mutex::new(Vec::new());
     /// Tests that use [`RUNNING`] take turns.
-    static TURN: Mutex<()> = Mutex::new(());
+    pub(crate) static TURN: Mutex<()> = Mutex::new(());
 
     fn fake() -> Result<Snapshot, String> {
         Ok(Snapshot {
@@ -545,11 +631,11 @@ mod tests {
         })
     }
 
-    fn machine(running: &[(u64, u64, &'static str, u32)]) {
+    pub(crate) fn machine(running: &[(u64, u64, &'static str, u32)]) {
         *RUNNING.lock().unwrap() = running.to_vec();
     }
 
-    const USUAL: &[(u64, u64, &str, u32)] = &[
+    pub(crate) const USUAL: &[(u64, u64, &str, u32)] = &[
         (1, 0, "init", 0),
         (7, 1, "desktop", 0),
         (12, 7, "terminal", 1000),
@@ -557,7 +643,7 @@ mod tests {
         (20, 7, "vkcube", 1000),
     ];
 
-    fn app() -> Processes {
+    pub(crate) fn app() -> Processes {
         let users = HashMap::from([(0, "root".to_string()), (1000, "user".to_string())]);
         Processes::new(fake, users)
     }
@@ -712,5 +798,50 @@ mod tests {
             .filter(|p| p[..3] == [0xef, 0x44, 0x44])
             .count();
         assert!(red > 500, "{red} red pixels");
+    }
+
+    #[test]
+    fn the_compact_view_is_drawn() {
+        let _turn = TURN.lock().unwrap();
+        let mut running = USUAL.to_vec();
+        running.extend([
+            (30, 7, "calculator", 1000),
+            (31, 7, "files", 1000),
+            (32, 12, "editor", 1000),
+        ]);
+        machine(&running);
+        let app = app();
+        // Small, as the assistant's chat shows it.
+        ui::set_embedded(true);
+        let (width, height) = app.embedded_size();
+        let pixels = render(
+            &app,
+            Size::new(width as f64, height as f64),
+            &mut Fonts::new(),
+            &mut State::default(),
+        );
+        ui::set_embedded(false);
+        if let Ok(dir) = std::env::var("UI_PNG_DIR") {
+            let file = std::fs::File::create(format!("{dir}/processes-compact.png")).unwrap();
+            let mut encoder = png::Encoder::new(file, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&pixels)
+                .unwrap();
+        }
+        // Text over the surface, and no confirmation's red button.
+        assert!(
+            pixels
+                .chunks(4)
+                .filter(|p| p[..3] == [0xef, 0x44, 0x44])
+                .count()
+                == 0
+        );
+        let background = &pixels[..4];
+        let ink = pixels.chunks(4).filter(|p| *p != background).count();
+        assert!(ink > 2000, "{ink} pixels of text");
     }
 }

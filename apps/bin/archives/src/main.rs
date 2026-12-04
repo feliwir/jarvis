@@ -10,6 +10,7 @@
 //! `[app]` actions).
 
 mod cli;
+mod contents;
 mod extract;
 mod format;
 mod job;
@@ -391,6 +392,10 @@ impl App for Archives {
         (920, 580)
     }
 
+    fn embedded_size(&self) -> (u32, u32) {
+        (440, 250)
+    }
+
     fn tick(&mut self) -> bool {
         self.poll()
     }
@@ -500,6 +505,10 @@ impl App for Archives {
     }
 
     fn view(&self) -> Element<Message> {
+        // Shown in the assistant's chat: the archive asked about, small.
+        if ui::embedded() {
+            return self.compact();
+        }
         let body = if self.pack.is_some() {
             self.pack_form()
         } else if self.listing.is_some() {
@@ -541,7 +550,102 @@ fn heading() -> TextStyle {
 /// gap, the row's padding, its icon (18) and the gap after it.
 const ROW_LEAD: f64 = 28.0 + SPACE_1 + SPACE_2 + 18.0 + SPACE_3 - SPACE_2;
 
+/// How many entries the compact view lists; it shows the top of them.
+const COMPACT_ROWS: usize = 8;
+
 impl Archives {
+    /// Shown inside the assistant's chat: the archive's name, what it
+    /// holds, and the first of its entries; while reading, how far.
+    fn compact(&self) -> Element<Message> {
+        let (width, height) = self.embedded_size();
+        let muted = |text: String| text_styled(text, TextStyle::sans(BODY), TEXT_MUTED);
+        let body = if let Some(work) = &self.work {
+            let mut text = format!("{} {}…", work.doing(), self.typed_path_name());
+            if let Some(fraction) = work.progress().fraction() {
+                text.push_str(&format!(" {:.0}%", fraction * 100.0));
+            }
+            muted(text)
+        } else if let (Some(archive), Some(listing)) = (&self.archive, &self.listing) {
+            let name = file_name(archive);
+            let entries = contents::sorted(listing);
+            let mut parts = vec![
+                row(
+                    SPACE_2,
+                    vec![
+                        archive_icon_small(),
+                        text_line(
+                            shortened(&name, 40),
+                            TextStyle::sans(TITLE).semibold(),
+                            TEXT,
+                        ),
+                    ],
+                )
+                .cross(Cross::Center)
+                .el(),
+                text_styled(contents::facts(listing), TextStyle::sans(LABEL), TEXT_MUTED),
+            ];
+            if entries.is_empty() {
+                parts.push(muted("This archive is empty.".into()));
+            }
+            // Keeps a line for "more" when they do not all fit.
+            let rows = if entries.len() > COMPACT_ROWS {
+                COMPACT_ROWS - 1
+            } else {
+                COMPACT_ROWS
+            };
+            let mut lines = Vec::new();
+            for entry in entries.iter().take(rows) {
+                let folder = entry.kind == Kind::Folder;
+                let size = match entry.kind {
+                    Kind::File => size_text(entry.size),
+                    Kind::Folder => String::new(),
+                    _ => "link".into(),
+                };
+                lines.push(
+                    row(
+                        SPACE_2,
+                        vec![
+                            icon(folder, &entry.kind),
+                            text_line(shortened(&entry.path, 44), TextStyle::sans(LABEL), TEXT)
+                                .grow(1.0),
+                            text_line(size, TextStyle::sans(LABEL), TEXT_MUTED)
+                                .align_x(1.0)
+                                .width(64.0),
+                        ],
+                    )
+                    .cross(Cross::Center)
+                    .el(),
+                );
+            }
+            if entries.len() > rows {
+                lines.push(
+                    text_line(
+                        format!("and {} more", entries.len() - rows),
+                        TextStyle::sans(LABEL),
+                        TEXT_MUTED,
+                    )
+                    .padding_xy(18.0 + SPACE_2, 0.0),
+                );
+            }
+            parts.push(column(2.0, lines).cross(Cross::Stretch).el());
+            column(SPACE_2, parts).cross(Cross::Stretch).el()
+        } else if let Some(notice) = &self.notice {
+            muted(notice.text.clone())
+        } else {
+            muted("No archive to show.".into())
+        };
+        body.padding(SPACE_3)
+            .width(width as f64)
+            .height(height as f64)
+            .background(SURFACE)
+            .el()
+    }
+
+    /// The archive being read's name, from its path.
+    fn typed_path_name(&self) -> String {
+        file_name(Path::new(self.typed_path.trim()))
+    }
+
     fn toolbar(&self) -> Element<Message> {
         let idle = !self.busy();
         row(
@@ -994,6 +1098,17 @@ impl Archives {
     }
 }
 
+/// `text` cut to `most` characters, keeping its end (a path's file name)
+/// after an ellipsis: labels do not cut themselves.
+fn shortened(text: &str, most: usize) -> String {
+    let count = text.chars().count();
+    if count <= most {
+        return text.to_string();
+    }
+    let end: String = text.chars().skip(count - (most - 1)).collect();
+    format!("…{end}")
+}
+
 /// A part of the breadcrumb: the folder `path` of the archive.
 fn crumb(name: String, path: String, here: bool) -> Element<Message> {
     pressable(
@@ -1049,6 +1164,10 @@ fn icon<M: 'static>(folder: bool, kind: &Kind) -> Element<M> {
 
 fn archive_icon<M: 'static>() -> Element<M> {
     drawn(Drawing::Archive, 56.0, 56.0)
+}
+
+fn archive_icon_small<M: 'static>() -> Element<M> {
+    drawn(Drawing::Archive, 32.0, 32.0)
 }
 
 fn check<M: 'static>(on: bool) -> Element<M> {
@@ -1214,6 +1333,13 @@ fn run_here(cli: &cli::Cli) -> Option<i32> {
 
 fn main() {
     let cli = cli::Cli::parse();
+    if cli.list {
+        let Some(archive) = cli.paths.first() else {
+            eprintln!("archives: --list needs the archive");
+            std::process::exit(2);
+        };
+        std::process::exit(contents::run(&absolute(Path::new(archive))));
+    }
     if let Some(code) = run_here(&cli) {
         std::process::exit(code);
     }

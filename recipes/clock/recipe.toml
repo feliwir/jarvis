@@ -30,3 +30,16 @@ parameters = { length = "How long, like 30m, 1h30m, 90s or 1:30" }
 [app.actions.stopwatch]
 description = "Start the stopwatch"
 args = ["--stopwatch"]
+
+# What the assistant can ask it, without a window (see the appinfo
+# library): it runs `clock --print` and reads what it prints.
+[app.tools.time]
+description = "The current local date and time (weekday, date, hours and minutes, time zone). You cannot know them otherwise: use it whenever a question depends on today's date or the time now."
+args = ["--print"]
+
+[app.tools.timer]
+description = "Start a countdown timer for the user, like \"set a timer for 10 minutes\". It shows in the chat, counting down, and can be opened in Clock; it says when it ends."
+args = ["--print", "--timer={length}"]
+parameters = { length = "How long, like 30m, 1h30m, 90s or 1:30" }
+# The chat shows the program itself with the answer, opened this way.
+show = "timer"

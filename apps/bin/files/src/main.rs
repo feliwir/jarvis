@@ -4,10 +4,11 @@
 //! selected one's details and the start of its text on the right. The
 //! path can be typed; a search looks for names under the folder. See
 //! `cli.rs` for how it is started, also by the assistant (the recipe's
-//! `[app]` actions).
+//! `[app]` actions and tools; `report.rs` for the text the tools print).
 
 mod cli;
 mod listing;
+mod report;
 
 use std::path::{Path, PathBuf};
 
@@ -41,7 +42,10 @@ enum Message {
 struct Search {
     text: String,
     results: Vec<Entry>,
+    /// It stopped at the most it collects.
     more: bool,
+    /// It stopped after the longest it looks.
+    unfinished: bool,
 }
 
 struct Files {
@@ -185,12 +189,13 @@ impl Files {
             self.search = None;
             return;
         }
-        let (results, more) = listing::search(&self.folder, text, self.hidden);
+        let found = listing::search(&self.folder, text, self.hidden);
         self.query = text.to_string();
         self.search = Some(Search {
             text: text.to_string(),
-            results,
-            more,
+            results: found.entries,
+            more: found.more,
+            unfinished: found.unfinished,
         });
         self.selected = None;
         self.preview = None;
@@ -209,6 +214,10 @@ impl App for Files {
 
     fn size(&self) -> (u32, u32) {
         (920, 580)
+    }
+
+    fn embedded_size(&self) -> (u32, u32) {
+        (440, 260)
     }
 
     fn update(&mut self, message: Message) {
@@ -297,6 +306,9 @@ impl App for Files {
     }
 
     fn view(&self) -> Element<Message> {
+        if ui::embedded() {
+            return self.compact();
+        }
         let mut panes = vec![self.sidebar(), self.list().grow(1.0)];
         if self.selected.is_some() {
             panes.push(self.details());
@@ -332,6 +344,93 @@ fn folder_name(folder: &Path) -> String {
 }
 
 impl Files {
+    /// Shown inside the assistant's chat: what the search found, each
+    /// with the folder it is in, small. Not searching (after opening a
+    /// folder there), the folder's files and folders the same way.
+    fn compact(&self) -> Element<Message> {
+        let shown = self.shown();
+        let where_ = self.folder.display();
+        let heading = if let Some(problem) = &self.problem {
+            format!("Cannot open {where_}: {problem}")
+        } else {
+            match &self.search {
+                Some(search) if shown.is_empty() => {
+                    format!("Nothing below {where_} is called “{}”.", search.text)
+                }
+                Some(search) => format!(
+                    "{}{} found below {where_} for “{}”",
+                    if search.more { "More than " } else { "" },
+                    shown.len(),
+                    search.text
+                ),
+                None if shown.is_empty() => format!("{where_} is empty."),
+                None => format!("{} in {where_}", shown.len()),
+            }
+        };
+        let searching = self.search.is_some();
+        let rows = shown
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                // Where a result is, below the folder searched; in a
+                // folder, how big a file is.
+                let place = if searching {
+                    entry
+                        .path
+                        .parent()
+                        .and_then(|p| p.strip_prefix(&self.folder).ok())
+                        .map(|p| p.display().to_string())
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or_else(|| folder_name(&self.folder))
+                } else {
+                    entry.kind().to_string()
+                };
+                let about = if entry.folder {
+                    place
+                } else {
+                    format!("{place}  ·  {}", listing::size_text(entry.size))
+                };
+                let color = if entry.hidden() { TEXT_MUTED } else { TEXT };
+                pressable(
+                    row(
+                        SPACE_3,
+                        vec![
+                            icon(entry.folder, entry.mode & 0o111 != 0),
+                            column(
+                                0.0,
+                                vec![
+                                    text_line(entry.name.clone(), TextStyle::sans(BODY), color),
+                                    text_line(about, TextStyle::sans(LABEL), TEXT_MUTED),
+                                ],
+                            )
+                            .el()
+                            .grow(1.0),
+                        ],
+                    )
+                    .cross(Cross::Center)
+                    .el()
+                    .padding_xy(SPACE_2, SPACE_1),
+                    Some(Message::Select(index)),
+                )
+                .selected(self.selected == Some(index))
+                .el()
+            })
+            .collect();
+        let (_, height) = self.embedded_size();
+        column(
+            SPACE_2,
+            vec![
+                text_line(heading, TextStyle::sans(LABEL), TEXT_MUTED).padding_xy(SPACE_2, 0.0),
+                scroll(column(1.0, rows).el()).el().grow(1.0),
+            ],
+        )
+        .el()
+        .padding(SPACE_3)
+        .height(height as f64)
+        .background(SURFACE)
+        .el()
+    }
+
     fn toolbar(&self) -> Element<Message> {
         let tool = |text: &str, message: Option<Message>| {
             button(text, message).kind(ButtonKind::Subtle).el()
@@ -559,6 +658,10 @@ impl Files {
             Some(search) if search.more => {
                 format!("The first {count} found; there are more. Escape ends the search.")
             }
+            Some(search) if search.unfinished => format!(
+                "{count} found in {} seconds; there may be more. Escape ends the search.",
+                listing::SEARCH_TIME.as_secs()
+            ),
             Some(_) => format!("{count} found. Escape ends the search."),
             None => {
                 let hidden = self.entries.iter().filter(|e| e.hidden()).count();
@@ -630,6 +733,9 @@ fn main() {
     let cli = cli::Cli::parse();
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
     let start = PathBuf::from(cli.path.unwrap_or(home));
+    if cli.list {
+        std::process::exit(report::run(&start, cli.search.as_deref()));
+    }
     let mut app = Files::new(&start);
     if let Some(text) = cli.search {
         app.search_for(&text);
@@ -689,7 +795,39 @@ mod tests {
                 .write_image_data(&pixels)
                 .unwrap();
         }
+
+        // Small, as the assistant's chat shows it: what the search found.
+        std::fs::create_dir_all(root.join("Documents/Old reports")).unwrap();
+        std::fs::create_dir_all(root.join("Plans")).unwrap();
+        std::fs::write(root.join("Documents/Old reports/plan-2025.txt"), "x").unwrap();
+        std::fs::write(root.join("plans.md"), "# Plans\n").unwrap();
+        app.update(Message::Go(root.clone()));
+        app.search_for("plan");
+        assert_eq!(app.shown().len(), 4);
+        ui::set_embedded(true);
+        let (width, height) = app.embedded_size();
+        let small = render(
+            &app,
+            Size::new(width as f64, height as f64),
+            &mut fonts,
+            &mut state,
+        );
+        ui::set_embedded(false);
+        if let Ok(dir) = std::env::var("UI_PNG_DIR") {
+            let file = std::fs::File::create(format!("{dir}/files-compact.png")).unwrap();
+            let mut encoder = png::Encoder::new(file, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&small)
+                .unwrap();
+        }
         std::fs::remove_dir_all(&root).unwrap();
+        // The files' outlines are drawn, and the small view is not empty.
+        let muted = small.chunks(4).filter(|p| p[..3] != small[..3]).count();
+        assert!(muted > 1000, "{muted} pixels drawn");
         // The folder icon is amber.
         let amber = pixels
             .chunks(4)

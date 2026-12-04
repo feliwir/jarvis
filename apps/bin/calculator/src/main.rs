@@ -4,6 +4,10 @@
 //! below it; `=` replaces it with the result and keeps it above. The
 //! keypad and the keyboard both work: digits, `.`, `+ - * /`, `%`,
 //! brackets, Enter or `=`, Backspace, and Escape to clear.
+//!
+//! `calculator --print -- EXPRESSION` prints the calculation and its
+//! result as text instead: for a terminal, and for the assistant, which
+//! runs it as a tool.
 
 mod calc;
 mod cli;
@@ -29,38 +33,27 @@ impl ui::App for App {
         (340, 500)
     }
 
+    fn embedded_size(&self) -> (u32, u32) {
+        (440, 116)
+    }
+
     fn update(&mut self, key: Key) {
         self.calculator.press(key);
     }
 
     fn view(&self) -> Element<Key> {
-        let calculator = &self.calculator;
-        let above = calculator.previous.clone().unwrap_or_default();
-        let (shown, color) = match calculator.problem {
-            Some(problem) => (problem.message().to_string(), RED[4]),
-            None if calculator.expression.is_empty() => ("0".to_string(), TEXT),
-            None => (calculator.expression.clone(), TEXT),
-        };
-        // Long expressions get smaller before they get cut.
-        let size = match shown.chars().count() {
-            0..=11 => DISPLAY,
-            12..=16 => HEADLINE,
-            _ => TITLE,
-        };
-        let below = calculator
-            .preview()
-            .map(|value| format!("= {value}"))
-            .unwrap_or_default();
-        let display = column(
-            SPACE_1,
-            vec![
-                text_styled(above, TextStyle::sans(LABEL), TEXT_MUTED).align_x(1.0),
-                text_line(shown, TextStyle::sans(size).semibold(), color).align_x(1.0),
-                text_styled(below, TextStyle::sans(BODY), TEXT_MUTED).align_x(1.0),
-            ],
-        )
-        .el()
-        .padding_xy(SPACE_4, SPACE_3);
+        // Shown in the assistant's chat: the calculation and its result,
+        // without the keypad. The keyboard still works.
+        if ui::embedded() {
+            let (_, height) = self.embedded_size();
+            return on_keys(
+                self.display()
+                    .height(height as f64)
+                    .background(SURFACE)
+                    .el(),
+                keyboard,
+            );
+        }
         let rows = [
             [
                 ("C", Key::Clear),
@@ -97,9 +90,43 @@ impl ui::App for App {
         .padding(SPACE_3)
         .grow(1.0);
         on_keys(
-            column(0.0, vec![title_bar(self.title()), display, keypad]).el(),
+            column(0.0, vec![title_bar(self.title()), self.display(), keypad]).el(),
             keyboard,
         )
+    }
+}
+
+impl App {
+    /// The display: the last calculation above, what is typed (or why
+    /// it has no result), and what it comes to so far below.
+    fn display(&self) -> Element<Key> {
+        let calculator = &self.calculator;
+        let above = calculator.previous.clone().unwrap_or_default();
+        let (shown, color) = match calculator.problem {
+            Some(problem) => (problem.message().to_string(), RED[4]),
+            None if calculator.expression.is_empty() => ("0".to_string(), TEXT),
+            None => (calculator.expression.clone(), TEXT),
+        };
+        // Long expressions get smaller before they get cut.
+        let size = match shown.chars().count() {
+            0..=11 => DISPLAY,
+            12..=16 => HEADLINE,
+            _ => TITLE,
+        };
+        let below = calculator
+            .preview()
+            .map(|value| format!("= {value}"))
+            .unwrap_or_default();
+        column(
+            SPACE_1,
+            vec![
+                text_styled(above, TextStyle::sans(LABEL), TEXT_MUTED).align_x(1.0),
+                text_line(shown, TextStyle::sans(size).semibold(), color).align_x(1.0),
+                text_styled(below, TextStyle::sans(BODY), TEXT_MUTED).align_x(1.0),
+            ],
+        )
+        .el()
+        .padding_xy(SPACE_4, SPACE_3)
     }
 }
 
@@ -154,8 +181,31 @@ fn keyboard(event: &Event) -> Option<Key> {
     }
 }
 
+/// Why `expression` has no result, said for whoever asked for it.
+fn explain(expression: &str, problem: calc::Problem) -> String {
+    let expression = expression.trim();
+    match problem {
+        calc::Problem::Incomplete => format!(
+            "cannot work out \"{expression}\": it is unfinished, or has more than numbers, + - * / ( ) and %"
+        ),
+        calc::Problem::DivisionByZero => format!("\"{expression}\" divides by zero"),
+        calc::Problem::TooLarge => format!("\"{expression}\" is too large to work out"),
+    }
+}
+
 fn main() {
     let cli = cli::Cli::parse();
+    if cli.print {
+        let expression = cli.expression.unwrap_or_default();
+        match calc::answer(&expression) {
+            Ok(line) => println!("{line}"),
+            Err(problem) => {
+                eprintln!("calculator: {}", explain(&expression, problem));
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let mut app = App {
         calculator: Calculator::default(),
     };
@@ -213,5 +263,50 @@ mod tests {
             .filter(|p| p[..3] == [0x3b, 0x82, 0xf6])
             .count();
         assert!(blue > 1000, "{blue} accent pixels");
+
+        // Small, as the assistant's chat shows it: the display alone. In
+        // this test, since being embedded is the whole program's.
+        app.calculator.show("12*(3+4)");
+        ui::set_embedded(true);
+        let (width, height) = ui::App::embedded_size(&app);
+        let pixels = render(
+            &app,
+            Size::new(width as f64, height as f64),
+            &mut Fonts::new(),
+            &mut State::default(),
+        );
+        ui::set_embedded(false);
+        if let Ok(dir) = std::env::var("UI_PNG_DIR") {
+            let file = std::fs::File::create(format!("{dir}/calculator-compact.png")).unwrap();
+            let mut encoder = png::Encoder::new(file, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&pixels)
+                .unwrap();
+        }
+        // No keypad, so none of the = key's accent colour.
+        let blue = pixels
+            .chunks(4)
+            .filter(|p| p[..3] == [0x3b, 0x82, 0xf6])
+            .count();
+        assert_eq!(blue, 0);
+        // But the result, in the text colour.
+        let text = pixels
+            .chunks(4)
+            .filter(|p| p[..3] == [TEXT.r, TEXT.g, TEXT.b])
+            .count();
+        assert!(text > 100, "{text} text pixels");
+    }
+
+    #[test]
+    fn problems_are_explained() {
+        assert_eq!(
+            explain(" 7/0 ", calc::Problem::DivisionByZero),
+            "\"7/0\" divides by zero"
+        );
+        assert!(explain("2^3", calc::Problem::Incomplete).contains("+ - * / ( ) and %"));
     }
 }

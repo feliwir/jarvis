@@ -444,3 +444,54 @@ fn the_window_is_drawn() {
     draw(&app, "new");
     fs::remove_dir_all(&root).unwrap();
 }
+
+/// Small, as the assistant's chat shows it: while reading, then the
+/// archive.
+#[test]
+fn the_compact_view_is_drawn() {
+    let root = scratch("compact");
+    let project = make_tree(&root);
+    for i in 0..12 {
+        fs::write(project.join(format!("photo-{i:02}.jpg")), vec![7; 1000 * i]).unwrap();
+    }
+    let archive = root.join("project.zip");
+    pack::pack(&[project], &archive, &idle()).unwrap();
+
+    let draw_small = |app: &Archives, name: &str| {
+        ui::set_embedded(true);
+        let (width, height) = app.embedded_size();
+        let pixels = render(
+            app,
+            Size::new(width as f64, height as f64),
+            &mut Fonts::new(),
+            &mut State::default(),
+        );
+        ui::set_embedded(false);
+        if let Ok(dir) = std::env::var("UI_PNG_DIR") {
+            let file = fs::File::create(format!("{dir}/archives-{name}.png")).unwrap();
+            let mut encoder = png::Encoder::new(file, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&pixels)
+                .unwrap();
+        }
+        pixels
+    };
+
+    let mut app = Archives::new();
+    app.open(&archive);
+    draw_small(&app, "compact-reading");
+    while app.busy() {
+        app.tick();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(app.listing.is_some());
+    let pixels = draw_small(&app, "compact");
+    // The archive's icon in violet, and folders in amber.
+    assert!(count(&pixels, [0x8b, 0x5c, 0xf6]) > 100);
+    assert!(count(&pixels, [0xfb, 0xbf, 0x24]) > 20);
+    fs::remove_dir_all(&root).unwrap();
+}

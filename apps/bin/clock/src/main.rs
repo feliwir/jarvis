@@ -7,6 +7,7 @@
 
 mod cli;
 mod face;
+mod report;
 mod timer;
 
 use std::time::{Duration, Instant};
@@ -52,11 +53,15 @@ struct Now {
 
 impl Now {
     fn read() -> Self {
-        // SAFETY: `time` with a null pointer only returns the time;
-        // `localtime_r` fills `tm`, plain data, and its zone name points
-        // to static storage of the C library.
+        Self::at(unix_time())
+    }
+
+    /// The local time at `seconds` since 1970 (UTC).
+    fn at(seconds: i64) -> Self {
+        let seconds = seconds as libc::time_t;
+        // SAFETY: `localtime_r` fills `tm`, plain data, and its zone name
+        // points to static storage of the C library.
         unsafe {
-            let seconds = libc::time(std::ptr::null_mut());
             let mut tm: libc::tm = std::mem::zeroed();
             libc::localtime_r(&seconds, &mut tm);
             let zone = if tm.tm_zone.is_null() {
@@ -108,6 +113,13 @@ impl Now {
             DAYS[self.weekday], self.day, MONTHS[self.month], self.year
         )
     }
+}
+
+/// Seconds since 1970 (UTC), now.
+fn unix_time() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() as i64)
 }
 
 #[derive(Default)]
@@ -173,6 +185,10 @@ impl App for Clock {
 
     fn size(&self) -> (u32, u32) {
         (380, 540)
+    }
+
+    fn embedded_size(&self) -> (u32, u32) {
+        (440, 180)
     }
 
     fn update(&mut self, message: Message) {
@@ -247,6 +263,9 @@ impl App for Clock {
     }
 
     fn view(&self) -> Element<Message> {
+        if ui::embedded() {
+            return self.compact();
+        }
         let tab = |text: &str, mode: Mode| {
             pressable(
                 text_line(text, TextStyle::sans(BODY).semibold(), TEXT)
@@ -301,6 +320,135 @@ impl Clock {
             typed_problem: None,
             shown: String::new(),
         }
+    }
+
+    /// Shown inside the assistant's chat: the timer or the stopwatch if
+    /// it was opened with one, else the time, small. Moved to the
+    /// desktop, the same timer goes on in the full view.
+    fn compact(&self) -> Element<Message> {
+        let big = |text: String, color| {
+            text_line(text, TextStyle::mono(DISPLAY * 1.4).semibold(), color).align_x(0.5)
+        };
+        let muted = |text: String| text_line(text, TextStyle::sans(BODY), TEXT_MUTED).align_x(0.5);
+        // Side by side, in the middle.
+        let centred = |buttons: Vec<Element<Message>>| {
+            let mut items = vec![spacer()];
+            items.extend(buttons);
+            items.push(spacer());
+            row(SPACE_3, items).el()
+        };
+        let items = match self.mode {
+            Mode::Timer => {
+                let timer = &self.timer;
+                let up = timer.running() && timer.up();
+                let length = timer::length_text(timer.length);
+                let (time, below) = if up {
+                    // Blinking, as in the window.
+                    let color = if self.now.second % 2 == 1 {
+                        TEXT_MUTED
+                    } else {
+                        AMBER[4]
+                    };
+                    (
+                        text_line(
+                            "Time's up",
+                            TextStyle::sans(DISPLAY * 1.2).semibold(),
+                            color,
+                        )
+                        .align_x(0.5),
+                        format!("{length} are over"),
+                    )
+                } else {
+                    let below = if timer.running() {
+                        let ends = Now::at(unix_time() + timer.left().as_secs() as i64);
+                        format!(
+                            "Timer of {length} · ends at {:02}:{:02}",
+                            ends.hour, ends.minute
+                        )
+                    } else if timer.set_going() {
+                        format!("Timer of {length} · paused")
+                    } else {
+                        format!("Timer of {length}")
+                    };
+                    (big(timer::timer_text(timer.left()), TEXT), below)
+                };
+                let buttons = centred(vec![
+                    button("Reset", timer.set_going().then_some(Message::Reset)).el(),
+                    button(
+                        if up {
+                            "Done"
+                        } else if timer.running() {
+                            "Pause"
+                        } else if timer.set_going() {
+                            "Resume"
+                        } else {
+                            "Start"
+                        },
+                        Some(Message::StartStop),
+                    )
+                    .kind(if timer.running() && !up {
+                        ButtonKind::Regular
+                    } else {
+                        ButtonKind::Primary
+                    })
+                    .el(),
+                ]);
+                vec![time, muted(below), buttons]
+            }
+            Mode::Stopwatch => {
+                let watch = &self.stopwatch;
+                let running = watch.started.is_some();
+                let laps = match watch.laps.len() {
+                    0 => "Stopwatch".to_string(),
+                    1 => "Stopwatch · 1 lap".to_string(),
+                    n => format!("Stopwatch · {n} laps"),
+                };
+                let buttons = centred(vec![
+                    if running {
+                        button("Lap", Some(Message::Lap)).el()
+                    } else {
+                        button(
+                            "Reset",
+                            (watch.elapsed() > Duration::ZERO).then_some(Message::Reset),
+                        )
+                        .el()
+                    },
+                    button(
+                        if running { "Stop" } else { "Start" },
+                        Some(Message::StartStop),
+                    )
+                    .kind(if running {
+                        ButtonKind::Danger
+                    } else {
+                        ButtonKind::Primary
+                    })
+                    .el(),
+                ]);
+                vec![
+                    big(stopwatch_text(watch.elapsed()), TEXT),
+                    muted(laps),
+                    buttons,
+                ]
+            }
+            Mode::Clock => {
+                let now = &self.now;
+                vec![
+                    big(
+                        format!("{:02}:{:02}:{:02}", now.hour, now.minute, now.second),
+                        TEXT,
+                    ),
+                    muted(format!("{} · {}", now.date(), now.zone)),
+                ]
+            }
+        };
+        let (_, height) = self.embedded_size();
+        column(SPACE_3, items)
+            .el()
+            .center()
+            .padding(SPACE_4)
+            .height(height as f64)
+            .background(SURFACE)
+            .el()
     }
 
     fn clock(&self) -> Element<Message> {
@@ -494,6 +642,9 @@ impl Clock {
 
 fn main() {
     let cli = cli::Cli::parse();
+    if cli.print {
+        std::process::exit(report::run(cli.timer));
+    }
     let mut app = Clock::new(Now::read());
     if cli.stopwatch {
         app.mode = Mode::Stopwatch;
@@ -521,6 +672,10 @@ fn main() {
 mod tests {
     use super::*;
 
+    /// Whether views are embedded is the whole program's: drawing tests
+    /// take turns.
+    static DRAWING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn stopwatch_times() {
         assert_eq!(stopwatch_text(Duration::from_millis(0)), "00:00.0");
@@ -533,6 +688,7 @@ mod tests {
 
     #[test]
     fn the_clock_is_drawn() {
+        let _turn = DRAWING.lock().unwrap_or_else(|e| e.into_inner());
         let mut app = Clock::new(Now {
             hour: 10,
             minute: 9,
@@ -620,5 +776,83 @@ mod tests {
             .filter(|p| p[..3] == [0x3b, 0x82, 0xf6])
             .count();
         assert!(accent > 500, "{accent} accent pixels");
+    }
+
+    /// Small, as the assistant's chat shows it: the time, a running
+    /// timer, one that is up, and the stopwatch.
+    #[test]
+    fn the_compact_views_are_drawn() {
+        let _turn = DRAWING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = Clock::new(Now {
+            hour: 17,
+            minute: 5,
+            second: 30,
+            weekday: 5,
+            day: 4,
+            month: 11,
+            year: 2026,
+            zone: "CET".into(),
+        });
+        let (width, height) = app.embedded_size();
+        let mut fonts = Fonts::new();
+        let mut state = State::default();
+        let mut draw = |app: &Clock, name: &str| {
+            ui::set_embedded(true);
+            let pixels = render(
+                app,
+                Size::new(width as f64, height as f64),
+                &mut fonts,
+                &mut state,
+            );
+            ui::set_embedded(false);
+            if let Ok(dir) = std::env::var("UI_PNG_DIR") {
+                let file = std::fs::File::create(format!("{dir}/clock-{name}.png")).unwrap();
+                let mut encoder = png::Encoder::new(file, width, height);
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.set_depth(png::BitDepth::Eight);
+                encoder
+                    .write_header()
+                    .unwrap()
+                    .write_image_data(&pixels)
+                    .unwrap();
+            }
+            pixels
+        };
+        let count = |pixels: &[u8], [r, g, b]: [u8; 3]| {
+            pixels.chunks(4).filter(|p| p[..3] == [r, g, b]).count()
+        };
+        draw(&app, "compact-clock");
+
+        // `clock --timer=5m`, as the chat starts it: the Pause button is
+        // there, Reset in the accent's absence.
+        app.mode = Mode::Timer;
+        app.timer = Timer::started(Duration::from_secs(5 * 60));
+        let pixels = draw(&app, "compact-timer");
+        let paused = draw(
+            &Clock {
+                mode: Mode::Timer,
+                timer: {
+                    let mut timer = Timer::started(Duration::from_secs(25 * 60));
+                    timer.start_pause();
+                    timer
+                },
+                ..Clock::new(app.now.clone())
+            },
+            "compact-paused",
+        );
+        // Paused, Resume is the main action: filled with the accent.
+        assert!(count(&paused, [0x3b, 0x82, 0xf6]) > count(&pixels, [0x3b, 0x82, 0xf6]) + 500);
+
+        // Run out: in amber, on even seconds.
+        app.now.second = 30;
+        app.timer.ends = Some(Instant::now());
+        let pixels = draw(&app, "compact-up");
+        let amber = AMBER[4];
+        assert!(count(&pixels, [amber.r, amber.g, amber.b]) > 100);
+
+        app.mode = Mode::Stopwatch;
+        app.stopwatch.before = Duration::from_millis(83_456);
+        app.stopwatch.laps = vec![Duration::from_secs(40)];
+        draw(&app, "compact-stopwatch");
     }
 }

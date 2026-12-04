@@ -708,6 +708,31 @@ description = "Home"
         );
     }
 
+    /// Every recipe's `[app]` is a description this library accepts: a
+    /// mistake there would otherwise only show when the program is
+    /// looked for.
+    #[test]
+    fn every_recipe_describes_its_program() {
+        let recipes = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../recipes");
+        let mut described = 0;
+        for entry in std::fs::read_dir(&recipes).unwrap().flatten() {
+            let Ok(text) = std::fs::read_to_string(entry.path().join("recipe.toml")) else {
+                continue;
+            };
+            let recipe: toml::Table = toml::from_str(&text).unwrap();
+            let Some(app) = recipe.get("app") else {
+                continue;
+            };
+            let id = entry.file_name().to_string_lossy().into_owned();
+            let text = toml::to_string(app).unwrap();
+            if let Err(why) = App::parse(&id, &text) {
+                panic!("recipes/{id}: {why}");
+            }
+            described += 1;
+        }
+        assert!(described > 5, "found the recipes");
+    }
+
     #[test]
     fn any_program_has_tools() {
         let text = r#"

@@ -8,7 +8,8 @@ use clap::Parser;
 /// --pack, packs the files
 /// and folders PATH into the new archive ARCHIVE, whose name says its
 /// kind (.zip, .7z, .tar, .tar.gz, .tar.bz2, .tar.xz or .tar.zst). The
-/// window shows the work and then the archive.
+/// window shows the work and then the archive. With --list, prints
+/// what ARCHIVE holds instead, without a window.
 ///
 /// In the window: a click opens a folder or marks a file, Backspace goes
 /// up a folder, Escape stops the work under way.
@@ -27,6 +28,10 @@ pub struct Cli {
     /// Pack PATH into the new archive ARCHIVE.
     #[arg(long, value_name = "ARCHIVE")]
     pub pack: Option<String>,
+    /// Print what the archive holds as text instead of opening a window:
+    /// a summary, then its entries with their sizes. Nothing is written.
+    #[arg(long, conflicts_with_all = ["extract", "extract_to", "pack"])]
+    pub list: bool,
 }
 
 #[cfg(test)]
@@ -49,5 +54,9 @@ mod tests {
         let cli = Cli::try_parse_from(["archives", "--pack=/b.tar.xz", "--", "/b"]).unwrap();
         assert_eq!(cli.pack.as_deref(), Some("/b.tar.xz"));
         assert_eq!(cli.paths, ["/b"]);
+        // The tool's.
+        let cli = Cli::try_parse_from(["archives", "--list", "--", "/a.7z"]).unwrap();
+        assert!(cli.list);
+        assert_eq!(cli.paths, ["/a.7z"]);
     }
 }

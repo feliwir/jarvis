@@ -26,3 +26,14 @@ window = true
 description = "Show the running programs whose names contain some text, to end one"
 args = ["--filter={name}"]
 parameters = { name = "Part of the program's name, like vkcube or terminal" }
+# Without a name, all of them (the chat's card for the tool below).
+optional = ["name"]
+
+# What the assistant can ask it, without a window (see the appinfo library).
+[app.tools.running]
+description = "The programs running on this computer right now, with their process ids and users, and the machine's uptime and free memory. Use it to answer which programs run or whether one runs. It never ends a program: to end one, the person does it in the Processes window shown with the answer."
+args = ["--list", "--filter={name}"]
+parameters = { name = "Part of the program's name, like vkcube or terminal; leave it out for all of them" }
+optional = ["name"]
+# The chat shows the program itself with the answer, opened this way.
+show = "find"
