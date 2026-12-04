@@ -123,7 +123,10 @@ shell prompt. There is no AI code yet.
   but change nothing, and is stopped after 30 seconds); `skill-manuals`
   searches and reads the manual pages, rendered by mandoc as Markdown. Nothing lists the programs: each describes itself in
   the `[app]` section of its recipe, installed as `/share/apps/<name>.toml`,
-  and the desktop opens only described programs that open a window. The daemon itself offers a summary of the audit stream it
+  and the desktop opens only described programs that open a window or run
+  in a terminal: when the assistant asks, or from the desktop's menu (the
+  button in the top bar, or the Super key), which finds programs by name,
+  keyword and description as you type. The daemon itself offers a summary of the audit stream it
   follows. Conversations stay in memory; nothing is stored, and nothing
   leaves the machine.
 - **Graphics are optional.** The display server is an ordinary userspace
@@ -369,7 +372,7 @@ sudo apt install qemu-system-x86 ovmf
 | `cargo run-x86` | Boots them in QEMU and runs the boot checks; from a terminal, then a login prompt (root has no password until set with `passwd`; Ctrl-D at the prompt powers off) |
 | `cargo run-x86 -- checks` | Only the checks; exits 0 if every one passes |
 | `cargo run-x86 -- shell` | Brings the system up and opens the shell, without the checks (`-- checks shell` runs them first) |
-| `cargo run-x86 -- desktop` | Brings the system up with the graphical desktop in a QEMU window: the assistant in a window (ask it to open a terminal); the terminal's login once it ends (`desktop-debug` adds its logs) |
+| `cargo run-x86 -- desktop` | Brings the system up with the graphical desktop in a QEMU window: the assistant in a window (ask it to open a terminal, or pick a program from the menu: the top bar's button or the Super key); the terminal's login once it ends (`desktop-debug` adds its logs) |
 | `cd fuzz && cargo +nightly fuzz run cspace` | Fuzzes the capability store against a model; `elf` fuzzes the program loader's parser. Needs `cargo install cargo-fuzz` and a nightly toolchain |
 | `MIRIFLAGS=-Zmiri-ignore-leaks cargo +nightly miri test -p jarvis-kcore --lib` | Runs the tests of the kernel's portable logic under Miri, which checks their unsafe code. Needs `rustup +nightly component add miri` |
 | `cargo kani -p jarvis-abi -p jarvis-kcore` | Checks the proofs: the packing of system-call arguments, the frame allocator, the kernel heap and the audit ring. Needs `cargo install --locked kani-verifier && cargo kani setup` |
@@ -485,7 +488,9 @@ capabilities it needs, and verifies the outcome:
   host's GPU fill a buffer through Vulkan, and `vulkan-rust` finds it;
   in every mode `vulkaninfo` finds the mock Vulkan driver through the
   loader, and with the host's GPU the desktop runs `vkcube`, whose window
-  (drawn with Vulkan, shown through `wl_shm`) must be on the screen. `hello` checks poll and epoll, memory files and
+  (drawn with Vulkan, shown through `wl_shm`) must be on the screen. The
+  desktop's menu is typed into (`DESKTOP_MENU`): "calculator" and Enter
+  must open the calculator's window. `hello` checks poll and epoll, memory files and
   Unix sockets with a descriptor passed between two processes.
 - **Network.** The network server gets an address from QEMU by DHCP.
   **hello** connects over TCP to an echo service QEMU provides from the
