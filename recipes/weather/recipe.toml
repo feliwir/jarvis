@@ -1,0 +1,28 @@
+[package]
+version = "0.0.1"
+description = "The weather in a window, from Open-Meteo"
+
+[source]
+# Jarvis's own: built from this repository.
+path = "apps/bin/weather"
+
+[build]
+template = "cargo"
+
+[build.cargo]
+package = "weather"
+
+# How it is found and opened (see the appinfo library): installed as
+# /share/apps/weather.toml.
+[app]
+name = "Weather"
+description = "The weather now, by the hour and for the coming week, for a place you choose (from Open-Meteo, over the network)"
+keywords = ["weather", "forecast", "temperature", "rain", "wind", "sun", "snow", "climate"]
+exec = "weather"
+window = true
+
+# What the assistant can open it showing (see the appinfo library).
+[app.actions.place]
+description = "Show the weather for a place"
+args = ["--place={place}"]
+parameters = { place = "The town or city, like Berlin or Paris, Texas" }
