@@ -1,0 +1,129 @@
+//! Benchmarks the tensor library against candle.
+//!
+//! `tensor-bench ops [MODEL.gguf]` times the matrix products a model's
+//! layers make, with real weights from a GGUF file: one token at a time
+//! (a matrix times a vector, as when writing) and a batch of 128 (as when
+//! reading a prompt). For each, the tensor library at every SIMD level the
+//! processor has, and candle, at the same number of threads.
+//!
+//! Runs on the Linux host (`cargo run --target x86_64-unknown-linux-gnu
+//! --release -p tensor-bench`) and on Jarvis.
+
+use std::time::{Duration, Instant};
+
+use candle_core::quantized::{QMatMul, gguf_file};
+use candle_core::{Device, Module, Tensor};
+use tensor::cpu::{Cpu, Level};
+use tensor::source::WeightSource;
+use tensor::source::gguf::Gguf;
+use tensor::{Backend, Graph, Shape};
+
+const DEFAULT_MODEL: &str = "disk/models/qwen2.5-1.5b-instruct-q4_k_m.gguf";
+/// The weights timed: one of each format and shape a layer has.
+const WEIGHTS: [&str; 3] = [
+    "blk.0.ffn_gate.weight",
+    "blk.0.ffn_down.weight",
+    "blk.0.attn_q.weight",
+];
+
+/// Runs `f` until about half a second has passed; the median time of one
+/// run.
+fn time(mut f: impl FnMut()) -> Duration {
+    f();
+    let mut times = Vec::new();
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(500) || times.len() < 5 {
+        let at = Instant::now();
+        f();
+        times.push(at.elapsed());
+    }
+    times.sort();
+    times[times.len() / 2]
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("ops") | None => ops(args.get(1).map_or(DEFAULT_MODEL, String::as_str)),
+        Some(other) => {
+            eprintln!("tensor-bench: unknown benchmark {other}; try `ops [MODEL.gguf]`");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn ops(model: &str) {
+    let mut source = Gguf::open(model).unwrap_or_else(|e| panic!("{model}: {e}"));
+    let mut file = std::fs::File::open(model).expect("the model");
+    let content = gguf_file::Content::read(&mut file).expect("candle reads the model");
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(16);
+    println!("model: {model}; detected level: {:?}", Level::detect());
+    println!(
+        "{:<24} {:>6} {:>12} {:>6} {:>8} {:>12} {:>12}",
+        "weight", "format", "shape", "batch", "threads", "who", "time"
+    );
+    for name in WEIGHTS {
+        let info = source
+            .tensor(name)
+            .unwrap_or_else(|| panic!("{name}"))
+            .clone();
+        let bytes = source.read(name).expect("weight bytes");
+        let theirs = QMatMul::from_qtensor(
+            content
+                .tensor(&mut file, name, &Device::Cpu)
+                .expect("candle's weight"),
+        )
+        .expect("candle's matmul");
+        for batch in [1, 128] {
+            let x: Vec<f32> = (0..batch * info.cols)
+                .map(|i| ((i * 7) % 23) as f32 / 23.0 - 0.5)
+                .collect();
+            // candle runs on a pool of its own, sized once for the
+            // process (CANDLE_NUM_THREADS, else the physical cores).
+            let xs = Tensor::from_slice(&x, (batch, info.cols), &Device::Cpu).expect("input");
+            let elapsed = time(|| {
+                std::hint::black_box(theirs.forward(&xs).expect("candle's product"));
+            });
+            println!(
+                "{:<24} {:>6} {:>12} {:>6} {:>8} {:>12} {:>9.1} µs",
+                name,
+                format!("{:?}", info.dtype),
+                format!("{}x{}", info.rows, info.cols),
+                batch,
+                candle_core::utils::get_num_threads(),
+                "candle",
+                elapsed.as_secs_f64() * 1e6
+            );
+            for count in [1, 8, threads] {
+                let row = |who: String, elapsed: Duration| {
+                    println!(
+                        "{:<24} {:>6} {:>12} {:>6} {:>8} {:>12} {:>9.1} µs",
+                        name,
+                        format!("{:?}", info.dtype),
+                        format!("{}x{}", info.rows, info.cols),
+                        batch,
+                        count,
+                        who,
+                        elapsed.as_secs_f64() * 1e6
+                    );
+                };
+                for level in Level::ALL.into_iter().filter(|&l| l <= Level::detect()) {
+                    let cpu = Cpu::with(level, count);
+                    let weight = cpu.upload(info.dtype, info.rows, info.cols, &bytes);
+                    let mut graph = Graph::new();
+                    let input = graph.input(Shape([1, batch, info.cols]));
+                    let y = graph.matmul(input, &weight);
+                    graph.output(y);
+                    row(
+                        format!("{level:?}"),
+                        time(|| {
+                            std::hint::black_box(cpu.run(&graph, &[&x]));
+                        }),
+                    );
+                }
+            }
+        }
+    }
+}

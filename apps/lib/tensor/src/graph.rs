@@ -1,0 +1,305 @@
+//! Building a computation.
+//!
+//! Values are f32 tensors of up to three dimensions, `[batch, rows,
+//! cols]`, stored row after row. Weights stay in their own format (see
+//! [`DType`](crate::DType)) and are only ever multiplied with, or looked
+//! up by row. Shapes are checked as the graph is built, so a backend runs
+//! only graphs that make sense.
+
+use crate::{Backend, CacheInfo, WeightInfo};
+
+/// `[batch, rows, cols]`. A matrix has batch 1, a vector also rows 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shape(pub [usize; 3]);
+
+impl Shape {
+    pub fn batch(self) -> usize {
+        self.0[0]
+    }
+
+    pub fn rows(self) -> usize {
+        self.0[1]
+    }
+
+    pub fn cols(self) -> usize {
+        self.0[2]
+    }
+
+    pub fn elems(self) -> usize {
+        self.0.iter().product()
+    }
+}
+
+/// A value in a graph: the result of one of its operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Var(pub usize);
+
+/// What a value is computed from.
+pub enum Op<'a, B: Backend + ?Sized> {
+    /// Given to [`Backend::run`].
+    Input,
+    /// `x` times the transpose of `weight`: `[1, m, k] × [n, k]ᵀ →
+    /// [1, m, n]`, the product every linear layer makes.
+    MatMul {
+        x: Var,
+        weight: &'a B::Weight,
+    },
+    /// The rows of `table` that `ids` name (whole numbers, as f32):
+    /// `[1, 1, n] → [1, n, cols]`.
+    GetRows {
+        table: &'a B::Weight,
+        ids: Var,
+    },
+    /// Element by element. `b` repeats over `a`'s rows if it has one row,
+    /// and over its batch if it has batch 1.
+    Add(Var, Var),
+    Mul(Var, Var),
+    /// Times a constant.
+    Scale(Var, f32),
+    /// Each row divided by its root mean square (plus `eps` under the
+    /// root).
+    RmsNorm {
+        x: Var,
+        eps: f32,
+    },
+    /// Each row less its mean, divided by its standard deviation.
+    LayerNorm {
+        x: Var,
+        eps: f32,
+    },
+    Silu(Var),
+    Gelu(Var),
+    /// Rotary position embedding of `x`, `[heads, rows, dim]`, row `r`
+    /// being at position `position + r`. Pairs of elements `(i, i + dim /
+    /// 2)` rotate with `neox`, as Qwen2 and GPT-NeoX do; else neighbours
+    /// `(2i, 2i + 1)`, as LLaMA's original weights do.
+    Rope {
+        x: Var,
+        position: usize,
+        theta: f32,
+        neox: bool,
+    },
+    /// Softmax of each row. With `causal`, column `c` of row `r` is left
+    /// out (weighted 0) unless `c <= r + causal_offset`.
+    Softmax {
+        x: Var,
+        causal: bool,
+        causal_offset: usize,
+    },
+    /// Batched products: `a [b, m, k] × bt [g, n, k]ᵀ → [b, m, n]`, with
+    /// `b` a multiple of `g`: batch `i` of `a` takes batch `i / (b / g)`
+    /// of `bt` (grouped attention: several query heads share a key head).
+    /// With `transposed_b` false, `bt` is `[g, k, n]` instead.
+    BatchMatMul {
+        a: Var,
+        bt: Var,
+        transposed_b: bool,
+    },
+    /// The same elements as another shape with as many elements.
+    Reshape(Var, Shape),
+    /// Batch and rows swapped: `[b, r, c] → [r, b, c]`.
+    SwapBatchRows(Var),
+    /// The first `rows` rows of each batch of `cache`.
+    ReadCache {
+        cache: &'a B::Cache,
+        rows: usize,
+    },
+    /// Writes `x`, `[b, r, c]`, into rows `row..row + r` of each batch of
+    /// `cache`, before anything later in the graph reads it. Its value is
+    /// `x`.
+    WriteCache {
+        cache: &'a B::Cache,
+        x: Var,
+        row: usize,
+    },
+}
+
+/// A node: an operation and the shape of its value.
+pub struct Node<'a, B: Backend + ?Sized> {
+    pub op: Op<'a, B>,
+    pub shape: Shape,
+}
+
+/// A computation, built operation by operation.
+pub struct Graph<'a, B: Backend + ?Sized> {
+    pub nodes: Vec<Node<'a, B>>,
+    /// The input nodes, in the order [`Backend::run`] takes their values.
+    pub inputs: Vec<Var>,
+    /// The values [`Backend::run`] returns, in order.
+    pub outputs: Vec<Var>,
+}
+
+impl<'a, B: Backend + ?Sized> Default for Graph<'a, B> {
+    fn default() -> Self {
+        Self {
+            nodes: Vec::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+        }
+    }
+}
+
+impl<'a, B: Backend + ?Sized> Graph<'a, B>
+where
+    B::Weight: WeightInfo,
+    B::Cache: CacheInfo,
+{
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn shape(&self, var: Var) -> Shape {
+        self.nodes[var.0].shape
+    }
+
+    fn push(&mut self, op: Op<'a, B>, shape: Shape) -> Var {
+        self.nodes.push(Node { op, shape });
+        Var(self.nodes.len() - 1)
+    }
+
+    /// A value given when the graph runs.
+    pub fn input(&mut self, shape: Shape) -> Var {
+        let var = self.push(Op::Input, shape);
+        self.inputs.push(var);
+        var
+    }
+
+    /// Makes `var` one of the values [`Backend::run`] returns.
+    pub fn output(&mut self, var: Var) {
+        self.outputs.push(var);
+    }
+
+    pub fn matmul(&mut self, x: Var, weight: &'a B::Weight) -> Var {
+        let shape = self.shape(x);
+        let (n, k) = weight.dims();
+        assert!(
+            shape.batch() == 1 && shape.cols() == k,
+            "matmul: {shape:?} × [{n}, {k}]ᵀ"
+        );
+        self.push(Op::MatMul { x, weight }, Shape([1, shape.rows(), n]))
+    }
+
+    pub fn get_rows(&mut self, table: &'a B::Weight, ids: Var) -> Var {
+        let count = self.shape(ids).elems();
+        let (_, cols) = table.dims();
+        self.push(Op::GetRows { table, ids }, Shape([1, count, cols]))
+    }
+
+    fn broadcast(&self, a: Var, b: Var, what: &str) -> Shape {
+        let (sa, sb) = (self.shape(a), self.shape(b));
+        let fits = sa.cols() == sb.cols()
+            && (sb.rows() == sa.rows() || sb.rows() == 1)
+            && (sb.batch() == sa.batch() || sb.batch() == 1);
+        assert!(fits, "{what}: {sa:?} with {sb:?}");
+        sa
+    }
+
+    pub fn add(&mut self, a: Var, b: Var) -> Var {
+        let shape = self.broadcast(a, b, "add");
+        self.push(Op::Add(a, b), shape)
+    }
+
+    pub fn mul(&mut self, a: Var, b: Var) -> Var {
+        let shape = self.broadcast(a, b, "mul");
+        self.push(Op::Mul(a, b), shape)
+    }
+
+    pub fn scale(&mut self, x: Var, factor: f32) -> Var {
+        let shape = self.shape(x);
+        self.push(Op::Scale(x, factor), shape)
+    }
+
+    pub fn rms_norm(&mut self, x: Var, eps: f32) -> Var {
+        let shape = self.shape(x);
+        self.push(Op::RmsNorm { x, eps }, shape)
+    }
+
+    pub fn layer_norm(&mut self, x: Var, eps: f32) -> Var {
+        let shape = self.shape(x);
+        self.push(Op::LayerNorm { x, eps }, shape)
+    }
+
+    pub fn silu(&mut self, x: Var) -> Var {
+        let shape = self.shape(x);
+        self.push(Op::Silu(x), shape)
+    }
+
+    pub fn gelu(&mut self, x: Var) -> Var {
+        let shape = self.shape(x);
+        self.push(Op::Gelu(x), shape)
+    }
+
+    pub fn rope(&mut self, x: Var, position: usize, theta: f32, neox: bool) -> Var {
+        let shape = self.shape(x);
+        assert!(shape.cols().is_multiple_of(2), "rope: odd width {shape:?}");
+        self.push(
+            Op::Rope {
+                x,
+                position,
+                theta,
+                neox,
+            },
+            shape,
+        )
+    }
+
+    pub fn softmax(&mut self, x: Var, causal: Option<usize>) -> Var {
+        let shape = self.shape(x);
+        self.push(
+            Op::Softmax {
+                x,
+                causal: causal.is_some(),
+                causal_offset: causal.unwrap_or(0),
+            },
+            shape,
+        )
+    }
+
+    pub fn batch_matmul(&mut self, a: Var, bt: Var, transposed_b: bool) -> Var {
+        let (sa, sb) = (self.shape(a), self.shape(bt));
+        let (n, k) = if transposed_b {
+            (sb.rows(), sb.cols())
+        } else {
+            (sb.cols(), sb.rows())
+        };
+        assert!(
+            sa.cols() == k && sb.batch() > 0 && sa.batch().is_multiple_of(sb.batch()),
+            "batch_matmul: {sa:?} × {sb:?} (transposed: {transposed_b})"
+        );
+        self.push(
+            Op::BatchMatMul {
+                a,
+                bt,
+                transposed_b,
+            },
+            Shape([sa.batch(), sa.rows(), n]),
+        )
+    }
+
+    pub fn reshape(&mut self, x: Var, shape: Shape) -> Var {
+        assert_eq!(self.shape(x).elems(), shape.elems(), "reshape");
+        self.push(Op::Reshape(x, shape), shape)
+    }
+
+    pub fn swap_batch_rows(&mut self, x: Var) -> Var {
+        let [b, r, c] = self.shape(x).0;
+        self.push(Op::SwapBatchRows(x), Shape([r, b, c]))
+    }
+
+    pub fn read_cache(&mut self, cache: &'a B::Cache, rows: usize) -> Var {
+        let [b, capacity, c] = cache.shape().0;
+        assert!(rows <= capacity, "read_cache: {rows} of {capacity} rows");
+        self.push(Op::ReadCache { cache, rows }, Shape([b, rows, c]))
+    }
+
+    pub fn write_cache(&mut self, cache: &'a B::Cache, x: Var, row: usize) -> Var {
+        let shape = self.shape(x);
+        let [b, capacity, c] = cache.shape().0;
+        assert!(
+            shape.batch() == b && shape.cols() == c && row + shape.rows() <= capacity,
+            "write_cache: {shape:?} at row {row} of {:?}",
+            cache.shape()
+        );
+        self.push(Op::WriteCache { cache, x, row }, shape)
+    }
+}

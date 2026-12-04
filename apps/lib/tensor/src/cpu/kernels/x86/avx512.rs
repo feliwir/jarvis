@@ -1,0 +1,182 @@
+//! AVX-512 kernels: 512-bit f32 products, and VNNI's dot products
+//! (`vpdpwssd`) for the quantized formats.
+
+use core::arch::x86_64::*;
+
+use crate::cpu::pack::{
+    Q4K_MINS, Q4K_SCALES, Q4K_TILE, Q4K_VALUES, Q8_0_SUMS, Q8_0_TILE, Q8_0_VALUES,
+};
+
+use super::avx2::{q4k_kernel, q6k_kernel};
+use super::{
+    broadcast_i16, f16_at, f32_at, hsum_ps, i16_at, in_pairs, q4k_scales, q6k_factors, q6k_values,
+};
+
+/// # Safety
+/// See [`super`].
+#[target_feature(enable = "avx512f,avx2,fma,f16c")]
+pub(crate) unsafe fn dot_f32_avx512(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    let mut acc = [_mm512_setzero_ps(); 2];
+    let mut i = 0;
+    // SAFETY: every load is within `n` elements of both slices.
+    unsafe {
+        while i + 32 <= n {
+            for (lane, acc) in acc.iter_mut().enumerate() {
+                let at = i + 16 * lane;
+                *acc = _mm512_fmadd_ps(
+                    _mm512_loadu_ps(a.as_ptr().add(at)),
+                    _mm512_loadu_ps(b.as_ptr().add(at)),
+                    *acc,
+                );
+            }
+            i += 32;
+        }
+    }
+    let mut total = _mm512_reduce_add_ps(_mm512_add_ps(acc[0], acc[1]));
+    if i < n {
+        // SAFETY: AVX2 and FMA are part of this function's features.
+        total += unsafe { super::avx2::dot_f32_avx2(&a[i..n], &b[i..n]) };
+    }
+    total
+}
+
+q4k_kernel!(
+    q4k,
+    "avx512vnni,avx512vl,avx512bw,avx512f,avx2,fma,f16c",
+    _mm256_dpwssd_epi32
+);
+q6k_kernel!(
+    q6k,
+    "avx512vnni,avx512vl,avx512bw,avx512f,avx2,fma,f16c",
+    _mm256_dpwssd_epi32
+);
+
+super::by_rows!(
+    q4k_vnni = q4k,
+    "avx512vnni,avx512vl,avx512bw,avx512f,avx2,fma,f16c"
+);
+super::by_rows!(
+    q6k_vnni = q6k,
+    "avx512vnni,avx512vl,avx512bw,avx512f,avx2,fma,f16c"
+);
+
+/// The 4 bytes at `at` of `bytes`, in every 32-bit lane.
+#[target_feature(enable = "avx512f")]
+fn broadcast4(bytes: &[u8], at: usize) -> __m512i {
+    _mm512_set1_epi32(i32::from_le_bytes(
+        bytes[at..at + 4].try_into().expect("4 bytes"),
+    ))
+}
+
+/// A strip of Q4_K tiles against rows of Q8_K activations: 16 rows' sums
+/// of 4 products per `vpdpbusd`, two sub-blocks at a time, their low and
+/// high nibbles in sums of their own so that four chains run at once.
+#[target_feature(enable = "avx512vnni,avx512vl,avx512bw,avx512f,avx2,fma,f16c")]
+fn q4k_tiles<const N: usize>(strip: &[u8], a: [&[u8]; N]) -> [[f32; 16]; N] {
+    let blocks = strip.len() / Q4K_TILE;
+    assert!(a.iter().all(|a| a.len() == 292 * blocks));
+    let low = _mm512_set1_epi8(0x0f);
+    let mut acc = [_mm512_setzero_ps(); N];
+    let mut mins = [_mm512_setzero_ps(); N];
+    for (b, tile) in strip.as_chunks::<Q4K_TILE>().0.iter().enumerate() {
+        for pair in 0..4 {
+            let mut sums = [[_mm512_setzero_si512(); N]; 4];
+            for step in 0..4 {
+                for half in 0..2 {
+                    let g = 4 * (2 * pair + half) + step;
+                    // SAFETY: 64 bytes per group of 8 values in the tile.
+                    let packed = unsafe {
+                        _mm512_loadu_si512(tile.as_ptr().add(Q4K_VALUES + 64 * g).cast())
+                    };
+                    let lo = _mm512_and_si512(packed, low);
+                    let hi = _mm512_and_si512(_mm512_srli_epi16(packed, 4), low);
+                    for (r, a) in a.iter().enumerate() {
+                        let at = 292 * b + 4 + 8 * g;
+                        sums[2 * half][r] =
+                            _mm512_dpbusd_epi32(sums[2 * half][r], lo, broadcast4(a, at));
+                        sums[2 * half + 1][r] =
+                            _mm512_dpbusd_epi32(sums[2 * half + 1][r], hi, broadcast4(a, at + 4));
+                    }
+                }
+            }
+            for half in 0..2 {
+                let sub = 2 * pair + half;
+                // SAFETY: 16 f32 scales and minimums per sub-block.
+                let (scale, min) = unsafe {
+                    (
+                        _mm512_loadu_ps(tile.as_ptr().add(Q4K_SCALES + 64 * sub).cast()),
+                        _mm512_loadu_ps(tile.as_ptr().add(Q4K_MINS + 64 * sub).cast()),
+                    )
+                };
+                for (r, a) in a.iter().enumerate() {
+                    let dy = f32_at(a, 292 * b);
+                    let bsum =
+                        i16_at(a, 292 * b + 260 + 4 * sub) + i16_at(a, 292 * b + 262 + 4 * sub);
+                    let total = _mm512_cvtepi32_ps(_mm512_add_epi32(
+                        sums[2 * half][r],
+                        sums[2 * half + 1][r],
+                    ));
+                    acc[r] =
+                        _mm512_fmadd_ps(total, _mm512_mul_ps(scale, _mm512_set1_ps(dy)), acc[r]);
+                    mins[r] = _mm512_fmadd_ps(min, _mm512_set1_ps(dy * bsum as f32), mins[r]);
+                }
+            }
+        }
+    }
+    core::array::from_fn(|r| {
+        let mut out = [0f32; 16];
+        // SAFETY: 16 f32s.
+        unsafe { _mm512_storeu_ps(out.as_mut_ptr(), _mm512_sub_ps(acc[r], mins[r])) };
+        out
+    })
+}
+
+/// A strip of Q8_0 tiles against rows of Q8_0 activations. `vpdpbusd`
+/// takes unsigned × signed, so the activations go in plus 128 (their sign
+/// bit flipped), and 128 times each row's sum of values comes off.
+#[target_feature(enable = "avx512vnni,avx512vl,avx512bw,avx512f,avx2,fma,f16c")]
+fn q8_0_tiles<const N: usize>(strip: &[u8], a: [&[u8]; N]) -> [[f32; 16]; N] {
+    let blocks = strip.len() / Q8_0_TILE;
+    assert!(a.iter().all(|a| a.len() == 34 * blocks));
+    let flip = _mm512_set1_epi8(i8::MIN);
+    let mut acc = [_mm512_setzero_ps(); N];
+    for (b, tile) in strip.as_chunks::<Q8_0_TILE>().0.iter().enumerate() {
+        let mut sums = [[_mm512_setzero_si512(); N]; 2];
+        for g in 0..8 {
+            // SAFETY: 64 bytes per group of 4 values in the tile.
+            let w = unsafe { _mm512_loadu_si512(tile.as_ptr().add(Q8_0_VALUES + 64 * g).cast()) };
+            for (r, a) in a.iter().enumerate() {
+                let x = _mm512_xor_si512(broadcast4(a, 34 * b + 2 + 4 * g), flip);
+                sums[g % 2][r] = _mm512_dpbusd_epi32(sums[g % 2][r], x, w);
+            }
+        }
+        // SAFETY: 16 f32 scales, then 16 i32 sums.
+        let (dw, offset) = unsafe {
+            (
+                _mm512_loadu_ps(tile.as_ptr().cast()),
+                _mm512_slli_epi32(_mm512_loadu_si512(tile.as_ptr().add(Q8_0_SUMS).cast()), 7),
+            )
+        };
+        for (r, a) in a.iter().enumerate() {
+            let total = _mm512_sub_epi32(_mm512_add_epi32(sums[0][r], sums[1][r]), offset);
+            let d = _mm512_mul_ps(dw, _mm512_set1_ps(f16_at(a, 34 * b)));
+            acc[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(total), d, acc[r]);
+        }
+    }
+    core::array::from_fn(|r| {
+        let mut out = [0f32; 16];
+        // SAFETY: 16 f32s.
+        unsafe { _mm512_storeu_ps(out.as_mut_ptr(), acc[r]) };
+        out
+    })
+}
+
+super::by_tiles!(
+    q4k_tiles_vnni = q4k_tiles,
+    "avx512vnni,avx512vl,avx512bw,avx512f,avx2,fma,f16c"
+);
+super::by_tiles!(
+    q8_0_tiles_vnni = q8_0_tiles,
+    "avx512vnni,avx512vl,avx512bw,avx512f,avx2,fma,f16c"
+);

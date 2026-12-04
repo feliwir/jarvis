@@ -6,7 +6,7 @@
 # (tools/build-relibc.sh).
 [workspace]
 resolver = "3"
-members = ["lib/appinfo", "lib/gfx", "lib/llm", "lib/native", "lib/ui", "bin/accounts", "bin/assistant", "bin/bench", "bin/calculator", "bin/clock", "bin/desktop", "bin/dynamic-rust", "bin/files", "bin/gfx-check", "bin/hello", "bin/infer", "bin/jarvis", "bin/jarvisd", "bin/jsh", "bin/skills", "bin/terminal", "bin/vulkan-rust", "bin/wgpu-check"]
+members = ["lib/appinfo", "lib/gfx", "lib/llm", "lib/native", "lib/tensor", "lib/ui", "bin/accounts", "bin/assistant", "bin/bench", "bin/calculator", "bin/clock", "bin/desktop", "bin/dynamic-rust", "bin/files", "bin/gfx-check", "bin/hello", "bin/infer", "bin/jarvis", "bin/jarvisd", "bin/jsh", "bin/skills", "bin/tensor-bench", "bin/terminal", "bin/vulkan-rust", "bin/wgpu-check"]
 
 [workspace.package]
 version = "0.0.1"
@@ -33,6 +33,12 @@ overflow-checks = false
 
 # The model's forward pass is ours.
 [profile.dev.package.llm]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+# So are the inference library's kernels.
+[profile.dev.package.tensor]
 opt-level = 3
 debug-assertions = false
 overflow-checks = false

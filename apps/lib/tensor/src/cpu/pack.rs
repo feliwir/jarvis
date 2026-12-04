@@ -1,0 +1,165 @@
+//! Weights repacked for the SIMD kernels.
+//!
+//! GGUF stores a weight row by row, so a kernel that multiplies one row
+//! by the activations ends each row with a horizontal sum and decodes
+//! each block's scales on its own. Here [`TILE_ROWS`] rows are interleaved
+//! instead: per block of the format, first the 16 rows' scales (decoded
+//! to f32), then the values in groups of 4 per row, so that one 64-byte
+//! load holds 4 values of each of the 16 rows. A kernel broadcasts 4
+//! activations against it and gets 16 sums at once, one per output.
+//!
+//! A tile is the block at one position of 16 rows; a strip is the tiles of
+//! the same 16 rows, in order. Tiled weights are strip after strip.
+
+use crate::DType;
+use crate::quant::scale_min_k4;
+use half::f16;
+
+/// Rows of weights per tile.
+pub(super) const TILE_ROWS: usize = 16;
+
+/// Q4_K tile: per sub-block of 32 values (8), the 16 rows' scales
+/// (`d × scale`) at [`Q4K_SCALES`], their minimums (`dmin × min`) at
+/// [`Q4K_MINS`], all f32; then per group of 8 values (32), each row's 4
+/// bytes at [`Q4K_VALUES`]: byte `i` holds value `i` in its low nibble
+/// and value `i + 4` in its high one.
+pub(crate) const Q4K_TILE: usize = 3072;
+pub(crate) const Q4K_SCALES: usize = 0;
+pub(crate) const Q4K_MINS: usize = 512;
+pub(crate) const Q4K_VALUES: usize = 1024;
+
+/// Q8_0 tile: the 16 rows' scales (f32), at 0; the sums of each row's 32
+/// values (i32), at [`Q8_0_SUMS`]; then per group of 4 values (8), each
+/// row's 4 values at [`Q8_0_VALUES`].
+pub(crate) const Q8_0_TILE: usize = 640;
+pub(crate) const Q8_0_SUMS: usize = 64;
+pub(crate) const Q8_0_VALUES: usize = 128;
+
+/// The bytes of a tile of `dtype`, if it has a tiled layout.
+pub(super) fn tile_bytes(dtype: DType) -> Option<usize> {
+    match dtype {
+        DType::Q4K => Some(Q4K_TILE),
+        DType::Q8_0 => Some(Q8_0_TILE),
+        _ => None,
+    }
+}
+
+/// The bytes of `rows` (a multiple of [`TILE_ROWS`]) of `cols`, tiled.
+pub(super) fn tiled_bytes(dtype: DType, rows: usize, cols: usize) -> usize {
+    let tile = tile_bytes(dtype).expect("a tiled format");
+    rows / TILE_ROWS * cols / dtype.block_elems() * tile
+}
+
+/// Repacks `bytes` (`rows` rows of `cols` of `dtype`) into tiles, in `out`.
+pub(super) fn pack(dtype: DType, rows: usize, cols: usize, bytes: &[u8], out: &mut [u8]) {
+    assert!(rows.is_multiple_of(TILE_ROWS));
+    assert_eq!(out.len(), tiled_bytes(dtype, rows, cols));
+    let row_bytes = dtype.bytes(cols).expect("whole blocks");
+    let blocks = cols / dtype.block_elems();
+    let tile_size = tile_bytes(dtype).expect("a tiled format");
+    let block_bytes = dtype.block_bytes();
+    for (index, tile) in out.chunks_exact_mut(tile_size).enumerate() {
+        let (strip, block) = (index / blocks, index % blocks);
+        for r in 0..TILE_ROWS {
+            let at = (strip * TILE_ROWS + r) * row_bytes + block * block_bytes;
+            let source = &bytes[at..at + block_bytes];
+            match dtype {
+                DType::Q4K => pack_q4k(source, r, tile),
+                DType::Q8_0 => pack_q8_0(source, r, tile),
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+fn put_f32(tile: &mut [u8], at: usize, value: f32) {
+    tile[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn get_f32(tile: &[u8], at: usize) -> f32 {
+    f32::from_le_bytes(tile[at..at + 4].try_into().expect("4 bytes"))
+}
+
+fn f16_at(bytes: &[u8], at: usize) -> f32 {
+    f16::from_le_bytes([bytes[at], bytes[at + 1]]).to_f32()
+}
+
+/// Row `r` of a Q4_K tile, from its block `source`.
+fn pack_q4k(source: &[u8], r: usize, tile: &mut [u8]) {
+    let (d, dmin) = (f16_at(source, 0), f16_at(source, 2));
+    for sub in 0..8 {
+        let (scale, min) = scale_min_k4(sub, &source[4..16]);
+        put_f32(
+            tile,
+            Q4K_SCALES + 4 * (TILE_ROWS * sub + r),
+            d * scale as f32,
+        );
+        put_f32(
+            tile,
+            Q4K_MINS + 4 * (TILE_ROWS * sub + r),
+            dmin * min as f32,
+        );
+    }
+    // Chunk c of 32 bytes: values 64c.. in its low nibbles, 64c + 32.. in
+    // its high ones.
+    let mut values = [0u8; 256];
+    for (c, chunk) in source[16..144].as_chunks::<32>().0.iter().enumerate() {
+        for (j, &byte) in chunk.iter().enumerate() {
+            values[64 * c + j] = byte & 0x0f;
+            values[64 * c + 32 + j] = byte >> 4;
+        }
+    }
+    for g in 0..32 {
+        for i in 0..4 {
+            tile[Q4K_VALUES + 4 * (TILE_ROWS * g + r) + i] =
+                values[8 * g + i] | (values[8 * g + i + 4] << 4);
+        }
+    }
+}
+
+/// Row `r` of a Q8_0 tile, from its block `source`.
+fn pack_q8_0(source: &[u8], r: usize, tile: &mut [u8]) {
+    put_f32(tile, 4 * r, f16_at(source, 0));
+    let values = &source[2..34];
+    let sum: i32 = values.iter().map(|&v| v as i8 as i32).sum();
+    tile[Q8_0_SUMS + 4 * r..Q8_0_SUMS + 4 * r + 4].copy_from_slice(&sum.to_le_bytes());
+    for g in 0..8 {
+        let at = Q8_0_VALUES + 4 * (TILE_ROWS * g + r);
+        tile[at..at + 4].copy_from_slice(&values[4 * g..4 * g + 4]);
+    }
+}
+
+/// Decodes row `j` of tiled weights `tiled` (of `cols` columns) into `out`.
+pub(super) fn unpack_row(dtype: DType, cols: usize, tiled: &[u8], j: usize, out: &mut [f32]) {
+    let blocks = cols / dtype.block_elems();
+    let tile_size = tile_bytes(dtype).expect("a tiled format");
+    let (strip, r) = (j / TILE_ROWS, j % TILE_ROWS);
+    for (block, out) in out.chunks_exact_mut(dtype.block_elems()).enumerate() {
+        let at = (strip * blocks + block) * tile_size;
+        let tile = &tiled[at..at + tile_size];
+        match dtype {
+            DType::Q4K => {
+                for g in 0..32 {
+                    let sub = g / 4;
+                    let scale = get_f32(tile, Q4K_SCALES + 4 * (TILE_ROWS * sub + r));
+                    let min = get_f32(tile, Q4K_MINS + 4 * (TILE_ROWS * sub + r));
+                    for i in 0..4 {
+                        let byte = tile[Q4K_VALUES + 4 * (TILE_ROWS * g + r) + i];
+                        out[8 * g + i] = scale * (byte & 0x0f) as f32 - min;
+                        out[8 * g + i + 4] = scale * (byte >> 4) as f32 - min;
+                    }
+                }
+            }
+            DType::Q8_0 => {
+                let d = get_f32(tile, 4 * r);
+                for g in 0..8 {
+                    for i in 0..4 {
+                        let value = tile[Q8_0_VALUES + 4 * (TILE_ROWS * g + r) + i] as i8;
+                        out[4 * g + i] = d * value as f32;
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+}

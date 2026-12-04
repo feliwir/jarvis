@@ -1,0 +1,18 @@
+[package]
+name = "tensor"
+description = "Jarvis's inference library: tensors, quantized weights, CPU and GPU backends"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gguf-rs-lib = "0.3"
+half = "2"
+
+[dev-dependencies]
+candle-core = { version = "0.11", default-features = false }
+criterion = "0.8"
+
+[[bench]]
+name = "cpu"
+harness = false

@@ -1,0 +1,378 @@
+//! The CPU backend.
+//!
+//! Kernels are chosen once, when the backend is made, by the processor's
+//! SIMD level ([`Level`]); one build runs on every x86-64 processor and
+//! uses what each has.
+
+mod exec;
+mod kernels;
+mod level;
+mod pack;
+mod pool;
+
+use std::sync::Mutex;
+
+pub use level::Level;
+
+use crate::graph::{Graph, Shape};
+use crate::{Backend, CacheInfo, DType, WeightInfo};
+
+/// A weight, in its file format.
+pub struct CpuWeight {
+    dtype: DType,
+    rows: usize,
+    cols: usize,
+    /// `rows` rows of `row_bytes` each, or tiles (`tiled`), in 8-byte
+    /// words so that F32 weights can be read as f32 where they lie.
+    words: Vec<u64>,
+    /// The bytes of `words` in use.
+    len: usize,
+    row_bytes: usize,
+    /// Whether the weights are tiled for this level's kernels (see
+    /// [`pack`]) rather than in rows.
+    tiled: bool,
+}
+
+impl CpuWeight {
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: the words are plain memory, at least `len` bytes of it.
+        unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast::<u8>(), self.len) }
+    }
+
+    /// Row `row`'s bytes, of weights in rows.
+    fn row(&self, row: usize) -> &[u8] {
+        assert!(!self.tiled, "tiled weights have no rows");
+        &self.bytes()[row * self.row_bytes..(row + 1) * self.row_bytes]
+    }
+
+    /// Decodes row `row` into `out`.
+    fn dequantize_row(&self, row: usize, out: &mut [f32]) {
+        if self.tiled {
+            pack::unpack_row(self.dtype, self.cols, self.bytes(), row, out);
+        } else {
+            crate::quant::dequantize(self.dtype, self.row(row), out);
+        }
+    }
+}
+
+impl WeightInfo for CpuWeight {
+    fn dtype(&self) -> DType {
+        self.dtype
+    }
+
+    fn dims(&self) -> (usize, usize) {
+        (self.rows, self.cols)
+    }
+}
+
+/// A cache, in f32.
+pub struct CpuCache {
+    shape: Shape,
+    data: Mutex<Vec<f32>>,
+}
+
+impl CacheInfo for CpuCache {
+    fn shape(&self) -> Shape {
+        self.shape
+    }
+}
+
+/// Runs graphs on the processor.
+pub struct Cpu {
+    kernels: &'static kernels::Kernels,
+    pool: pool::Pool,
+}
+
+impl Cpu {
+    /// A backend using the best kernels this processor can run.
+    pub fn new() -> Self {
+        Self::with_level(Level::detect())
+    }
+
+    /// A backend using the kernels of `level`, or of the best level below
+    /// it this processor has (for comparing levels).
+    pub fn with_level(level: Level) -> Self {
+        Self::with(level, pool::default_threads())
+    }
+
+    /// A backend using the kernels of `level` (as [`Cpu::with_level`])
+    /// and `threads` threads in all.
+    pub fn with(level: Level, threads: usize) -> Self {
+        Self {
+            kernels: kernels::Kernels::for_level(level.min(Level::detect())),
+            pool: pool::Pool::new(threads.max(1)),
+        }
+    }
+
+    pub fn threads(&self) -> usize {
+        self.pool.threads()
+    }
+
+    pub fn level(&self) -> Level {
+        self.kernels.level
+    }
+}
+
+impl Default for Cpu {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Backend for Cpu {
+    type Weight = CpuWeight;
+    type Cache = CpuCache;
+
+    fn upload(&self, dtype: DType, rows: usize, cols: usize, bytes: &[u8]) -> CpuWeight {
+        let row_bytes = dtype
+            .bytes(cols)
+            .unwrap_or_else(|| panic!("{dtype:?}: {cols} columns are not whole blocks"));
+        assert_eq!(bytes.len(), rows * row_bytes, "{dtype:?}: [{rows}, {cols}]");
+        let tiled = self.kernels.tiles(dtype).is_some() && rows.is_multiple_of(pack::TILE_ROWS);
+        let len = if tiled {
+            pack::tiled_bytes(dtype, rows, cols)
+        } else {
+            bytes.len()
+        };
+        let mut words = vec![0u64; len.div_ceil(8)];
+        // SAFETY: the words are plain memory, at least `len` bytes of it.
+        let target =
+            unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), len) };
+        if tiled {
+            pack::pack(dtype, rows, cols, bytes, target);
+        } else {
+            target.copy_from_slice(bytes);
+        }
+        CpuWeight {
+            dtype,
+            rows,
+            cols,
+            words,
+            len,
+            row_bytes,
+            tiled,
+        }
+    }
+
+    fn cache(&self, shape: Shape) -> CpuCache {
+        CpuCache {
+            shape,
+            data: Mutex::new(vec![0.0; shape.elems()]),
+        }
+    }
+
+    fn run(&self, graph: &Graph<'_, Self>, inputs: &[&[f32]]) -> Vec<Vec<f32>> {
+        exec::run(self, graph, inputs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quant;
+
+    fn noise(len: usize, mut seed: u64) -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed as u8
+            })
+            .collect()
+    }
+
+    /// Rows of random blocks with small, finite scales.
+    fn weights(dtype: DType, rows: usize, cols: usize) -> Vec<u8> {
+        if dtype == DType::F32 {
+            let values: Vec<f32> = (0..rows * cols)
+                .map(|i| ((i * 13) % 31) as f32 / 31.0 - 0.5)
+                .collect();
+            return values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        }
+        let mut bytes = noise(dtype.bytes(rows * cols).unwrap(), 0x2545_f491_4f6c_dd1d);
+        let scale = half::f16::from_f32(0.01).to_le_bytes();
+        let at: &[usize] = match dtype {
+            DType::Q4_0 | DType::Q8_0 => &[0],
+            DType::Q4K | DType::Q5K => &[0, 2],
+            DType::Q6K => &[208],
+            _ => &[],
+        };
+        for block in bytes.chunks_exact_mut(dtype.block_bytes()) {
+            for &at in at {
+                block[at..at + 2].copy_from_slice(&scale);
+            }
+        }
+        bytes
+    }
+
+    /// Every level's matrix product agrees with decoding the weights and
+    /// multiplying in f32, for every format.
+    #[test]
+    fn matmul_agrees_at_every_level() {
+        for n in [37, 48] {
+            matmul_agrees(n);
+        }
+    }
+
+    /// As [`matmul_agrees_at_every_level`], for `n` rows of weights: 48
+    /// are tiled where a level has a kernel for tiles, 37 are not.
+    fn matmul_agrees(n: usize) {
+        let (k, m) = (512, 6);
+        let x: Vec<f32> = (0..m * k)
+            .map(|i| ((i * 7) % 23) as f32 / 23.0 - 0.5)
+            .collect();
+        for dtype in [
+            DType::F32,
+            DType::Q4_0,
+            DType::Q8_0,
+            DType::Q4K,
+            DType::Q5K,
+            DType::Q6K,
+        ] {
+            let bytes = weights(dtype, n, k);
+            let mut w = vec![0f32; n * k];
+            quant::dequantize(dtype, &bytes, &mut w);
+            let expected: Vec<f32> = (0..m)
+                .flat_map(|i| {
+                    let (x, w) = (&x, &w);
+                    (0..n).map(move |j| (0..k).map(|l| x[i * k + l] * w[j * k + l]).sum::<f32>())
+                })
+                .collect();
+            // The size of the terms summed, which the rounding of the
+            // activations to 8 bits is relative to.
+            let magnitude: Vec<f32> = (0..m)
+                .flat_map(|i| {
+                    let (x, w) = (&x, &w);
+                    (0..n).map(move |j| {
+                        (0..k)
+                            .map(|l| (x[i * k + l] * w[j * k + l]).abs())
+                            .sum::<f32>()
+                    })
+                })
+                .collect();
+            for level in Level::ALL.into_iter().filter(|&l| l <= Level::detect()) {
+                let cpu = Cpu::with(level, 4);
+                let weight = cpu.upload(dtype, n, k, &bytes);
+                let mut graph = Graph::new();
+                let input = graph.input(Shape([1, m, k]));
+                let y = graph.matmul(input, &weight);
+                graph.output(y);
+                let got = &cpu.run(&graph, &[&x])[0];
+                for (index, (g, e)) in got.iter().zip(&expected).enumerate() {
+                    // The activations are rounded to 8 bits for the
+                    // quantized formats.
+                    let tolerance = 0.01 * magnitude[index].max(1.0);
+                    assert!(
+                        (g - e).abs() <= tolerance,
+                        "{dtype:?} at {level:?}, element {index}: {g} vs {e}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Tiled weights multiply to what the scalar kernels give for the same
+    /// weights in rows, and their rows decode to the stored values.
+    #[test]
+    fn tiles_agree_with_rows() {
+        let (n, k, m) = (48, 512, 6);
+        let x: Vec<f32> = (0..m * k)
+            .map(|i| ((i * 5) % 29) as f32 / 29.0 - 0.5)
+            .collect();
+        let ids = [0.0, 17.0, 47.0];
+        for dtype in [DType::Q4K, DType::Q8_0] {
+            let bytes = weights(dtype, n, k);
+            let run = |level| {
+                let cpu = Cpu::with(level, 2);
+                let weight = cpu.upload(dtype, n, k, &bytes);
+                let mut graph = Graph::new();
+                let input = graph.input(Shape([1, m, k]));
+                let rows = graph.input(Shape([1, 1, ids.len()]));
+                let y = graph.matmul(input, &weight);
+                let looked_up = graph.get_rows(&weight, rows);
+                graph.output(y);
+                graph.output(looked_up);
+                (cpu.run(&graph, &[&x, &ids]), weight.tiled)
+            };
+            let (expected, _) = run(Level::Scalar);
+            for level in Level::ALL.into_iter().filter(|&l| l <= Level::detect()) {
+                let (got, tiled) = run(level);
+                for (g, e) in got[0].iter().zip(&expected[0]) {
+                    assert!(
+                        (g - e).abs() <= 1e-4 * (e.abs() + 1.0),
+                        "{dtype:?} at {level:?} (tiled: {tiled}): {g} vs {e}"
+                    );
+                }
+                for (g, e) in got[1].iter().zip(&expected[1]) {
+                    assert!(
+                        (g - e).abs() <= 1e-6 * (e.abs() + 1.0),
+                        "{dtype:?} rows at {level:?}: {g} vs {e}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The SIMD dot products give exactly what the scalar ones give, in
+    /// the same integers: only the f32 sums of blocks may round apart.
+    #[test]
+    fn simd_dots_match_the_reference() {
+        let (k, m) = (1024, 4);
+        let x: Vec<f32> = (0..m * k)
+            .map(|i| ((i * 11) % 37) as f32 / 37.0 - 0.5)
+            .collect();
+        for dtype in [DType::Q4_0, DType::Q8_0, DType::Q4K, DType::Q5K, DType::Q6K] {
+            let w = weights(dtype, 1, k);
+            let act = quant::activation_format(dtype).unwrap();
+            let stride = act.bytes(k).unwrap();
+            let mut xq = vec![0u8; m * stride];
+            for (x, xq) in x.chunks_exact(k).zip(xq.chunks_exact_mut(stride)) {
+                quant::quantize(act, x, xq);
+            }
+            let reference: Vec<f32> = xq
+                .chunks_exact(stride)
+                .map(|a| quant::dot_quantized(dtype, &w, a))
+                .collect();
+            for level in Level::ALL.into_iter().filter(|&l| l <= Level::detect()) {
+                for count in 1..=m {
+                    let mut got = vec![0f32; count];
+                    kernels::Kernels::for_level(level)
+                        .dot_quantized_for_test(dtype, &w, &xq, stride, &mut got);
+                    for (got, reference) in got.iter().zip(&reference) {
+                        assert!(
+                            (got - reference).abs() <= 1e-4 * reference.abs().max(1.0),
+                            "{dtype:?} at {level:?}, {count} rows: {got} vs {reference}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A few operations on small values against hand-computed results.
+    #[test]
+    fn operations_compute_what_they_say() {
+        let cpu = Cpu::with(Level::Scalar, 1);
+        let mut graph = Graph::new();
+        let x = graph.input(Shape([1, 2, 4]));
+        let norm = graph.rms_norm(x, 0.0);
+        let soft = graph.softmax(x, Some(1));
+        let silu = graph.silu(x);
+        let t = graph.swap_batch_rows(x);
+        for v in [norm, soft, silu, t] {
+            graph.output(v);
+        }
+        let input = [1.0, 2.0, 3.0, 4.0, -1.0, 0.0, 1.0, 2.0];
+        let out = cpu.run(&graph, &[&input]);
+        let rms = (30.0f32 / 4.0).sqrt();
+        assert!((out[0][3] - 4.0 / rms).abs() < 1e-6);
+        // Row 0 sees columns 0 and 1 (offset 1); row 1 sees 0..3.
+        let e = [1f32.exp(), 2f32.exp()];
+        assert!((out[1][0] - e[0] / (e[0] + e[1])).abs() < 1e-6);
+        assert_eq!(out[1][2], 0.0);
+        assert!(out[1][7] == 0.0 && out[1][6] > 0.0);
+        assert!((out[2][0] - 1.0 / (1.0 + (-1.0f32).exp())).abs() < 1e-6);
+        assert_eq!(out[3], input);
+    }
+}
