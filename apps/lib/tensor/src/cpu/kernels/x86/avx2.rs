@@ -7,7 +7,10 @@
 
 use core::arch::x86_64::*;
 
-use crate::cpu::pack::{Q4K_MINS, Q4K_SCALES, Q4K_TILE, Q4K_VALUES, Q8_0_TILE, Q8_0_VALUES};
+use crate::cpu::pack::{
+    Q4K_MINS, Q4K_SCALES, Q4K_TILE, Q4K_VALUES, Q6K_SCALES, Q6K_TILE, Q6K_VALUES, Q8_0_TILE,
+    Q8_0_VALUES,
+};
 
 use super::{
     broadcast_i16, broadcast4, f16_at, f32_at, hsum_ps, i16_at, in_pairs, madd_add, q4k_scales,
@@ -346,5 +349,89 @@ fn q8_0_tiles<const N: usize>(strip: &[u8], a: [&[u8]; N]) -> [[f32; 16]; N] {
     })
 }
 
+/// A strip of Q6_K tiles against rows of Q8_K activations: per group of
+/// 16 values and half of the 16 rows, pairs of `maddubs` (at most 2 × 2
+/// × 63 × 128, so 16 bits hold them) summed in 32 bits times the rows'
+/// scales by `madd`, less 32 times the scales times the activations' sum.
+#[target_feature(enable = "avx2,fma,f16c")]
+fn q6k_tiles<const N: usize>(strip: &[u8], a: [&[u8]; N]) -> [[f32; 16]; N] {
+    let blocks = strip.len() / Q6K_TILE;
+    assert!(a.iter().all(|a| a.len() == 292 * blocks));
+    let low = _mm256_set1_epi8(0x0f);
+    let two = _mm256_set1_epi8(0x30);
+    let mut acc = [[_mm256_setzero_ps(); 2]; N];
+    for (b, tile) in strip.as_chunks::<Q6K_TILE>().0.iter().enumerate() {
+        for h in 0..2 {
+            let mut sums = [_mm256_setzero_si256(); N];
+            for s in 0..16 {
+                let at = Q6K_VALUES + 192 * s + 32 * h;
+                // SAFETY: 192 bytes of values and 16 scales per group.
+                let (l0, l1, high, scale) = unsafe {
+                    let bytes =
+                        _mm_loadl_epi64(tile.as_ptr().add(Q6K_SCALES + 16 * s + 8 * h).cast());
+                    (
+                        _mm256_loadu_si256(tile.as_ptr().add(at).cast()),
+                        _mm256_loadu_si256(tile.as_ptr().add(at + 64).cast()),
+                        _mm256_loadu_si256(tile.as_ptr().add(at + 128).cast()),
+                        // Each row's scale in both 16-bit halves of its lane.
+                        _mm256_cvtepi8_epi16(_mm_unpacklo_epi8(bytes, bytes)),
+                    )
+                };
+                let values = [
+                    _mm256_or_si256(
+                        _mm256_and_si256(l0, low),
+                        _mm256_and_si256(_mm256_slli_epi16(high, 4), two),
+                    ),
+                    _mm256_or_si256(
+                        _mm256_and_si256(_mm256_srli_epi16(l0, 4), low),
+                        _mm256_and_si256(_mm256_slli_epi16(high, 2), two),
+                    ),
+                    _mm256_or_si256(_mm256_and_si256(l1, low), _mm256_and_si256(high, two)),
+                    _mm256_or_si256(
+                        _mm256_and_si256(_mm256_srli_epi16(l1, 4), low),
+                        _mm256_and_si256(_mm256_srli_epi16(high, 2), two),
+                    ),
+                ];
+                for (sum, a) in sums.iter_mut().zip(a) {
+                    let at = 292 * b + 4 + 16 * s;
+                    let first = _mm256_add_epi16(
+                        _mm256_maddubs_epi16(values[0], broadcast4(a, at)),
+                        _mm256_maddubs_epi16(values[1], broadcast4(a, at + 4)),
+                    );
+                    let second = _mm256_add_epi16(
+                        _mm256_maddubs_epi16(values[2], broadcast4(a, at + 8)),
+                        _mm256_maddubs_epi16(values[3], broadcast4(a, at + 12)),
+                    );
+                    // The activations' sum in the low half of each lane:
+                    // `madd` then gives scale × sum.
+                    let bsum = _mm256_set1_epi32(i16_at(a, 292 * b + 260 + 2 * s) & 0xffff);
+                    let offset = _mm256_slli_epi32(_mm256_madd_epi16(scale, bsum), 5);
+                    let dot = _mm256_add_epi32(
+                        _mm256_madd_epi16(first, scale),
+                        _mm256_madd_epi16(second, scale),
+                    );
+                    *sum = _mm256_add_epi32(*sum, _mm256_sub_epi32(dot, offset));
+                }
+            }
+            // SAFETY: 16 f32 `d`s.
+            let d = unsafe { _mm256_loadu_ps(tile.as_ptr().add(32 * h).cast()) };
+            for ((acc, sum), a) in acc.iter_mut().zip(sums).zip(a) {
+                let dy = _mm256_set1_ps(f32_at(a, 292 * b));
+                acc[h] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sum), _mm256_mul_ps(d, dy), acc[h]);
+            }
+        }
+    }
+    acc.map(|acc| {
+        let mut out = [0f32; 16];
+        // SAFETY: 16 f32s.
+        unsafe {
+            _mm256_storeu_ps(out.as_mut_ptr(), acc[0]);
+            _mm256_storeu_ps(out.as_mut_ptr().add(8), acc[1]);
+        }
+        out
+    })
+}
+
+super::by_tiles!(q6k_tiles_avx2 = q6k_tiles, "avx2,fma,f16c");
 super::by_tiles!(q4k_tiles_avx2 = q4k_tiles, "avx2,fma,f16c");
 super::by_tiles!(q8_0_tiles_avx2 = q8_0_tiles, "avx2,fma,f16c");

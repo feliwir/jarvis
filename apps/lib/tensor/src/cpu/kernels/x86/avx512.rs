@@ -4,7 +4,8 @@
 use core::arch::x86_64::*;
 
 use crate::cpu::pack::{
-    Q4K_MINS, Q4K_SCALES, Q4K_TILE, Q4K_VALUES, Q8_0_SUMS, Q8_0_TILE, Q8_0_VALUES,
+    Q4K_MINS, Q4K_SCALES, Q4K_TILE, Q4K_VALUES, Q6K_SCALES, Q6K_TILE, Q6K_VALUES, Q8_0_SUMS,
+    Q8_0_TILE, Q8_0_VALUES,
 };
 
 use super::avx2::{q4k_kernel, q6k_kernel};
@@ -172,6 +173,83 @@ fn q8_0_tiles<const N: usize>(strip: &[u8], a: [&[u8]; N]) -> [[f32; 16]; N] {
     })
 }
 
+/// A strip of Q6_K tiles against rows of Q8_K activations: per group of
+/// 16 values, 16 rows' sums of `vpdpbusd` (values stored plus 32), less
+/// 32 times the activations' sum, times the rows' scales, in integers
+/// until the block's end.
+#[target_feature(enable = "avx512vnni,avx512vl,avx512bw,avx512f,avx2,fma,f16c")]
+fn q6k_tiles<const N: usize>(strip: &[u8], a: [&[u8]; N]) -> [[f32; 16]; N] {
+    let blocks = strip.len() / Q6K_TILE;
+    assert!(a.iter().all(|a| a.len() == 292 * blocks));
+    let low = _mm512_set1_epi8(0x0f);
+    let two = _mm512_set1_epi8(0x30);
+    let mut acc = [_mm512_setzero_ps(); N];
+    for (b, tile) in strip.as_chunks::<Q6K_TILE>().0.iter().enumerate() {
+        let mut sums = [_mm512_setzero_si512(); N];
+        for s in 0..16 {
+            let at = Q6K_VALUES + 192 * s;
+            // SAFETY: 192 bytes of values and 16 scales per group.
+            let (l0, l1, h, scale) = unsafe {
+                (
+                    _mm512_loadu_si512(tile.as_ptr().add(at).cast()),
+                    _mm512_loadu_si512(tile.as_ptr().add(at + 64).cast()),
+                    _mm512_loadu_si512(tile.as_ptr().add(at + 128).cast()),
+                    _mm512_cvtepi8_epi32(_mm_loadu_si128(
+                        tile.as_ptr().add(Q6K_SCALES + 16 * s).cast(),
+                    )),
+                )
+            };
+            let values = [
+                _mm512_or_si512(
+                    _mm512_and_si512(l0, low),
+                    _mm512_and_si512(_mm512_slli_epi16(h, 4), two),
+                ),
+                _mm512_or_si512(
+                    _mm512_and_si512(_mm512_srli_epi16(l0, 4), low),
+                    _mm512_and_si512(_mm512_slli_epi16(h, 2), two),
+                ),
+                _mm512_or_si512(_mm512_and_si512(l1, low), _mm512_and_si512(h, two)),
+                _mm512_or_si512(
+                    _mm512_and_si512(_mm512_srli_epi16(l1, 4), low),
+                    _mm512_and_si512(_mm512_srli_epi16(h, 2), two),
+                ),
+            ];
+            for (sum, a) in sums.iter_mut().zip(a) {
+                let at = 292 * b + 4 + 16 * s;
+                let first = _mm512_dpbusd_epi32(
+                    _mm512_dpbusd_epi32(_mm512_setzero_si512(), values[0], broadcast4(a, at)),
+                    values[1],
+                    broadcast4(a, at + 4),
+                );
+                let second = _mm512_dpbusd_epi32(
+                    _mm512_dpbusd_epi32(_mm512_setzero_si512(), values[2], broadcast4(a, at + 8)),
+                    values[3],
+                    broadcast4(a, at + 12),
+                );
+                let offset = _mm512_set1_epi32(32 * i16_at(a, 292 * b + 260 + 2 * s));
+                let dot = _mm512_sub_epi32(_mm512_add_epi32(first, second), offset);
+                *sum = _mm512_add_epi32(*sum, _mm512_mullo_epi32(dot, scale));
+            }
+        }
+        // SAFETY: 16 f32 `d`s.
+        let d = unsafe { _mm512_loadu_ps(tile.as_ptr().cast()) };
+        for ((acc, sum), a) in acc.iter_mut().zip(sums).zip(a) {
+            let dy = _mm512_set1_ps(f32_at(a, 292 * b));
+            *acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sum), _mm512_mul_ps(d, dy), *acc);
+        }
+    }
+    acc.map(|acc| {
+        let mut out = [0f32; 16];
+        // SAFETY: 16 f32s.
+        unsafe { _mm512_storeu_ps(out.as_mut_ptr(), acc) };
+        out
+    })
+}
+
+super::by_tiles!(
+    q6k_tiles_vnni = q6k_tiles,
+    "avx512vnni,avx512vl,avx512bw,avx512f,avx2,fma,f16c"
+);
 super::by_tiles!(
     q4k_tiles_vnni = q4k_tiles,
     "avx512vnni,avx512vl,avx512bw,avx512f,avx2,fma,f16c"

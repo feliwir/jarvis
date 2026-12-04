@@ -48,6 +48,7 @@ pub(super) struct Kernels {
     /// Kernels for tiled weights; the formats without one stay in rows.
     q4k_tiles: Option<TileProduct>,
     q8_0_tiles: Option<TileProduct>,
+    q6k_tiles: Option<TileProduct>,
 }
 
 static SCALAR: Kernels = Kernels {
@@ -60,6 +61,7 @@ static SCALAR: Kernels = Kernels {
     q6k: scalar::q6k,
     q4k_tiles: None,
     q8_0_tiles: None,
+    q6k_tiles: None,
 };
 
 /// No SSE4.1 kernels yet: the scalar ones.
@@ -79,6 +81,7 @@ static AVX2: Kernels = Kernels {
     q6k: x86::avx2::q6k_avx2,
     q4k_tiles: Some(x86::avx2::q4k_tiles_avx2),
     q8_0_tiles: Some(x86::avx2::q8_0_tiles_avx2),
+    q6k_tiles: Some(x86::avx2::q6k_tiles_avx2),
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -95,6 +98,7 @@ static AVX512_VNNI: Kernels = Kernels {
     q6k: x86::avx512::q6k_vnni,
     q4k_tiles: Some(x86::avx512::q4k_tiles_vnni),
     q8_0_tiles: Some(x86::avx512::q8_0_tiles_vnni),
+    q6k_tiles: Some(x86::avx512::q6k_tiles_vnni),
     ..AVX512
 };
 
@@ -152,6 +156,7 @@ impl Kernels {
         match dtype {
             DType::Q4K => self.q4k_tiles,
             DType::Q8_0 => self.q8_0_tiles,
+            DType::Q6K => self.q6k_tiles,
             _ => None,
         }
     }

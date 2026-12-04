@@ -35,11 +35,24 @@ pub(crate) const Q8_0_TILE: usize = 640;
 pub(crate) const Q8_0_SUMS: usize = 64;
 pub(crate) const Q8_0_VALUES: usize = 128;
 
+/// Q6_K tile: the 16 rows' `d` (f32), at 0; per group of 16 values (16),
+/// the 16 rows' scales (i8) at [`Q6K_SCALES`]; then per group of 16
+/// values, at [`Q6K_VALUES`], 192 bytes: two of the Q4_K layout's 64
+/// bytes of low nibbles (values 0..8, then 8..16, each byte `i` holding
+/// value `i` and `i + 4`), then 64 bytes of high bits, two per value:
+/// byte `i` of a row holds those of values `i`, `i + 4`, `i + 8` and
+/// `i + 12`, from its lowest bits up. Values are stored plus 32, as in
+/// the block.
+pub(crate) const Q6K_TILE: usize = 3392;
+pub(crate) const Q6K_SCALES: usize = 64;
+pub(crate) const Q6K_VALUES: usize = 320;
+
 /// The bytes of a tile of `dtype`, if it has a tiled layout.
 pub(super) fn tile_bytes(dtype: DType) -> Option<usize> {
     match dtype {
         DType::Q4K => Some(Q4K_TILE),
         DType::Q8_0 => Some(Q8_0_TILE),
+        DType::Q6K => Some(Q6K_TILE),
         _ => None,
     }
 }
@@ -66,6 +79,7 @@ pub(super) fn pack(dtype: DType, rows: usize, cols: usize, bytes: &[u8], out: &m
             match dtype {
                 DType::Q4K => pack_q4k(source, r, tile),
                 DType::Q8_0 => pack_q8_0(source, r, tile),
+                DType::Q6K => pack_q6k(source, r, tile),
                 _ => unreachable!(),
             }
         }
@@ -129,6 +143,42 @@ fn pack_q8_0(source: &[u8], r: usize, tile: &mut [u8]) {
     }
 }
 
+/// The 256 values of a Q6_K block, as stored (plus 32).
+fn q6k_values(block: &[u8]) -> [u8; 256] {
+    let (ql, qh) = (&block[0..128], &block[128..192]);
+    let mut values = [0u8; 256];
+    for half in 0..2 {
+        let (ql, qh) = (&ql[64 * half..], &qh[32 * half..]);
+        let values = &mut values[128 * half..];
+        for l in 0..32 {
+            values[l] = (ql[l] & 0x0f) | ((qh[l] & 3) << 4);
+            values[l + 32] = (ql[l + 32] & 0x0f) | (((qh[l] >> 2) & 3) << 4);
+            values[l + 64] = (ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4);
+            values[l + 96] = (ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4);
+        }
+    }
+    values
+}
+
+/// Row `r` of a Q6_K tile, from its block `source`.
+fn pack_q6k(source: &[u8], r: usize, tile: &mut [u8]) {
+    put_f32(tile, 4 * r, f16_at(source, 208));
+    let values = q6k_values(source);
+    for s in 0..16 {
+        tile[Q6K_SCALES + TILE_ROWS * s + r] = source[192 + s];
+        let values = &values[16 * s..16 * s + 16];
+        let at = Q6K_VALUES + 192 * s;
+        for i in 0..4 {
+            tile[at + 4 * r + i] = (values[i] & 0x0f) | ((values[i + 4] & 0x0f) << 4);
+            tile[at + 64 + 4 * r + i] = (values[i + 8] & 0x0f) | ((values[i + 12] & 0x0f) << 4);
+            tile[at + 128 + 4 * r + i] = (values[i] >> 4)
+                | ((values[i + 4] >> 4) << 2)
+                | ((values[i + 8] >> 4) << 4)
+                | ((values[i + 12] >> 4) << 6);
+        }
+    }
+}
+
 /// Decodes row `j` of tiled weights `tiled` (of `cols` columns) into `out`.
 pub(super) fn unpack_row(dtype: DType, cols: usize, tiled: &[u8], j: usize, out: &mut [f32]) {
     let blocks = cols / dtype.block_elems();
@@ -156,6 +206,24 @@ pub(super) fn unpack_row(dtype: DType, cols: usize, tiled: &[u8], j: usize, out:
                     for i in 0..4 {
                         let value = tile[Q8_0_VALUES + 4 * (TILE_ROWS * g + r) + i] as i8;
                         out[4 * g + i] = d * value as f32;
+                    }
+                }
+            }
+            DType::Q6K => {
+                let d = get_f32(tile, 4 * r);
+                for s in 0..16 {
+                    let scale = d * tile[Q6K_SCALES + TILE_ROWS * s + r] as i8 as f32;
+                    let at = Q6K_VALUES + 192 * s;
+                    for i in 0..4 {
+                        let low = [tile[at + 4 * r + i], tile[at + 64 + 4 * r + i]];
+                        let high = tile[at + 128 + 4 * r + i];
+                        for (k, v) in [low[0] & 0x0f, low[0] >> 4, low[1] & 0x0f, low[1] >> 4]
+                            .into_iter()
+                            .enumerate()
+                        {
+                            let value = v | (((high >> (2 * k)) & 3) << 4);
+                            out[16 * s + 4 * k + i] = scale * (value as i32 - 32) as f32;
+                        }
                     }
                 }
             }
