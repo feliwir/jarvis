@@ -8,17 +8,28 @@
 //! remembers the conversation, in memory only, until [`RESET`] or until it
 //! grows too long.
 
-/// `[conversation]`, data: a question → `[OK, trace length]`, data: the
+/// `[conversation, flags]`, data: a question → `[OK, trace length]`, data: the
 /// tools the assistant used, one per line (trace length bytes), then the
 /// answer.
 ///
 /// With a capability, a file to write to (the write end of a pipe), the
 /// daemon also writes the answer there while it is made: each tool it
 /// calls as a line starting with [`TRACE_MARK`], and the answer's text as
-/// it comes. It lets go of the file before it replies.
+/// it comes. It lets go of the file before it replies. A tool line of
+/// [`FAILED_MARK`] and the reason, right after a call's line, says that
+/// call failed.
+///
+/// Flags: [`SHOWS_PROGRAMS`].
 pub const ASK: u64 = 1;
+/// A flag of [`ASK`]: the asker shows the programs that tools name (see
+/// the skill protocol's `shows`) with the answer, so the answer need not
+/// repeat what they show.
+pub const SHOWS_PROGRAMS: u64 = 1;
 /// Starts a line of a tool call in a streamed answer (see [`ASK`]).
 pub const TRACE_MARK: u8 = 0x1e;
+/// Starts a tool line (after [`TRACE_MARK`]) that says the call before it
+/// failed, followed by why.
+pub const FAILED_MARK: char = '!';
 /// → data: what the daemon knows about itself and its skills.
 pub const STATUS: u64 = 2;
 /// `[conversation]`: forget the conversation.

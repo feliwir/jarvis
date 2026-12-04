@@ -33,8 +33,11 @@ and programs, find the installed programs, open them in windows on the desktop (
 too: open_program(\"Terminal\")), open programs showing something for the user through their \
 actions (find_programs lists them: a folder or a file search in Files, a calculation in \
 Calculator, a timer in Clock), run command-line programs, read their manual pages, and fetch pages from the internet. \
-Installed programs also answer questions through tools named after them: weather_forecast \
-gives the weather anywhere, now and for the coming week; prefer such a tool over the web. To \
+Installed programs also answer through tools named after them; use them rather than \
+guessing or the web: weather_forecast for the weather anywhere, calculator_calculate for any \
+arithmetic, clock_time for the date and time, clock_timer to start a timer, files_search to \
+find files by name, archives_contents for what an archive holds, processes_running for the \
+running programs. To \
 fetch or look at a web page or URL, call fetch_url. When the user asks about files, programs, the \
 weather or the web, asks you to open, start or run a program, or how a program is used, call a tool rather \
 than saying you cannot: you do have internet access through your tools. Never say you \
@@ -119,6 +122,9 @@ struct Daemon {
     skills: Vec<Skill>,
     /// Tool descriptions in the format the model was trained on.
     tool_schemas: Vec<Value>,
+    /// The programs tools show with the answer, by tool (see
+    /// `assistant::SHOWS_PROGRAMS`).
+    shows: HashMap<String, String>,
     /// The instructions already processed, to start conversations from,
     /// and the text they were made from; made again when the tools change.
     base: Option<(String, Conversation)>,
@@ -281,16 +287,39 @@ impl Daemon {
     }
 
     fn register(&mut self, endpoint: CapId) -> Result<usize, String> {
-        let reply = jarvis_native::call_endpoint(endpoint, [skill::DESCRIBE, 0, 0, 0], &[])
+        // The description comes in parts, each as much as fits a message.
+        let mut description = Vec::new();
+        loop {
+            let reply = jarvis_native::call_endpoint(
+                endpoint,
+                [skill::DESCRIBE, description.len() as u64, 0, 0],
+                &[],
+            )
             .map_err(|e| format!("{e:?}"))?;
+            if reply.words[0] != skill::OK {
+                return Err(String::from_utf8_lossy(&reply.data).into_owned());
+            }
+            description.extend_from_slice(&reply.data);
+            if reply.data.len() < jarvis_native::MESSAGE_DATA_MAX {
+                break;
+            }
+        }
         let tools: Vec<Value> =
-            serde_json::from_slice(&reply.data).map_err(|e| format!("not JSON: {e}"))?;
+            serde_json::from_slice(&description).map_err(|e| format!("not JSON: {e}"))?;
         let mut names = Vec::new();
-        for tool in tools {
-            let Some(name) = tool["name"].as_str() else {
+        for mut tool in tools {
+            let Some(name) = tool["name"].as_str().map(str::to_string) else {
                 continue;
             };
-            names.push(name.to_string());
+            // Not for the model: what a window shows after the tool.
+            if let Some(program) = tool
+                .as_object_mut()
+                .and_then(|fields| fields.remove("shows"))
+                .and_then(|shows| shows.as_str().map(str::to_string))
+            {
+                self.shows.insert(name.clone(), program);
+            }
+            names.push(name);
             self.tool_schemas
                 .push(json!({"type": "function", "function": tool}));
         }
@@ -306,17 +335,19 @@ impl Daemon {
     }
 
     /// Runs one tool call; returns the result for the model.
-    fn invoke(&self, call: &Value) -> String {
+    /// Calls a tool: what it answered, or why it failed (both for the
+    /// model to read).
+    fn invoke(&self, call: &Value) -> Result<String, String> {
         let name = call["name"].as_str().unwrap_or("");
         if name == "kernel_audit_summary" {
-            return audit_summary(&self.observations);
+            return Ok(audit_summary(&self.observations));
         }
         let Some(skill) = self
             .skills
             .iter()
             .find(|skill| skill.tools.iter().any(|tool| tool == name))
         else {
-            return format!("There is no tool named {name}.");
+            return Err(format!("There is no tool named {name}."));
         };
         let request = call.to_string();
         match jarvis_native::call_endpoint(
@@ -324,8 +355,11 @@ impl Daemon {
             [skill::INVOKE, 0, 0, 0],
             request.as_bytes(),
         ) {
-            Ok(reply) => String::from_utf8_lossy(&reply.data).into_owned(),
-            Err(error) => format!("The skill did not answer ({error:?})."),
+            Ok(reply) if reply.words[0] == skill::OK => {
+                Ok(String::from_utf8_lossy(&reply.data).into_owned())
+            }
+            Ok(reply) => Err(String::from_utf8_lossy(&reply.data).into_owned()),
+            Err(error) => Err(format!("The skill did not answer ({error:?}).")),
         }
     }
 
@@ -354,6 +388,7 @@ impl Daemon {
         &mut self,
         id: u64,
         question: &str,
+        flags: u64,
         out: &mut dyn FnMut(&[u8]),
     ) -> Result<(String, String), String> {
         let mut stream = Stream {
@@ -410,9 +445,41 @@ impl Daemon {
                 trace.push_str(&line);
                 // A long answer (a web page, a big file) would crowd out the
                 // conversation: each is cut to a budget of tokens.
-                let answer = self
+                let invoked = self.invoke(call);
+                if let Err(why) = &invoked {
+                    // Nothing it would have shown is shown.
+                    let why = why.lines().next().unwrap_or("");
+                    stream.trace(&format!("{}{why}\n", assistant::FAILED_MARK));
+                }
+                let failed = invoked.is_err();
+                let mut answer = self
                     .loaded()
-                    .truncate_to_tokens(&self.invoke(call), TOOL_TOKENS);
+                    .truncate_to_tokens(&invoked.unwrap_or_else(|why| why), TOOL_TOKENS);
+                // The window shows the program itself with the answer: the
+                // result stays in the conversation, for questions that
+                // follow, but the answer need not tell it all again.
+                // Asked from elsewhere (a terminal), nothing is shown, and
+                // nothing the program would do there (a timer) happens.
+                if let Some(program) = call["name"]
+                    .as_str()
+                    .and_then(|n| self.shows.get(n))
+                    .filter(|_| !failed)
+                {
+                    answer.push_str(&if flags & assistant::SHOWS_PROGRAMS != 0 {
+                        format!(
+                            "\n\n(The user sees this in the {program} program, shown live \
+                             with your answer, where it runs. Do not repeat what it shows: \
+                             answer in one or two short sentences with only what was asked, \
+                             and point to {program} for the rest.)"
+                        )
+                    } else {
+                        format!(
+                            "\n\n(The {program} program is not shown or run here: the user \
+                             asked from a terminal. Answer from this text; open_program can \
+                             open {program} if the user wants it.)"
+                        )
+                    });
+                }
                 results.push_str(&format!("<tool_response>\n{answer}\n</tool_response>\n"));
             }
             timing.push_str(&format!(
@@ -526,6 +593,7 @@ fn main() {
         },
         observations,
         skills: Vec::new(),
+        shows: HashMap::new(),
         tool_schemas: vec![json!({"type": "function", "function": {
             "name": "kernel_audit_summary",
             "description": "Counts what the kernel recorded since the assistant started: \
@@ -548,7 +616,7 @@ fn main() {
                 continue;
             }
         };
-        let [op, conversation, _, _] = message.words;
+        let [op, conversation, flags, _] = message.words;
         let mut trace_length = 0;
         let (status, reply) = match op {
             assistant::STATUS => (assistant::OK, daemon.status()),
@@ -577,7 +645,7 @@ fn main() {
                             open = jarvis_native::write_file(file, bytes).is_ok();
                         }
                     };
-                    let answered = daemon.ask(conversation, question.trim(), &mut out);
+                    let answered = daemon.ask(conversation, question.trim(), flags, &mut out);
                     if let Some(file) = message.cap {
                         jarvis_native::cap_delete(file);
                     }

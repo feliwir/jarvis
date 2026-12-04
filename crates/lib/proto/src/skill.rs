@@ -4,8 +4,12 @@
 //! capabilities its tools need and nothing else, and the assistant reaches
 //! it only through its endpoint. Data is UTF-8 JSON.
 
-/// → data: a JSON array of tool descriptions, each
-/// `{"name": ..., "description": ..., "parameters": <JSON Schema>}`.
+/// `[offset]` → data: the description's bytes from `offset` on, as many as
+/// fit a message; a reply shorter than a full message is the last part.
+/// The description is a JSON array of tool descriptions, each
+/// `{"name": ..., "description": ..., "parameters": <JSON Schema>}`, and
+/// `"shows": <program name>` for a tool after which a window asking shows
+/// that program with the answer (see `assistant::SHOWS_PROGRAMS`).
 pub const DESCRIBE: u64 = 1;
 /// Data: `{"name": ..., "arguments": {...}}` → `[OK or FAILED]`, data: the
 /// result as text for the model to read.

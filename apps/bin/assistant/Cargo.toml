@@ -11,7 +11,7 @@ ui = { path = "../../lib/ui" }
 libc = "0.2"
 appinfo = { path = "../../lib/appinfo" }
 serde_json = "1"
+jarvis-proto = { path = "../../../crates/lib/proto" }
 
 [target.'cfg(target_os = "redox")'.dependencies]
 jarvis-native = { path = "../../lib/native" }
-jarvis-proto = { path = "../../../crates/lib/proto" }

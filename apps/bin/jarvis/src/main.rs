@@ -134,7 +134,11 @@ impl Printer {
                     let _ = out.write_all(&text);
                     let _ = out.flush();
                     text.clear();
-                    eprintln!("\x1b[2m· {}\x1b[0m", String::from_utf8_lossy(line));
+                    let line = String::from_utf8_lossy(line);
+                    match line.strip_prefix(assistant::FAILED_MARK) {
+                        Some(why) => eprintln!("\x1b[2m  failed: {why}\x1b[0m"),
+                        None => eprintln!("\x1b[2m· {line}\x1b[0m"),
+                    }
                     self.tool = None;
                 }
                 Some(line) => line.push(byte),

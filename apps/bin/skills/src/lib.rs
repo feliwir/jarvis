@@ -26,6 +26,10 @@ pub struct Made {
     pub name: String,
     pub description: String,
     pub parameters: Value,
+    /// The program a window asking shows with the answer when this tool
+    /// is called (by its name), if any: the model is told then not to
+    /// repeat what it shows.
+    pub shows: Option<String>,
     pub run: Box<Run>,
 }
 
@@ -35,6 +39,7 @@ impl From<Tool> for Made {
             name: tool.name.into(),
             description: tool.description.into(),
             parameters: tool.parameters,
+            shows: None,
             run: Box::new(tool.run),
         }
     }
@@ -75,17 +80,27 @@ pub fn serve_made(tools: Vec<Made>) -> ! {
         tools
             .iter()
             .map(|tool| {
-                json!({
+                let mut described = json!({
                     "name": tool.name,
                     "description": tool.description,
                     "parameters": tool.parameters,
-                })
+                });
+                if let Some(program) = &tool.shows {
+                    described["shows"] = json!(program);
+                }
+                described
             })
             .collect(),
     )
     .to_string();
-    jarvis_native::serve(endpoint, |op, _, data| match op {
-        skill::DESCRIBE => (skill::OK, description.clone().into_bytes()),
+    jarvis_native::serve(endpoint, |op, [offset, _, _], data| match op {
+        // In parts: many tools do not fit one message.
+        skill::DESCRIBE => {
+            let bytes = description.as_bytes();
+            let start = (offset as usize).min(bytes.len());
+            let end = (start + jarvis_native::MESSAGE_DATA_MAX).min(bytes.len());
+            (skill::OK, bytes[start..end].to_vec())
+        }
         skill::INVOKE => {
             let call: Value = match serde_json::from_slice(data) {
                 Ok(call) => call,

@@ -254,6 +254,7 @@ fn program_tools(taken: &[String]) -> Vec<Made> {
                 name: called,
                 description: format!("{} (from the {} program)", tool.description, app.name),
                 parameters: json!({"type": "object", "properties": properties, "required": required}),
+                shows: tool.show.as_ref().map(|_| app.name.clone()),
                 run: Box::new(move |arguments| run_tool(&app, &name, arguments)),
             });
         }

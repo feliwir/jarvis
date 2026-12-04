@@ -138,6 +138,18 @@ impl Assistant {
         })
     }
 
+    /// Closes a card's program and takes the card away.
+    fn drop_card(&mut self, guest: GuestId) {
+        if let Some(host) = self.host.as_mut() {
+            host.close(guest);
+        }
+        for turn in &mut self.turns {
+            if let Turn::Answer { cards, .. } = turn {
+                cards.retain(|card| card.guest != guest);
+            }
+        }
+    }
+
     /// Closes the oldest programs beyond [`LIVE_MOST`].
     fn close_old(&mut self) {
         let Some(host) = &self.host else { return };
@@ -242,7 +254,15 @@ impl App for Assistant {
             match (arrived, last) {
                 (Arrived::Tool(line), Some(Turn::Answer { tools, .. })) => {
                     shown.push(line.clone());
-                    tools.push(line);
+                    match line.strip_prefix(jarvis_proto::assistant::FAILED_MARK) {
+                        // The call before failed.
+                        Some(_) => {
+                            if let Some(call) = tools.last_mut() {
+                                call.push_str(" (failed)");
+                            }
+                        }
+                        None => tools.push(line),
+                    }
                 }
                 (Arrived::Text(more), Some(Turn::Answer { text, .. })) => text.push_str(&more),
                 (Arrived::Done, Some(Turn::Answer { done, .. })) => {
@@ -262,7 +282,17 @@ impl App for Assistant {
                 _ => {}
             }
         }
+        // The program the last call started, until a line says it failed:
+        // then it shows nothing.
+        let mut started = None;
         for line in shown {
+            if line.starts_with(jarvis_proto::assistant::FAILED_MARK) {
+                if let Some(guest) = started.take() {
+                    self.drop_card(guest);
+                }
+                continue;
+            }
+            started = None;
             if let Some(card) = self.show(&line)
                 && let Some(Turn::Answer { cards, .. }) = self
                     .turns
@@ -270,6 +300,7 @@ impl App for Assistant {
                     .rev()
                     .find(|turn| matches!(turn, Turn::Answer { .. }))
             {
+                started = Some(card.guest);
                 cards.push(card);
             }
         }
@@ -462,7 +493,8 @@ fn ask(question: &str, report: &mpsc::Sender<Arrived>) {
     let asking = std::thread::spawn(move || {
         let reply = jarvis_native::call_endpoint_passing(
             daemon,
-            [assistant::ASK, conversation, 0, 0],
+            // It shows the programs tools name, with the answer.
+            [assistant::ASK, conversation, assistant::SHOWS_PROGRAMS, 0],
             question.as_bytes(),
             file,
         );
