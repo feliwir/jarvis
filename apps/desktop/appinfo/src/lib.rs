@@ -352,6 +352,55 @@ pub fn pick<'a>(apps: &'a [App], wanted: &str) -> Result<&'a App, Vec<&'a App>> 
     }
 }
 
+/// The programs among `apps` the desktop opens that fit `query`, what
+/// someone typed in a menu, best first: all of them by name when it is
+/// empty. Every word typed must start a word of the name, id, program or
+/// a keyword, or be in the name (two letters or more) or description
+/// (three or more); a word at the start of the name counts most, one only
+/// in the description least.
+pub fn search<'a>(apps: &'a [App], query: &str) -> Vec<&'a App> {
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    let starts_a_word = |text: &str, word: &str| {
+        text.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|part| part.starts_with(word))
+    };
+    let score = |app: &App| -> Option<u32> {
+        let name = app.name.to_lowercase();
+        let mut total = 0;
+        for word in &words {
+            total += if name.starts_with(word.as_str()) {
+                8
+            } else if starts_a_word(&name, word) {
+                6
+            } else if starts_a_word(&app.id, word) || starts_a_word(&app.exec, word) {
+                5
+            } else if app.keywords.iter().any(|k| starts_a_word(k, word)) {
+                4
+            } else if word.chars().count() >= 2 && name.contains(word.as_str()) {
+                3
+            } else if word.chars().count() >= 3
+                && app.description.to_lowercase().contains(word.as_str())
+            {
+                1
+            } else {
+                return None;
+            };
+        }
+        Some(total)
+    };
+    let mut found: Vec<(u32, &App)> = apps
+        .iter()
+        .filter(|app| app.opens())
+        .filter_map(|app| score(app).map(|s| (s, app)))
+        .collect();
+    found.sort_by(|(a, x), (b, y)| {
+        b.cmp(a)
+            .then_with(|| x.name.to_lowercase().cmp(&y.name.to_lowercase()))
+    });
+    found.into_iter().map(|(_, app)| app).collect()
+}
+
 /// Asking the desktop to open a program in a window.
 ///
 /// The desktop listens on `$XDG_RUNTIME_DIR/jarvis-desktop` (a Unix
@@ -665,6 +714,54 @@ description = "Home"
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].id, "a");
         assert_eq!(problems.len(), 1);
+    }
+
+    #[test]
+    fn a_menu_finds_programs_as_they_are_typed() {
+        let mut files = app("files", "Files", &["folders", "file manager"]);
+        files.description = "Browse folders and files".into();
+        let mut shell = app("jsh", "Shell", &["commands"]);
+        shell.window = false;
+        shell.terminal = true;
+        let mut grep = app("grep", "Grep", &[]);
+        grep.window = false;
+        let apps = [
+            app("vulkan-tools", "Vulkan Cube", &["vkcube", "gpu"]),
+            app("assistant", "Assistant", &["chat", "ai"]),
+            app("terminal", "Terminal", &["shell", "console"]),
+            files,
+            shell,
+            grep,
+        ];
+        let names = |query: &str| -> Vec<String> {
+            search(&apps, query)
+                .iter()
+                .map(|a| a.name.clone())
+                .collect()
+        };
+        // Everything the desktop opens, by name; not command-line tools.
+        assert_eq!(
+            names(""),
+            ["Assistant", "Files", "Shell", "Terminal", "Vulkan Cube"]
+        );
+        assert_eq!(names("  "), names(""));
+        // One letter: the starts of words only (vulkan-tools).
+        assert_eq!(names("t"), ["Terminal", "Vulkan Cube"]);
+        assert_eq!(names("TER"), ["Terminal"]);
+        assert_eq!(names("ista"), ["Assistant"]);
+        // A word of the name, a keyword, the id.
+        assert_eq!(names("cube"), ["Vulkan Cube"]);
+        assert_eq!(names("vkc"), ["Vulkan Cube"]);
+        assert_eq!(names("jsh"), ["Shell"]);
+        // The name first, then a keyword.
+        assert_eq!(names("sh"), ["Shell", "Terminal"]);
+        // In the description only.
+        assert_eq!(names("browse"), ["Files"]);
+        // Every word must fit.
+        assert_eq!(names("vulkan gpu"), ["Vulkan Cube"]);
+        assert!(names("vulkan chat").is_empty());
+        assert!(names("grep").is_empty());
+        assert!(names("paint").is_empty());
     }
 
     #[test]
