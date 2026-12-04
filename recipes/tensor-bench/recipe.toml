@@ -1,0 +1,18 @@
+[package]
+version = "0.0.1"
+description = "Benchmarks the tensor library and its models against candle"
+
+[source]
+# Jarvis's own: built from this repository.
+path = "apps/bin/tensor-bench"
+
+[build]
+template = "cargo"
+
+[build.cargo]
+package = "tensor-bench"
+# candle's kernels only use AVX2 and FMA when compiled for them, so it is
+# built as jarvisd builds it, to compare with candle as Jarvis runs it.
+# The tensor library picks its kernels at run time either way.
+rustflags = ["-C", "target-feature=+avx,+avx2,+fma,+f16c"]
+target-dir = "apps/target/avx2"

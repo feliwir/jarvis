@@ -24,7 +24,16 @@ use tensor::source::WeightSource;
 use tensor::source::gguf::Gguf;
 use tensor::{Backend, Graph, Shape};
 
-const DEFAULT_MODEL: &str = "disk/models/qwen2.5-1.5b-instruct-q4_k_m.gguf";
+/// The model used unless one is named: on Jarvis's data disk, else in the
+/// repository's `disk/models` (run from the repository's root).
+fn default_model() -> &'static str {
+    const JARVIS: &str = "/mnt/data/models/qwen2.5-1.5b-instruct-q4_k_m.gguf";
+    if std::path::Path::new(JARVIS).exists() {
+        JARVIS
+    } else {
+        "disk/models/qwen2.5-1.5b-instruct-q4_k_m.gguf"
+    }
+}
 /// The weights timed: one of each format and shape a layer has.
 const WEIGHTS: [&str; 3] = [
     "blk.0.ffn_gate.weight",
@@ -50,9 +59,9 @@ fn time(mut f: impl FnMut()) -> Duration {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("ops") | None => ops(args.get(1).map_or(DEFAULT_MODEL, String::as_str)),
+        Some("ops") | None => ops(args.get(1).map_or(default_model(), String::as_str)),
         Some("e2e") => e2e(
-            args.get(1).map_or(DEFAULT_MODEL, String::as_str),
+            args.get(1).map_or(default_model(), String::as_str),
             args.get(2)
                 .map_or(8, |n| n.parse().expect("a number of threads")),
         ),
