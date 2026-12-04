@@ -8,8 +8,8 @@
 use core::arch::x86_64::*;
 
 use crate::cpu::pack::{
-    Q4K_MINS, Q4K_SCALES, Q4K_TILE, Q4K_VALUES, Q6K_SCALES, Q6K_TILE, Q6K_VALUES, Q8_0_TILE,
-    Q8_0_VALUES,
+    Q4K_MINS, Q4K_SCALES, Q4K_TILE, Q4K_VALUES, Q5K_HIGH, Q5K_TILE, Q6K_SCALES, Q6K_TILE,
+    Q6K_VALUES, Q8_0_TILE, Q8_0_VALUES,
 };
 
 use super::{
@@ -239,30 +239,68 @@ super::by_rows!(q4_0_avx2 = q4_0, "avx2,fma,f16c");
 super::by_rows!(q4k_avx2 = q4k, "avx2,fma,f16c");
 super::by_rows!(q6k_avx2 = q6k, "avx2,fma,f16c");
 
-/// A strip of Q4_K tiles against rows of Q8_K activations: per sub-block
-/// of 32 values, 16-bit sums of `maddubs` (at most 8 × 2 × 15 × 128, so
-/// they cannot overflow), then the 16 rows' scales and minimums.
+/// As `avx512::fifth_bits`, for 256-bit halves of the fifth bits.
+#[target_feature(enable = "avx2")]
+fn fifth_bits(high: __m256i, k: usize) -> (__m256i, __m256i) {
+    let bit = _mm256_set1_epi8(0x10);
+    let (low, up) = match k {
+        0 => (_mm256_slli_epi16(high, 4), _mm256_slli_epi16(high, 3)),
+        1 => (_mm256_slli_epi16(high, 2), _mm256_slli_epi16(high, 1)),
+        2 => (high, _mm256_srli_epi16(high, 1)),
+        _ => (_mm256_srli_epi16(high, 2), _mm256_srli_epi16(high, 3)),
+    };
+    (_mm256_and_si256(low, bit), _mm256_and_si256(up, bit))
+}
+
+/// A strip of Q4_K (or, with `FIVE`, Q5_K) tiles against rows of Q8_K
+/// activations: per sub-block of 32 values, 16-bit sums of `maddubs`,
+/// widened to 32 bits once they could overflow (a pair of products is at
+/// most 2 × 15 × 128 with four bits, 2 × 31 × 128 with five: four groups
+/// fit 16 bits, or two), then the 16 rows' scales and minimums.
 #[target_feature(enable = "avx2,fma,f16c")]
-fn q4k_tiles<const N: usize>(strip: &[u8], a: [&[u8]; N]) -> [[f32; 16]; N] {
-    let blocks = strip.len() / Q4K_TILE;
+fn q45k_tiles<const N: usize, const FIVE: bool>(strip: &[u8], a: [&[u8]; N]) -> [[f32; 16]; N] {
+    let tile_bytes = if FIVE { Q5K_TILE } else { Q4K_TILE };
+    let widen_every = if FIVE { 2 } else { 4 };
+    let blocks = strip.len() / tile_bytes;
+    assert!(strip.len() == tile_bytes * blocks);
     assert!(a.iter().all(|a| a.len() == 292 * blocks));
     let low = _mm256_set1_epi8(0x0f);
     let ones = _mm256_set1_epi16(1);
     let mut acc = [[_mm256_setzero_ps(); 2]; N];
-    for (b, tile) in strip.as_chunks::<Q4K_TILE>().0.iter().enumerate() {
+    for (b, tile) in strip.chunks_exact(tile_bytes).enumerate() {
         for sub in 0..8 {
+            // SAFETY: each sub-block's 64 bytes of fifth bits.
+            let high: [__m256i; 2] = core::array::from_fn(|h| {
+                if FIVE {
+                    unsafe {
+                        _mm256_loadu_si256(tile.as_ptr().add(Q5K_HIGH + 64 * sub + 32 * h).cast())
+                    }
+                } else {
+                    _mm256_setzero_si256()
+                }
+            });
+            let mut wide = [[_mm256_setzero_si256(); 2]; N];
             let mut sums = [[_mm256_setzero_si256(); 2]; N];
-            for g in 4 * sub..4 * sub + 4 {
+            for k in 0..4 {
+                let g = 4 * sub + k;
                 // SAFETY: 64 bytes per group of 8 values in the tile.
                 let packed: [__m256i; 2] = core::array::from_fn(|h| unsafe {
                     _mm256_loadu_si256(tile.as_ptr().add(Q4K_VALUES + 64 * g + 32 * h).cast())
                 });
+                let values: [(__m256i, __m256i); 2] = core::array::from_fn(|h| {
+                    let lo = _mm256_and_si256(packed[h], low);
+                    let hi = _mm256_and_si256(_mm256_srli_epi16(packed[h], 4), low);
+                    if FIVE {
+                        let (fifth_lo, fifth_hi) = fifth_bits(high[h], k);
+                        (_mm256_or_si256(lo, fifth_lo), _mm256_or_si256(hi, fifth_hi))
+                    } else {
+                        (lo, hi)
+                    }
+                });
                 for (sums, a) in sums.iter_mut().zip(a) {
                     let first = broadcast4(a, 292 * b + 4 + 8 * g);
                     let second = broadcast4(a, 292 * b + 8 + 8 * g);
-                    for (sum, packed) in sums.iter_mut().zip(packed) {
-                        let lo = _mm256_and_si256(packed, low);
-                        let hi = _mm256_and_si256(_mm256_srli_epi16(packed, 4), low);
+                    for (sum, (lo, hi)) in sums.iter_mut().zip(values) {
                         *sum = _mm256_add_epi16(
                             *sum,
                             _mm256_add_epi16(
@@ -270,6 +308,14 @@ fn q4k_tiles<const N: usize>(strip: &[u8], a: [&[u8]; N]) -> [[f32; 16]; N] {
                                 _mm256_maddubs_epi16(hi, second),
                             ),
                         );
+                    }
+                }
+                if (k + 1) % widen_every == 0 {
+                    for (wide, sums) in wide.iter_mut().zip(&mut sums) {
+                        for (wide, sum) in wide.iter_mut().zip(sums) {
+                            *wide = madd_add(*wide, *sum, ones);
+                            *sum = _mm256_setzero_si256();
+                        }
                     }
                 }
             }
@@ -282,11 +328,11 @@ fn q4k_tiles<const N: usize>(strip: &[u8], a: [&[u8]; N]) -> [[f32; 16]; N] {
                         _mm256_loadu_ps(tile.as_ptr().add(Q4K_MINS + at).cast()),
                     )
                 };
-                for (acc, (sums, a)) in acc.iter_mut().zip(sums.iter().zip(a)) {
+                for (acc, (wide, a)) in acc.iter_mut().zip(wide.iter().zip(a)) {
                     let dy = f32_at(a, 292 * b);
                     let bsum =
                         i16_at(a, 292 * b + 260 + 4 * sub) + i16_at(a, 292 * b + 262 + 4 * sub);
-                    let total = _mm256_cvtepi32_ps(_mm256_madd_epi16(sums[h], ones));
+                    let total = _mm256_cvtepi32_ps(wide[h]);
                     acc[h] =
                         _mm256_fmadd_ps(total, _mm256_mul_ps(scale, _mm256_set1_ps(dy)), acc[h]);
                     acc[h] = _mm256_fnmadd_ps(min, _mm256_set1_ps(dy * bsum as f32), acc[h]);
@@ -303,6 +349,16 @@ fn q4k_tiles<const N: usize>(strip: &[u8], a: [&[u8]; N]) -> [[f32; 16]; N] {
         }
         out
     })
+}
+
+#[target_feature(enable = "avx2,fma,f16c")]
+fn q4k_tiles<const N: usize>(strip: &[u8], a: [&[u8]; N]) -> [[f32; 16]; N] {
+    q45k_tiles::<N, false>(strip, a)
+}
+
+#[target_feature(enable = "avx2,fma,f16c")]
+fn q5k_tiles<const N: usize>(strip: &[u8], a: [&[u8]; N]) -> [[f32; 16]; N] {
+    q45k_tiles::<N, true>(strip, a)
 }
 
 /// A strip of Q8_0 tiles against rows of Q8_0 activations, signed ×
@@ -432,6 +488,7 @@ fn q6k_tiles<const N: usize>(strip: &[u8], a: [&[u8]; N]) -> [[f32; 16]; N] {
     })
 }
 
+super::by_tiles!(q5k_tiles_avx2 = q5k_tiles, "avx2,fma,f16c");
 super::by_tiles!(q6k_tiles_avx2 = q6k_tiles, "avx2,fma,f16c");
 super::by_tiles!(q4k_tiles_avx2 = q4k_tiles, "avx2,fma,f16c");
 super::by_tiles!(q8_0_tiles_avx2 = q8_0_tiles, "avx2,fma,f16c");

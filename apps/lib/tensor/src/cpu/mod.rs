@@ -281,7 +281,7 @@ mod tests {
             .map(|i| ((i * 5) % 29) as f32 / 29.0 - 0.5)
             .collect();
         let ids = [0.0, 17.0, 47.0];
-        for dtype in [DType::Q4K, DType::Q8_0, DType::Q6K] {
+        for dtype in [DType::Q4K, DType::Q5K, DType::Q8_0, DType::Q6K] {
             let bytes = weights(dtype, n, k);
             let run = |level| {
                 let cpu = Cpu::with(level, 2);

@@ -51,6 +51,7 @@ pub(super) struct Kernels {
     /// Kernels for tiled weights; the formats without one stay in rows.
     q4k_tiles: Option<TileProduct>,
     q8_0_tiles: Option<TileProduct>,
+    q5k_tiles: Option<TileProduct>,
     q6k_tiles: Option<TileProduct>,
     quantize_q8_0: Quantize,
     quantize_q8k: Quantize,
@@ -66,6 +67,7 @@ static SCALAR: Kernels = Kernels {
     q6k: scalar::q6k,
     q4k_tiles: None,
     q8_0_tiles: None,
+    q5k_tiles: None,
     q6k_tiles: None,
     quantize_q8_0: scalar::quantize_q8_0,
     quantize_q8k: scalar::quantize_q8k,
@@ -88,6 +90,7 @@ static AVX2: Kernels = Kernels {
     q6k: x86::avx2::q6k_avx2,
     q4k_tiles: Some(x86::avx2::q4k_tiles_avx2),
     q8_0_tiles: Some(x86::avx2::q8_0_tiles_avx2),
+    q5k_tiles: Some(x86::avx2::q5k_tiles_avx2),
     q6k_tiles: Some(x86::avx2::q6k_tiles_avx2),
     quantize_q8_0: x86::avx2::quantize_q8_0_avx2,
     quantize_q8k: x86::avx2::quantize_q8k_avx2,
@@ -107,6 +110,7 @@ static AVX512_VNNI: Kernels = Kernels {
     q6k: x86::avx512::q6k_vnni,
     q4k_tiles: Some(x86::avx512::q4k_tiles_vnni),
     q8_0_tiles: Some(x86::avx512::q8_0_tiles_vnni),
+    q5k_tiles: Some(x86::avx512::q5k_tiles_vnni),
     q6k_tiles: Some(x86::avx512::q6k_tiles_vnni),
     ..AVX512
 };
@@ -178,6 +182,7 @@ impl Kernels {
         match dtype {
             DType::Q4K => self.q4k_tiles,
             DType::Q8_0 => self.q8_0_tiles,
+            DType::Q5K => self.q5k_tiles,
             DType::Q6K => self.q6k_tiles,
             _ => None,
         }

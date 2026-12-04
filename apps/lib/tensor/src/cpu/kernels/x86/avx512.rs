@@ -4,8 +4,8 @@
 use core::arch::x86_64::*;
 
 use crate::cpu::pack::{
-    Q4K_MINS, Q4K_SCALES, Q4K_TILE, Q4K_VALUES, Q6K_SCALES, Q6K_TILE, Q6K_VALUES, Q8_0_SUMS,
-    Q8_0_TILE, Q8_0_VALUES,
+    Q4K_MINS, Q4K_SCALES, Q4K_TILE, Q4K_VALUES, Q5K_HIGH, Q5K_TILE, Q6K_SCALES, Q6K_TILE,
+    Q6K_VALUES, Q8_0_SUMS, Q8_0_TILE, Q8_0_VALUES,
 };
 
 use super::avx2::{q4k_kernel, q6k_kernel};
@@ -70,18 +70,50 @@ fn broadcast4(bytes: &[u8], at: usize) -> __m512i {
     ))
 }
 
-/// A strip of Q4_K tiles against rows of Q8_K activations: 16 rows' sums
-/// of 4 products per `vpdpbusd`, two sub-blocks at a time, their low and
-/// high nibbles in sums of their own so that four chains run at once.
+/// The fifth bits of the values of group `4 × sub + k` of a Q5_K tile
+/// (see `cpu::pack`), from the sub-block's `high` bits, at bit 4 of the
+/// bytes that hold the low and the high nibbles' values. With `k` known
+/// at compile time (the callers' loops unroll), one shift and mask each.
+#[target_feature(enable = "avx512bw,avx512f")]
+fn fifth_bits(high: __m512i, k: usize) -> (__m512i, __m512i) {
+    let bit = _mm512_set1_epi8(0x10);
+    // 16-bit shifts: what crosses into the other byte misses bit 4.
+    let (low, up) = match k {
+        0 => (_mm512_slli_epi16(high, 4), _mm512_slli_epi16(high, 3)),
+        1 => (_mm512_slli_epi16(high, 2), _mm512_slli_epi16(high, 1)),
+        2 => (high, _mm512_srli_epi16(high, 1)),
+        _ => (_mm512_srli_epi16(high, 2), _mm512_srli_epi16(high, 3)),
+    };
+    (_mm512_and_si512(low, bit), _mm512_and_si512(up, bit))
+}
+
+/// A strip of Q4_K (or, with `FIVE`, Q5_K) tiles against rows of Q8_K
+/// activations: 16 rows' sums of 4 products per `vpdpbusd`, two
+/// sub-blocks at a time, their low and high nibbles in sums of their own
+/// so that four chains run at once.
 #[target_feature(enable = "avx512vnni,avx512vl,avx512bw,avx512f,avx2,fma,f16c")]
-fn q4k_tiles<const N: usize>(strip: &[u8], a: [&[u8]; N]) -> [[f32; 16]; N] {
-    let blocks = strip.len() / Q4K_TILE;
+fn q45k_tiles<const N: usize, const FIVE: bool>(strip: &[u8], a: [&[u8]; N]) -> [[f32; 16]; N] {
+    let tile_bytes = if FIVE { Q5K_TILE } else { Q4K_TILE };
+    let blocks = strip.len() / tile_bytes;
+    assert!(strip.len() == tile_bytes * blocks);
     assert!(a.iter().all(|a| a.len() == 292 * blocks));
     let low = _mm512_set1_epi8(0x0f);
     let mut acc = [_mm512_setzero_ps(); N];
     let mut mins = [_mm512_setzero_ps(); N];
-    for (b, tile) in strip.as_chunks::<Q4K_TILE>().0.iter().enumerate() {
+    for (b, tile) in strip.chunks_exact(tile_bytes).enumerate() {
         for pair in 0..4 {
+            // SAFETY: each sub-block's 64 bytes of fifth bits.
+            let high: [__m512i; 2] = core::array::from_fn(|half| {
+                if FIVE {
+                    unsafe {
+                        _mm512_loadu_si512(
+                            tile.as_ptr().add(Q5K_HIGH + 64 * (2 * pair + half)).cast(),
+                        )
+                    }
+                } else {
+                    _mm512_setzero_si512()
+                }
+            });
             let mut sums = [[_mm512_setzero_si512(); N]; 4];
             for step in 0..4 {
                 for half in 0..2 {
@@ -90,8 +122,13 @@ fn q4k_tiles<const N: usize>(strip: &[u8], a: [&[u8]; N]) -> [[f32; 16]; N] {
                     let packed = unsafe {
                         _mm512_loadu_si512(tile.as_ptr().add(Q4K_VALUES + 64 * g).cast())
                     };
-                    let lo = _mm512_and_si512(packed, low);
-                    let hi = _mm512_and_si512(_mm512_srli_epi16(packed, 4), low);
+                    let mut lo = _mm512_and_si512(packed, low);
+                    let mut hi = _mm512_and_si512(_mm512_srli_epi16(packed, 4), low);
+                    if FIVE {
+                        let (fifth_lo, fifth_hi) = fifth_bits(high[half], step);
+                        lo = _mm512_or_si512(lo, fifth_lo);
+                        hi = _mm512_or_si512(hi, fifth_hi);
+                    }
                     for (r, a) in a.iter().enumerate() {
                         let at = 292 * b + 4 + 8 * g;
                         sums[2 * half][r] =
@@ -131,6 +168,16 @@ fn q4k_tiles<const N: usize>(strip: &[u8], a: [&[u8]; N]) -> [[f32; 16]; N] {
         unsafe { _mm512_storeu_ps(out.as_mut_ptr(), _mm512_sub_ps(acc[r], mins[r])) };
         out
     })
+}
+
+#[target_feature(enable = "avx512vnni,avx512vl,avx512bw,avx512f,avx2,fma,f16c")]
+fn q4k_tiles<const N: usize>(strip: &[u8], a: [&[u8]; N]) -> [[f32; 16]; N] {
+    q45k_tiles::<N, false>(strip, a)
+}
+
+#[target_feature(enable = "avx512vnni,avx512vl,avx512bw,avx512f,avx2,fma,f16c")]
+fn q5k_tiles<const N: usize>(strip: &[u8], a: [&[u8]; N]) -> [[f32; 16]; N] {
+    q45k_tiles::<N, true>(strip, a)
 }
 
 /// A strip of Q8_0 tiles against rows of Q8_0 activations. `vpdpbusd`
@@ -246,6 +293,10 @@ fn q6k_tiles<const N: usize>(strip: &[u8], a: [&[u8]; N]) -> [[f32; 16]; N] {
     })
 }
 
+super::by_tiles!(
+    q5k_tiles_vnni = q5k_tiles,
+    "avx512vnni,avx512vl,avx512bw,avx512f,avx2,fma,f16c"
+);
 super::by_tiles!(
     q6k_tiles_vnni = q6k_tiles,
     "avx512vnni,avx512vl,avx512bw,avx512f,avx2,fma,f16c"
