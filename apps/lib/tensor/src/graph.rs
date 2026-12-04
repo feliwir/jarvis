@@ -139,6 +139,29 @@ pub enum Op<'a, B: Backend + ?Sized> {
 }
 
 impl<B: Backend + ?Sized> Op<'_, B> {
+    /// The values the operation reads.
+    pub fn inputs(&self) -> Vec<Var> {
+        match self {
+            Op::Input | Op::Weight(_) | Op::ReadCache { .. } => Vec::new(),
+            Op::Rows { x, .. }
+            | Op::MatMul { x, .. }
+            | Op::Scale(x, _)
+            | Op::RmsNorm { x, .. }
+            | Op::LayerNorm { x, .. }
+            | Op::Silu(x)
+            | Op::Gelu(x)
+            | Op::Rope { x, .. }
+            | Op::Softmax { x, .. }
+            | Op::Reshape(x, _)
+            | Op::SwapBatchRows(x)
+            | Op::WriteCache { x, .. } => vec![*x],
+            Op::GetRows { ids, .. } => vec![*ids],
+            Op::Attention { q, .. } => vec![*q],
+            Op::Add(a, b) | Op::Mul(a, b) => vec![*a, *b],
+            Op::BatchMatMul { a, bt, .. } => vec![*a, *bt],
+        }
+    }
+
     /// The operation's name, for profiles.
     pub fn kind(&self) -> &'static str {
         match self {

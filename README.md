@@ -173,7 +173,7 @@ programs on top.
 | `crates/tests/demo` | Test program init starts in many roles |
 | `ports/relibc` | The Jarvis port of relibc: a patch and the platform layer |
 | **`apps/`** | **Unix programs in Rust, built with `std` against relibc (a workspace of their own)** |
-| `apps/lib` | Libraries for programs, one per folder: `gfx`, drawing on the GPU (vello on wgpu) or the CPU (vello_cpu), with parley and bundled fonts; `ui`, the toolkit (declarative views, Wayland client); `appinfo`, the programs' descriptions (from their recipes' `[app]`); `llm`, the model library with conversations; `native`, native calls for `std` programs |
+| `apps/lib` | Libraries for programs, one per folder: `gfx`, drawing on the GPU (vello on wgpu) or the CPU (vello_cpu), with parley and bundled fonts; `ui`, the toolkit (declarative views, Wayland client); `appinfo`, the programs' descriptions (from their recipes' `[app]`); `tensor`, the inference library (GGUF weights, a CPU backend whose SIMD kernels are chosen at run time); `models`, language models built on it (Llama, Qwen2, Qwen3); `llm`, the model library with conversations, on `models`; `native`, native calls for `std` programs |
 | `apps/bin` | Programs, one per folder: `jarvisd`, the AI daemon; `jarvis`, its frontend; `skills`, the skill services; `infer`, one-off inference; `jsh`, the shell; `accounts` (`login`, `passwd`, `useradd`, `userdel`, `su`, `id`); `desktop`, the Wayland compositor and shell; `assistant`, the assistant in a window; `terminal`, a terminal emulator (alacritty_terminal); `calculator`, `clock`, `files`; `hello`, a test of `std`; `bench`, benchmarks; and the check programs the boot runs (`*-check`, `dynamic-rust`, `vulkan-rust`) |
 | `fuzz` | Fuzz targets: the capability store (`kcore`) and the ELF parser (`abi`) |
 | `recipes/` | One directory per package, with its `recipe.toml`: Jarvis's own programs and servers (pointing at their sources), programs and libraries from elsewhere (curl, rustls-ffi, zlib, coreutils, CA certificates), and the meta packages `base` and `desktop-session` |
@@ -239,7 +239,7 @@ cargo run --release -- image ../../images/default.toml ../../target/image/defaul
 
 Jarvis's own programs are built with cargo's dev profile: their own
 code lightly optimised and incremental, so a change rebuilds in
-seconds, their dependencies (candle, vello, ...) fully optimised.
+seconds, their dependencies (vello, tokenizers, ...) fully optimised.
 `JARVIS_DIST=1` builds them with the release profile, link-time
 optimised for distribution (smaller, minutes to build).
 
@@ -469,7 +469,8 @@ capabilities it needs, and verifies the outcome:
   calling `list_programs`). The interactive shell can then ask it.
 - If the model is on the data disk (`tools/fetch-model.sh`; the next run
   copies it there), **infer** answers a short prompt with SmolLM2-135M, a
-  small quantised model, on the CPU through candle. The assistant uses
+  small quantised model, on the CPU through the `models` crate. The
+  assistant uses
   Qwen3-4B-Instruct-2507, or Qwen2.5-1.5B-Instruct (about twice as fast)
   if it is the only one there or `model=qwen2.5-1.5b` is on the kernel
   command line (`cargo run-x86 -- shell model=qwen2.5-1.5b`); `infer

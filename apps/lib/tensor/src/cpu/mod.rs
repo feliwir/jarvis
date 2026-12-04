@@ -100,7 +100,14 @@ pub struct Cpu {
     pool: pool::Pool,
     /// Time per kind of operation, when `TENSOR_PROFILE` is set.
     profile: Option<Mutex<Profile>>,
+    /// Buffers of values no longer needed, for the next ones: a pass
+    /// through a model makes many values of the same few sizes, and new
+    /// memory costs mapping and zeroing.
+    buffers: Mutex<Vec<Vec<f32>>>,
 }
+
+/// Most buffers [`Cpu`] keeps for reuse.
+const KEPT_BUFFERS: usize = 32;
 
 /// Per kind of operation: how many ran, and for how long in all.
 #[derive(Default)]
@@ -125,7 +132,41 @@ impl Cpu {
             kernels: kernels::Kernels::for_level(level.min(Level::detect())),
             pool: pool::Pool::new(threads.max(1)),
             profile: std::env::var_os("TENSOR_PROFILE").map(|_| Mutex::default()),
+            buffers: Mutex::default(),
         }
+    }
+
+    /// An empty buffer with room for `len` values: the smallest kept one
+    /// that fits, else a new one.
+    fn buffer(&self, len: usize) -> Vec<f32> {
+        let mut buffers = self.buffers.lock().expect("buffers");
+        let best = buffers
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.capacity() >= len)
+            .min_by_key(|(_, b)| b.capacity())
+            .map(|(i, _)| i);
+        match best {
+            Some(i) => buffers.swap_remove(i),
+            None => Vec::with_capacity(len),
+        }
+    }
+
+    /// Keeps `buffer` for [`Cpu::buffer`], in place of the smallest kept
+    /// one if there are many already.
+    fn recycle(&self, mut buffer: Vec<f32>) {
+        buffer.clear();
+        let mut buffers = self.buffers.lock().expect("buffers");
+        if buffers.len() >= KEPT_BUFFERS {
+            let smallest = (0..buffers.len())
+                .min_by_key(|&i| buffers[i].capacity())
+                .expect("kept buffers");
+            if buffers[smallest].capacity() >= buffer.capacity() {
+                return;
+            }
+            buffers.swap_remove(smallest);
+        }
+        buffers.push(buffer);
     }
 
     /// With `TENSOR_PROFILE` set: the time each kind of operation took
@@ -200,6 +241,22 @@ impl Backend for Cpu {
         CpuCache {
             shape,
             data: Mutex::new(vec![0.0; shape.elems()]),
+        }
+    }
+
+    fn copy_cache(&self, from: &CpuCache, to: &CpuCache, rows: usize) {
+        let ([b, from_rows, c], [to_b, to_rows, to_c]) = (from.shape.0, to.shape.0);
+        assert!(
+            b == to_b && c == to_c && rows <= from_rows && rows <= to_rows,
+            "copying {rows} rows of {:?} into {:?}",
+            from.shape,
+            to.shape
+        );
+        let source = from.data.lock().expect("cache");
+        let mut target = to.data.lock().expect("cache");
+        for i in 0..b {
+            target[i * to_rows * c..][..rows * c]
+                .copy_from_slice(&source[i * from_rows * c..][..rows * c]);
         }
     }
 

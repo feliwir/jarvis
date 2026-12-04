@@ -8,7 +8,7 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use super::{Cpu, CpuCache, kernels};
-use crate::graph::{Graph, Op, Shape};
+use crate::graph::{Graph, Op, Shape, Var};
 
 /// Elements from which an operation is split across the threads.
 const SPLIT_FROM: usize = 1 << 14;
@@ -54,9 +54,27 @@ impl Value<'_> {
 
 pub(super) fn run<'a>(cpu: &Cpu, graph: &'a Graph<'a, Cpu>, inputs: &[&'a [f32]]) -> Vec<Vec<f32>> {
     assert_eq!(inputs.len(), graph.inputs.len(), "inputs");
+    // Each value is freed after the last operation that reads it, so that
+    // a pass holds a few of its values at a time, not all of them.
+    let mut last_use: Vec<usize> = (0..graph.nodes.len()).collect();
+    for (index, node) in graph.nodes.iter().enumerate() {
+        for input in node.op.inputs() {
+            last_use[input.0] = index;
+        }
+    }
+    for output in &graph.outputs {
+        last_use[output.0] = usize::MAX;
+    }
+    let free = |value: Value<'_>| {
+        if let Value::Shared(shared) = value
+            && let Ok(buffer) = Arc::try_unwrap(shared)
+        {
+            cpu.recycle(buffer);
+        }
+    };
     let mut values: Vec<Value<'a>> = Vec::with_capacity(graph.nodes.len());
     let mut next_input = 0;
-    for node in &graph.nodes {
+    for (index, node) in graph.nodes.iter().enumerate() {
         let shape = node.shape;
         let started = cpu.profile.as_ref().map(|_| std::time::Instant::now());
         let value = match &node.op {
@@ -85,6 +103,14 @@ pub(super) fn run<'a>(cpu: &Cpu, graph: &'a Graph<'a, Cpu>, inputs: &[&'a [f32]]
             entry.1 += started.elapsed();
         }
         values.push(value);
+        for input in node.op.inputs().into_iter().chain([Var(index)]) {
+            if last_use[input.0] == index {
+                free(std::mem::replace(
+                    &mut values[input.0],
+                    Value::Borrowed(&[]),
+                ));
+            }
+        }
     }
     let outputs: Vec<Value<'a>> = graph
         .outputs
@@ -92,7 +118,7 @@ pub(super) fn run<'a>(cpu: &Cpu, graph: &'a Graph<'a, Cpu>, inputs: &[&'a [f32]]
         .map(|var| values[var.0].clone())
         .collect();
     // Only the outputs' own references remain, so they move out whole.
-    drop(values);
+    values.into_iter().for_each(free);
     outputs.into_iter().map(Value::into_vec).collect()
 }
 
@@ -105,7 +131,7 @@ fn rows_from<'s>(
     source: impl Fn(usize) -> &'s [f32] + Sync,
     then: impl Fn(usize, &mut [f32]) + Sync,
 ) -> Vec<f32> {
-    let mut out = Vec::with_capacity(rows * cols);
+    let mut out = cpu.buffer(rows * cols);
     let shared = kernels::Out::uninit(&mut out.spare_capacity_mut()[..rows * cols]);
     let part = |range: std::ops::Range<usize>| {
         for r in range {
@@ -158,7 +184,7 @@ fn compute(
                 weight.cols,
                 &cpu.pool,
             );
-            let mut out = Vec::with_capacity(shape.elems());
+            let mut out = cpu.buffer(shape.elems());
             let shared = kernels::Out::uninit(&mut out.spare_capacity_mut()[..shape.elems()]);
             cpu.pool.split(kernels::matmul_units(weight), |units| {
                 kernels::matmul_part(cpu.kernels, weight, &prepared, units, &shared);
@@ -184,7 +210,8 @@ fn compute(
             )
         }
         Op::GetRows { table, ids } => {
-            let mut out = vec![0.0; shape.elems()];
+            let mut out = cpu.buffer(shape.elems());
+            out.resize(shape.elems(), 0.0);
             for (row, &id) in out.chunks_exact_mut(cols).zip(values[ids.0].iter()) {
                 let id = id as usize;
                 assert!(id < table.rows, "row {id} of {}", table.rows);
@@ -280,7 +307,8 @@ fn compute(
             bt,
             transposed_b,
         } => {
-            let mut out = vec![0.0; shape.elems()];
+            let mut out = cpu.buffer(shape.elems());
+            out.resize(shape.elems(), 0.0);
             batch_matmul(
                 cpu,
                 (graph.shape(*a), &values[a.0]),
@@ -325,7 +353,7 @@ fn compute(
         Op::ReadCache { cache, rows } => {
             let data = cache.data.lock().expect("cache");
             let [b, capacity, c] = cache.shape.0;
-            let mut out = Vec::with_capacity(b * rows * c);
+            let mut out = cpu.buffer(b * rows * c);
             for i in 0..b {
                 out.extend_from_slice(&data[i * capacity * c..(i * capacity + rows) * c]);
             }
@@ -398,7 +426,7 @@ fn attention(
         values.data.lock().expect("cache"),
     );
     let (keys, values): (&[f32], &[f32]) = (&keys, &values);
-    let mut out = Vec::with_capacity(t * heads * dim);
+    let mut out = cpu.buffer(t * heads * dim);
     let shared = kernels::Out::uninit(&mut out.spare_capacity_mut()[..t * heads * dim]);
     let part = |units: std::ops::Range<usize>| {
         let mut scores = vec![0f32; rows];

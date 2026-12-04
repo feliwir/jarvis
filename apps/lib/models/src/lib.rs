@@ -163,7 +163,10 @@ pub struct State<B: Backend> {
     capacity: usize,
 }
 
-impl<B: Backend> State<B> {
+impl<B: Backend> State<B>
+where
+    B::Cache: CacheInfo,
+{
     /// Tokens processed so far.
     pub fn position(&self) -> usize {
         self.position
@@ -172,6 +175,42 @@ impl<B: Backend> State<B> {
     /// Tokens it has room for.
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// A copy, with the same room, that goes on on its own.
+    pub fn copy(&self, backend: &B) -> Self {
+        self.with_capacity(backend, self.capacity)
+    }
+
+    /// Makes room for `tokens` in all, at least doubling the room when it
+    /// grows, so that growing token by token copies little in all.
+    pub fn reserve(&mut self, backend: &B, tokens: usize) {
+        if tokens > self.capacity {
+            *self = self.with_capacity(backend, tokens.max(2 * self.capacity));
+        }
+    }
+
+    /// A copy with room for `capacity` tokens.
+    fn with_capacity(&self, backend: &B, capacity: usize) -> Self {
+        let caches = self
+            .caches
+            .iter()
+            .map(|(keys, values)| {
+                let [heads, _, dim] = keys.shape().0;
+                let shape = Shape([heads, capacity, dim]);
+                let copy = |from: &B::Cache| {
+                    let to = backend.cache(shape);
+                    backend.copy_cache(from, &to, self.position);
+                    to
+                };
+                (copy(keys), copy(values))
+            })
+            .collect();
+        Self {
+            caches,
+            position: self.position,
+            capacity,
+        }
     }
 }
 

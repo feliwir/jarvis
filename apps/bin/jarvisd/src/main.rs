@@ -487,7 +487,6 @@ impl Daemon {
 }
 
 fn main() {
-    llm::configure_threads();
     let (Some(endpoint), Some(stream)) = (
         jarvis_native::slot(SLOT_SERVE),
         jarvis_native::slot(SLOT_AUDIT),

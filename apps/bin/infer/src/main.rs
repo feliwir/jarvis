@@ -65,7 +65,6 @@ fn run() -> Result<(), String> {
 }
 
 fn main() {
-    llm::configure_threads();
     if let Err(message) = run() {
         eprintln!("infer: {message}");
         std::process::exit(1);

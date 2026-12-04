@@ -37,6 +37,10 @@ pub trait Backend {
     /// A cache of `shape`, zero-filled.
     fn cache(&self, shape: Shape) -> Self::Cache;
 
+    /// Copies the first `rows` rows of each batch of `from` into `to`,
+    /// which has as many batches and columns, and room for them.
+    fn copy_cache(&self, from: &Self::Cache, to: &Self::Cache, rows: usize);
+
     /// Runs `graph` with `inputs` (one per [`Graph::input`], in order)
     /// and returns the values of its outputs ([`Graph::output`]), in
     /// order.

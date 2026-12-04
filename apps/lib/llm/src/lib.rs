@@ -1,23 +1,18 @@
 //! Local language models: a quantised GGUF model of the Llama family
 //! (SmolLM2, Llama, Mistral, ...), of Qwen2 (Qwen2, Qwen2.5) or of Qwen3,
-//! loaded with candle, talked to in the ChatML format.
+//! run by Jarvis's own inference library (the `models` and `tensor`
+//! crates), talked to in the ChatML format.
 //!
-//! A [`Conversation`] keeps its own copy of the model's cache of processed
-//! tokens (the weights themselves are shared), so continuing it only costs
-//! the new tokens, and several conversations can be kept side by side.
+//! A [`Conversation`] keeps its own cache of the processed tokens' keys
+//! and values (the weights themselves are shared), so continuing it only
+//! costs the new tokens, and several conversations can be kept side by
+//! side.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use candle_core::quantized::gguf_file;
-use candle_core::{Device, Tensor};
-use candle_transformers::generation::LogitsProcessor;
-use candle_transformers::models::quantized_llama;
-
-mod embedding;
-mod qwen2;
-mod qwen3;
-use qwen2 as quantized_qwen2;
-use qwen3 as quantized_qwen3;
+use tensor::cpu::Cpu;
+use tensor::source::gguf::Gguf;
 use tokenizers::Tokenizer;
 
 /// Where the models are: on the data disk (tools/fetch-model.sh).
@@ -75,58 +70,41 @@ impl Known {
         }
     }
 }
+
 /// The end of a turn in ChatML.
 const END_OF_TURN: &str = "<|im_end|>";
-/// Threads the numeric kernels use at most, unless `RAYON_NUM_THREADS`
-/// says otherwise. Measured with Qwen2.5-1.5B on Jarvis with 16
-/// processors: reading a 313-token prompt takes 4.9 s with 2 threads,
-/// 3.4 s with 4, 2.8 s with 8 and 3.0 s with 16; writing runs at 38 tokens/s
-/// with 2 to 8 threads and 32 with 16. Writing reads every weight once per
-/// token, so memory bandwidth caps it early; more threads beyond that only
-/// add the cost of waking them hundreds of times per token.
+
+/// Threads the model runs on at most, unless `LLM_THREADS` says
+/// otherwise. Writing a token reads every weight once, so memory
+/// bandwidth caps it early (see `tensor-bench e2e`).
 const DEFAULT_THREADS: usize = 8;
 
-/// Sets how many threads the numeric kernels use (see [`DEFAULT_THREADS`]).
-/// Most tokens fed through the model at once (see `Model::process`).
-const CHUNK: usize = 256;
+/// Most tokens fed through the model at once (see `Model::process`): the
+/// activations of a pass take memory for each of them.
+const CHUNK: usize = 512;
 
-/// Call first thing in `main`, while the program has one thread.
-pub fn configure_threads() {
-    if std::env::var_os("RAYON_NUM_THREADS").is_none() {
-        let threads = std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .min(DEFAULT_THREADS);
-        // SAFETY: called while no other thread could read the environment.
-        unsafe { std::env::set_var("RAYON_NUM_THREADS", threads.to_string()) };
-    }
-}
+/// Tokens a new conversation has room for; it grows by doubling.
+const FIRST_CAPACITY: usize = 1024;
 
-/// The model's weights and its cache, by architecture. Cloning shares the
-/// weights and copies the cache.
-#[derive(Clone)]
-enum Weights {
-    Llama(quantized_llama::ModelWeights),
-    Qwen2(quantized_qwen2::ModelWeights),
-    Qwen3(quantized_qwen3::ModelWeights),
-}
-
-impl Weights {
-    fn forward(&mut self, input: &Tensor, position: usize) -> candle_core::Result<Tensor> {
-        match self {
-            Self::Llama(weights) => weights.forward(input, position),
-            Self::Qwen2(weights) => weights.forward(input, position),
-            Self::Qwen3(weights) => weights.forward(input, position),
-        }
-    }
+fn threads() -> usize {
+    std::env::var("LLM_THREADS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(DEFAULT_THREADS)
+        })
+        .max(1)
 }
 
 pub struct Model {
-    weights: Weights,
+    model: Arc<models::Model<Cpu>>,
+    cpu: Arc<Cpu>,
     tokenizer: Tokenizer,
-    device: Device,
     end: Option<u32>,
-    /// Whether new tokens go through the model at once where it can (see
-    /// `process`); off only to compare with one by one.
+    /// Whether new tokens go through the model at once (see `process`);
+    /// off only to compare with one by one.
     batch: bool,
     /// How long loading took.
     pub load_time: Duration,
@@ -150,6 +128,50 @@ impl Default for Sampling {
     }
 }
 
+/// Chooses tokens from logits: the likeliest at temperature 0, else at
+/// random by their probabilities at that temperature.
+struct Sampler {
+    temperature: f32,
+    state: u64,
+}
+
+impl Sampler {
+    fn new(sampling: &Sampling) -> Self {
+        Self {
+            temperature: sampling.temperature as f32,
+            // xorshift needs a state other than 0.
+            state: sampling.seed | 1,
+        }
+    }
+
+    /// A number in `0..1`.
+    fn uniform(&mut self) -> f32 {
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        (self.state >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    fn sample(&mut self, logits: &[f32]) -> u32 {
+        if self.temperature <= 0.0 {
+            return models::argmax(logits);
+        }
+        let max = logits.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
+        let weights: Vec<f32> = logits
+            .iter()
+            .map(|&v| ((v - max) / self.temperature).exp())
+            .collect();
+        let mut left = self.uniform() * weights.iter().sum::<f32>();
+        for (token, &weight) in weights.iter().enumerate() {
+            if left < weight {
+                return token as u32;
+            }
+            left -= weight;
+        }
+        models::argmax(logits)
+    }
+}
+
 /// How a reply went.
 pub struct Report {
     /// Tokens processed before generating (new ones only).
@@ -166,12 +188,22 @@ impl Report {
 }
 
 /// A conversation: its text as tokens, and the model state for them.
-#[derive(Clone)]
 pub struct Conversation {
-    weights: Weights,
+    state: models::State<Cpu>,
+    cpu: Arc<Cpu>,
     tokens: Vec<u32>,
-    /// How many of `tokens` the cache holds.
-    processed: usize,
+}
+
+impl Clone for Conversation {
+    /// A copy of the conversation and of its cache, which goes on on its
+    /// own.
+    fn clone(&self) -> Self {
+        Self {
+            state: self.state.copy(&self.cpu),
+            cpu: self.cpu.clone(),
+            tokens: self.tokens.clone(),
+        }
+    }
 }
 
 impl Conversation {
@@ -183,44 +215,26 @@ impl Conversation {
     pub fn is_empty(&self) -> bool {
         self.tokens.is_empty()
     }
-}
 
-fn error(e: candle_core::Error) -> String {
-    e.to_string()
+    /// How many of `tokens` the cache holds.
+    fn processed(&self) -> usize {
+        self.state.position()
+    }
 }
 
 impl Model {
     pub fn load(model: &str, tokenizer: &str) -> Result<Self, String> {
         let started = Instant::now();
-        let device = Device::Cpu;
-        let mut file = std::fs::File::open(model).map_err(|e| format!("{model}: {e}"))?;
-        let content = gguf_file::Content::read(&mut file).map_err(|e| format!("{model}: {e}"))?;
-        let architecture = content
-            .metadata
-            .get("general.architecture")
-            .and_then(|value| value.to_string().ok())
-            .cloned()
-            .unwrap_or_default();
-        let weights = match architecture.as_str() {
-            "qwen2" => quantized_qwen2::ModelWeights::from_gguf(content, &mut file, &device)
-                .map(Weights::Qwen2),
-            "qwen3" => quantized_qwen3::ModelWeights::from_gguf(content, &mut file, &device)
-                .map(Weights::Qwen3),
-            "llama" => quantized_llama::ModelWeights::from_gguf(content, &mut file, &device)
-                .map(Weights::Llama),
-            other => {
-                return Err(format!(
-                    "{model}: models of type \"{other}\" are not supported"
-                ));
-            }
-        }
-        .map_err(error)?;
+        let cpu = Arc::new(Cpu::with(tensor::cpu::Level::detect(), threads()));
+        let mut source = Gguf::open(model).map_err(|e| format!("{model}: {e}"))?;
+        let weights =
+            models::Model::load(&*cpu, &mut source).map_err(|e| format!("{model}: {e}"))?;
         let tokenizer = Tokenizer::from_file(tokenizer).map_err(|e| format!("{tokenizer}: {e}"))?;
         let end = tokenizer.token_to_id(END_OF_TURN);
         Ok(Self {
-            weights,
+            model: Arc::new(weights),
+            cpu,
             tokenizer,
-            device,
             end,
             batch: true,
             load_time: started.elapsed(),
@@ -263,9 +277,9 @@ impl Model {
     /// instructions.
     pub fn start(&self, system: &str) -> Result<Conversation, String> {
         let mut conversation = Conversation {
-            weights: self.weights.clone(),
+            state: self.model.state(&self.cpu, FIRST_CAPACITY),
+            cpu: self.cpu.clone(),
             tokens: Vec::new(),
-            processed: 0,
         };
         self.add(&mut conversation, "system", system)?;
         self.process(&mut conversation)?;
@@ -286,57 +300,29 @@ impl Model {
     }
 
     /// Feeds the conversation's unprocessed tokens through the model, and
-    /// returns the logits after the last one. All at once, which is many
-    /// times faster than one by one; for Llama models only into an empty
-    /// cache, as candle's handles several new tokens only when nothing
-    /// came before (our copies of the Qwen models do).
-    fn process(&self, conversation: &mut Conversation) -> Result<Tensor, String> {
-        let start = conversation.processed;
+    /// returns the logits after the last one: in passes of up to
+    /// [`CHUNK`] tokens, which is many times faster than one by one.
+    fn process(&self, conversation: &mut Conversation) -> Result<Vec<f32>, String> {
+        let start = conversation.processed();
         let new = &conversation.tokens[start..];
         if new.is_empty() {
             return Err("nothing to process".into());
         }
-        let qwen =
-            self.batch && matches!(conversation.weights, Weights::Qwen2(_) | Weights::Qwen3(_));
-        let logits = if qwen {
-            // In chunks: attention takes memory for every new token times
-            // every token so far, so a long tool answer at once would need
-            // too much (a gigabyte for a few thousand tokens).
-            let mut last = None;
-            for (index, chunk) in new.chunks(CHUNK).enumerate() {
-                let input = Tensor::new(chunk, &self.device)
-                    .and_then(|t| t.unsqueeze(0))
-                    .map_err(error)?;
-                last = Some(
-                    conversation
-                        .weights
-                        .forward(&input, start + index * CHUNK)
-                        .map_err(error)?,
-                );
-            }
-            last.expect("at least one new token")
-        } else if start == 0 {
-            let input = Tensor::new(new, &self.device)
-                .and_then(|t| t.unsqueeze(0))
-                .map_err(error)?;
-            conversation.weights.forward(&input, start).map_err(error)?
-        } else {
-            let mut last = None;
-            for (offset, &token) in new.iter().enumerate() {
-                let input = Tensor::new(&[token], &self.device)
-                    .and_then(|t| t.unsqueeze(0))
-                    .map_err(error)?;
-                last = Some(
-                    conversation
-                        .weights
-                        .forward(&input, start + offset)
-                        .map_err(error)?,
-                );
-            }
-            last.expect("at least one new token")
-        };
-        conversation.processed = conversation.tokens.len();
-        logits.squeeze(0).map_err(error)
+        let context = self.model.config.context;
+        if conversation.tokens.len() > context {
+            return Err(format!(
+                "the conversation is longer than the model's context of {context} tokens"
+            ));
+        }
+        conversation
+            .state
+            .reserve(&self.cpu, conversation.tokens.len());
+        let chunk = if self.batch { CHUNK } else { 1 };
+        let mut last = Vec::new();
+        for part in new.chunks(chunk) {
+            last = self.model.forward(&self.cpu, &mut conversation.state, part);
+        }
+        Ok(last)
     }
 
     /// Generates the assistant's next turn, calling `text` with each piece
@@ -349,13 +335,12 @@ impl Model {
     ) -> Result<(String, Report), String> {
         let opening = self.encode("<|im_start|>assistant\n")?;
         conversation.tokens.extend(opening);
-        let temperature = (sampling.temperature > 0.0).then_some(sampling.temperature);
-        let mut sampler = LogitsProcessor::new(sampling.seed, temperature, None);
+        let mut sampler = Sampler::new(sampling);
 
         let started = Instant::now();
-        let prompt_tokens = conversation.tokens.len() - conversation.processed;
+        let prompt_tokens = conversation.tokens.len() - conversation.processed();
         let logits = self.process(conversation)?;
-        let mut next = sampler.sample(&logits).map_err(error)?;
+        let mut next = sampler.sample(&logits);
         let prompt_time = started.elapsed();
 
         let first = conversation.tokens.len();
@@ -375,7 +360,7 @@ impl Model {
                 decoded = so_far;
             }
             let logits = self.process(conversation)?;
-            next = sampler.sample(&logits).map_err(error)?;
+            next = sampler.sample(&logits);
         }
         let generated = conversation.tokens.len() - first;
         // The turn ends as ChatML ends turns; processed with the next one.
@@ -412,47 +397,57 @@ impl Model {
 mod tests {
     use super::*;
 
+    /// The models of [`KNOWN`] in the repository's `disk/models`.
+    fn known_models() -> Vec<Model> {
+        let models = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../disk/models");
+        KNOWN
+            .iter()
+            .filter_map(|known| {
+                let (model, tokenizer) = known.paths(models);
+                if !std::path::Path::new(&model).exists() {
+                    eprintln!("{}: not in {models}, skipped", known.name);
+                    return None;
+                }
+                Some(Model::load(&model, &tokenizer).expect("model"))
+            })
+            .collect()
+    }
+
     /// Reading a follow-up all at once gives the same answer as one token
-    /// at a time. Needs the model: `cargo test -p llm -- --ignored`, with
+    /// at a time, and a cloned conversation goes on as the original
+    /// would. Needs the models: `cargo test -p llm -- --ignored`, with
     /// the files from tools/fetch-model.sh in disk/models.
     #[test]
     #[ignore]
-    fn batched_follow_up_matches_one_by_one() {
-        let models = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../disk/models");
-        for known in KNOWN {
-            let (model, tokenizer) = known.paths(models);
-            if !std::path::Path::new(&model).exists() {
-                eprintln!("{}: not in {models}, skipped", known.name);
-                continue;
+    fn batched_and_cloned_follow_ups_match() {
+        for mut model in known_models() {
+            let sampling = Sampling {
+                max_tokens: 40,
+                ..Sampling::default()
+            };
+            let mut answers = Vec::new();
+            for batch in [true, false] {
+                model.batch = batch;
+                let mut conversation = model.start("You are a helpful assistant.").unwrap();
+                model
+                    .add(&mut conversation, "user", "My name is Ada. Hello!")
+                    .unwrap();
+                model.reply(&mut conversation, &sampling, |_| {}).unwrap();
+                let mut copy = conversation.clone();
+                for conversation in [&mut conversation, &mut copy] {
+                    model
+                        .add(
+                            conversation,
+                            "user",
+                            "What is my name, and what is 7 times 6?",
+                        )
+                        .unwrap();
+                    let (answer, _) = model.reply(conversation, &sampling, |_| {}).unwrap();
+                    answers.push(answer);
+                }
             }
-            batched_follow_up(Model::load(&model, &tokenizer).expect("model"));
+            assert!(answers.iter().all(|a| a == &answers[0]), "{answers:?}");
+            assert!(answers[0].contains("Ada"), "{}", answers[0]);
         }
-    }
-
-    fn batched_follow_up(mut model: Model) {
-        let sampling = Sampling {
-            max_tokens: 40,
-            ..Sampling::default()
-        };
-        let mut answers = Vec::new();
-        for batch in [true, false] {
-            model.batch = batch;
-            let mut conversation = model.start("You are a helpful assistant.").unwrap();
-            model
-                .add(&mut conversation, "user", "My name is Ada. Hello!")
-                .unwrap();
-            model.reply(&mut conversation, &sampling, |_| {}).unwrap();
-            model
-                .add(
-                    &mut conversation,
-                    "user",
-                    "What is my name, and what is 7 times 6?",
-                )
-                .unwrap();
-            let (answer, _) = model.reply(&mut conversation, &sampling, |_| {}).unwrap();
-            answers.push(answer);
-        }
-        assert_eq!(answers[0], answers[1]);
-        assert!(answers[0].contains("Ada"), "{}", answers[0]);
     }
 }
