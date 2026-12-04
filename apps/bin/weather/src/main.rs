@@ -8,6 +8,7 @@
 
 mod api;
 mod cli;
+mod report;
 mod settings;
 mod sky;
 mod strip;
@@ -669,6 +670,10 @@ impl Weather {
 fn main() {
     let cli = cli::Cli::parse();
     let store = settings::path();
+    if cli.report {
+        let settings = Settings::load(store.as_ref());
+        std::process::exit(report::run(cli.place, settings.place, settings.fahrenheit));
+    }
     let mut app = Weather::new(Settings::load(store.as_ref()), store);
     if let Some(place) = cli.place.filter(|p| !p.trim().is_empty()) {
         app.choosing = true;

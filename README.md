@@ -126,7 +126,10 @@ shell prompt. There is no AI code yet.
   and the desktop opens only described programs that open a window or run
   in a terminal: when the assistant asks, or from the desktop's menu (the
   button in the top bar, or the Super key), which finds programs by name,
-  keyword and description as you type. The daemon itself offers a summary of the audit stream it
+  keyword and description as you type. A program can also declare tools
+  in its `[app.tools.*]`, which `skill-programs` offers the assistant as
+  tools of their own: `weather_forecast` runs `weather --report` for a
+  place and answers with what it prints. The daemon itself offers a summary of the audit stream it
   follows. Conversations stay in memory; nothing is stored, and nothing
   leaves the machine.
 - **Graphics are optional.** The display server is an ordinary userspace

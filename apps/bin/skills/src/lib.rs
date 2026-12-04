@@ -16,6 +16,30 @@ pub struct Tool {
     pub run: fn(&Value) -> Result<String, String>,
 }
 
+/// A tool's code: its arguments in, its answer or why it failed out.
+pub type Run = dyn Fn(&Value) -> Result<String, String>;
+
+/// A tool made while the skill starts, from what is installed: its name
+/// and description are not known when it is compiled, and its code is a
+/// closure.
+pub struct Made {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+    pub run: Box<Run>,
+}
+
+impl From<Tool> for Made {
+    fn from(tool: Tool) -> Self {
+        Made {
+            name: tool.name.into(),
+            description: tool.description.into(),
+            parameters: tool.parameters,
+            run: Box::new(tool.run),
+        }
+    }
+}
+
 /// A schema for arguments that are all strings: `(name, description)`.
 pub fn string_parameters(names: &[(&str, &str)]) -> Value {
     let properties: serde_json::Map<String, Value> = names
@@ -37,6 +61,12 @@ pub fn no_parameters() -> Value {
 
 /// Serves `tools` on the endpoint the skill was started with.
 pub fn serve(tools: Vec<Tool>) -> ! {
+    serve_made(tools.into_iter().map(Made::from).collect())
+}
+
+/// Serves `tools`, made or not, on the endpoint the skill was started
+/// with.
+pub fn serve_made(tools: Vec<Made>) -> ! {
     let Some(endpoint) = jarvis_native::slot(SLOT_SERVE) else {
         eprintln!("skill: started without an endpoint to serve on");
         std::process::exit(1);

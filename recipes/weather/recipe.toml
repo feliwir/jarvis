@@ -26,3 +26,10 @@ window = true
 description = "Show the weather for a place"
 args = ["--place={place}"]
 parameters = { place = "The town or city, like Berlin or Paris, Texas" }
+
+# What the assistant can ask it, without a window (see the appinfo
+# library): it runs `weather --report` and reads what it prints.
+[app.tools.forecast]
+description = "The weather at a place: now, the next 24 hours and the coming week (temperature, sky, rain or snow, wind), from Open-Meteo over the network. Use it for any question about the weather or temperature somewhere."
+args = ["--report", "--place={place}"]
+parameters = { place = "The town or city, like Berlin, Wiesloch or Paris, Texas" }

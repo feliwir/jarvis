@@ -32,6 +32,19 @@
 //! optional = ["folder"]
 //! ```
 //!
+//! Any program can also declare *tools*: ways to run it that print an
+//! answer for the assistant instead of opening a window (the weather for
+//! a place, say). They are written like actions; the program is run with
+//! the arguments, without a terminal or input, and what it prints is the
+//! answer. The assistant sees each one as a tool of its own:
+//!
+//! ```toml
+//! [tools.forecast]
+//! description = "The weather now and for the coming days at a place"
+//! args = ["--report", "--place={place}"]
+//! parameters = { place = "The town or city" }
+//! ```
+//!
 //! No list is kept anywhere: a program is found because its description
 //! is installed. [`installed`] reads them all, [`pick`] finds the one
 //! someone means, and [`desktop::open`] asks the desktop to open it.
@@ -67,10 +80,13 @@ pub struct App {
     /// Ways to open it showing something, by name.
     #[serde(default)]
     pub actions: BTreeMap<String, Action>,
+    /// Ways to run it for an answer, by name.
+    #[serde(default)]
+    pub tools: BTreeMap<String, Action>,
 }
 
-/// A way to open a program showing something (see the crate's
-/// documentation).
+/// A way to open a program showing something, or to run it for an answer
+/// (see the crate's documentation).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Action {
@@ -223,6 +239,12 @@ impl App {
                 .check()
                 .map_err(|why| format!("action {name}: {why}"))?;
         }
+        for (name, tool) in &app.tools {
+            if !is_name(name) {
+                return Err(format!("{name:?} is not a tool name"));
+            }
+            tool.check().map_err(|why| format!("tool {name}: {why}"))?;
+        }
         app.id = id.to_string();
         Ok(app)
     }
@@ -254,6 +276,20 @@ impl App {
         found
             .arguments(values)
             .map_err(|why| format!("{} {action}: {why}", self.name))
+    }
+
+    /// The arguments to run it with for `tool`, given `values`.
+    pub fn tool_arguments(
+        &self,
+        tool: &str,
+        values: &BTreeMap<String, String>,
+    ) -> Result<Vec<String>, String> {
+        let Some(found) = self.tools.get(tool) else {
+            return Err(format!("{} has no tool {tool}", self.name));
+        };
+        found
+            .arguments(values)
+            .map_err(|why| format!("{} {tool}: {why}", self.name))
     }
 
     /// The program file to run, found on `path` (a `PATH` value) if `exec`
@@ -642,6 +678,33 @@ description = "Home"
             )
             .is_err(),
             "a command-line program has no actions"
+        );
+    }
+
+    #[test]
+    fn any_program_has_tools() {
+        let text = r#"
+name = "Weather"
+exec = "weather"
+[tools.forecast]
+description = "The weather at a place"
+args = ["--report", "--place={place}"]
+parameters = { place = "The town" }
+"#;
+        let app = App::parse("weather", text).unwrap();
+        let values: BTreeMap<String, String> = [("place".into(), "Wiesloch".into())].into();
+        assert_eq!(
+            app.tool_arguments("forecast", &values),
+            Ok(vec!["--report".into(), "--place=Wiesloch".into()])
+        );
+        assert!(app.tool_arguments("forecast", &BTreeMap::new()).is_err());
+        assert!(app.tool_arguments("radar", &values).is_err());
+        assert!(
+            App::parse(
+                "x",
+                "name = \"X\"\nexec = \"x\"\n[tools.Bad]\ndescription = \"A\""
+            )
+            .is_err()
         );
     }
 

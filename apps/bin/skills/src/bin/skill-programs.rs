@@ -10,6 +10,11 @@
 //! terminal window). Nothing else is run in a terminal: the assistant
 //! cannot type commands into one.
 //!
+//! Programs can declare tools of their own (`[tools.*]` in their
+//! description): each becomes a tool here, named after the program and
+//! the tool (`weather_forecast`), which runs the program with the
+//! arguments it declares and answers with what it prints.
+//!
 //! Programs it runs itself get what it has, and nothing more: the
 //! read-only view of the files (they can read, not change, anything),
 //! the network, no terminal and no input. They are stopped after
@@ -17,8 +22,10 @@
 
 use std::time::Duration;
 
+use std::collections::BTreeMap;
+
 use serde_json::{Value, json};
-use skills::{Tool, serve, string_parameters};
+use skills::{Made, Tool, serve_made, string_parameters};
 
 /// How long a program may run.
 const TIME_LIMIT: Duration = Duration::from_secs(30);
@@ -79,6 +86,15 @@ fn find_programs(arguments: &Value) -> Result<String, String> {
                     }
                 ));
             }
+        }
+    }
+    for app in apps.iter().filter(|app| fits(app)) {
+        for name in app.tools.keys() {
+            text.push_str(&format!(
+                "{} answers through the tool {} (call it directly).\n",
+                app.name,
+                tool_name(app, name)
+            ));
         }
     }
     let commands: Vec<_> = apps
@@ -187,19 +203,113 @@ fn open_program(arguments: &Value) -> Result<String, String> {
     })
 }
 
+/// A command for `program` with only what this skill gives programs: the
+/// `PATH`, no home of their own, and the root as the working directory.
+fn sandboxed(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    command
+        .env_clear()
+        .env("PATH", search_path())
+        .env("HOME", "/")
+        .current_dir("/");
+    command
+}
+
+/// The name the model calls a program's tool by: `weather_forecast`.
+fn tool_name(app: &appinfo::App, tool: &str) -> String {
+    format!("{}_{tool}", app.id).replace(['-', '.'], "_")
+}
+
+/// The tools the installed programs declare, as tools of this skill;
+/// none whose name is `taken`.
+fn program_tools(taken: &[String]) -> Vec<Made> {
+    let mut made: Vec<Made> = Vec::new();
+    for app in appinfo::installed() {
+        for (name, tool) in &app.tools {
+            let called = tool_name(&app, name);
+            if taken.contains(&called) || made.iter().any(|m| m.name == called) {
+                eprintln!(
+                    "skill-programs: {called} is taken; {}'s tool is left out",
+                    app.name
+                );
+                continue;
+            }
+            let properties: serde_json::Map<String, Value> = tool
+                .parameters
+                .iter()
+                .map(|(parameter, about)| {
+                    (
+                        parameter.clone(),
+                        json!({"type": "string", "description": about}),
+                    )
+                })
+                .collect();
+            let required: Vec<&String> = tool
+                .parameters
+                .keys()
+                .filter(|parameter| !tool.optional.contains(parameter))
+                .collect();
+            let (app, name) = (app.clone(), name.clone());
+            made.push(Made {
+                name: called,
+                description: format!("{} (from the {} program)", tool.description, app.name),
+                parameters: json!({"type": "object", "properties": properties, "required": required}),
+                run: Box::new(move |arguments| run_tool(&app, &name, arguments)),
+            });
+        }
+    }
+    made
+}
+
+/// Runs `app` for its tool `name` with `arguments`: what it printed, or
+/// why it failed.
+fn run_tool(app: &appinfo::App, name: &str, arguments: &Value) -> Result<String, String> {
+    let mut values = BTreeMap::new();
+    if let Some(given) = arguments.as_object() {
+        for (parameter, value) in given {
+            let value = match value {
+                Value::String(text) => text.trim().to_string(),
+                Value::Null => continue,
+                other => other.to_string(),
+            };
+            values.insert(parameter.clone(), value);
+        }
+    }
+    let args = app.tool_arguments(name, &values)?;
+    let program = app
+        .program(&search_path())
+        .ok_or_else(|| format!("{} ({}) is not installed", app.name, app.exec))?;
+    let mut command = sandboxed(program);
+    command.args(args);
+    let ran = skills::run::run(&mut command, TIME_LIMIT, OUTPUT_MOST)?;
+    let output = ran.stdout.trim_end();
+    match (ran.timed_out, ran.code) {
+        (true, _) => Err(format!(
+            "{} did not answer within {} seconds",
+            app.name,
+            TIME_LIMIT.as_secs()
+        )),
+        (false, Some(0)) if output.is_empty() => Ok(format!("{} printed nothing.", app.name)),
+        (false, Some(0)) => Ok(output.to_string()),
+        _ => Err(format!(
+            "{} failed: {}",
+            app.name,
+            match ran.stderr.trim() {
+                "" => output,
+                why => why,
+            }
+        )),
+    }
+}
+
 fn run_program(arguments: &Value) -> Result<String, String> {
     let line = arguments["command"].as_str().unwrap_or("").trim();
     let words = skills::run::words(line)?;
     let Some((program, args)) = words.split_first() else {
         return Err("say which program to run, with its arguments".into());
     };
-    let mut command = std::process::Command::new(program);
-    command
-        .args(args)
-        .env_clear()
-        .env("PATH", search_path())
-        .env("HOME", "/")
-        .current_dir("/");
+    let mut command = sandboxed(program);
+    command.args(args);
     let ran = skills::run::run(&mut command, TIME_LIMIT, OUTPUT_MOST)?;
     let mut text = match (ran.timed_out, ran.code) {
         (true, _) => format!(
@@ -388,7 +498,7 @@ fn decode_entities(text: &str) -> String {
 }
 
 fn main() {
-    serve(vec![
+    let mut tools: Vec<Made> = vec![
         Tool {
             name: "find_programs",
             description: "Finds the programs installed on this computer: which ones open a \
@@ -450,12 +560,43 @@ fn main() {
             )]),
             run: run_program,
         },
-    ])
+    ]
+    .into_iter()
+    .map(Made::from)
+    .collect();
+    let taken: Vec<String> = tools.iter().map(|tool| tool.name.clone()).collect();
+    tools.extend(program_tools(&taken));
+    serve_made(tools)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::text_of_html;
+    use super::{program_tools, text_of_html};
+    use serde_json::json;
+
+    #[test]
+    fn programs_tools_run_them() {
+        let dir = std::env::temp_dir().join(format!("skill-programs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("say-it.toml"),
+            "name = \"Say\"\nexec = \"echo\"\n[tools.aloud]\ndescription = \"Says it\"\n\
+             args = [\"--\", \"{text}\", \"{more}\"]\nparameters = { text = \"What\", more = \"More\" }\n\
+             optional = [\"more\"]\n",
+        )
+        .unwrap();
+        // Only this test reads them.
+        unsafe { std::env::set_var("APPS_PATH", &dir) };
+        let tools = program_tools(&[]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(tools.len(), 1);
+        let tool = &tools[0];
+        assert_eq!(tool.name, "say_it_aloud");
+        assert!(tool.description.starts_with("Says it (from the Say program)"));
+        assert_eq!(tool.parameters["required"], json!(["text"]));
+        assert_eq!((tool.run)(&json!({"text": "a b; c"})), Ok("-- a b; c".into()));
+        assert!((tool.run)(&json!({})).unwrap_err().contains("needs text"));
+    }
 
     #[test]
     fn html_becomes_its_text() {
