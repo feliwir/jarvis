@@ -21,6 +21,7 @@ pub(super) fn run(cpu: &Cpu, graph: &Graph<'_, Cpu>, inputs: &[&[f32]]) -> Vec<V
                 Cow::Borrowed(input)
             }
             Op::Reshape(x, _) => values[x.0].clone(),
+            Op::Weight(weight) => weight.values(),
             op => Cow::Owned(compute(cpu, graph, op, shape, &values)),
         };
         debug_assert_eq!(value.len(), shape.elems());
@@ -65,6 +66,17 @@ fn compute(
             // writes all of its units' columns, and the split covers
             // every unit).
             unsafe { out.set_len(shape.elems()) };
+            out
+        }
+        Op::Rows { x, start, count } => {
+            let [b, rows, c] = graph.shape(*x).0;
+            let input = &values[x.0];
+            let mut out = Vec::with_capacity(b * count * c);
+            for i in 0..b {
+                out.extend_from_slice(
+                    &input[(i * rows + start) * c..(i * rows + start + count) * c],
+                );
+            }
             out
         }
         Op::GetRows { table, ids } => {
@@ -190,7 +202,7 @@ fn compute(
             }
             input.to_vec()
         }
-        Op::Input | Op::Reshape(..) => unreachable!("handled in `run`"),
+        Op::Input | Op::Reshape(..) | Op::Weight(..) => unreachable!("handled in `run`"),
     }
 }
 

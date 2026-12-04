@@ -53,6 +53,23 @@ impl CpuWeight {
             crate::quant::dequantize(self.dtype, self.row(row), out);
         }
     }
+
+    /// All the values: where they lie for F32 weights, else decoded.
+    fn values(&self) -> std::borrow::Cow<'_, [f32]> {
+        if self.dtype == DType::F32 && !self.tiled {
+            // SAFETY: any bytes are valid f32s, and the words are 8-byte
+            // aligned, `len` bytes of them in use.
+            let values = unsafe {
+                std::slice::from_raw_parts(self.words.as_ptr().cast::<f32>(), self.len / 4)
+            };
+            return values.into();
+        }
+        let mut out = vec![0f32; self.rows * self.cols];
+        for (row, out) in out.chunks_exact_mut(self.cols).enumerate() {
+            self.dequantize_row(row, out);
+        }
+        out.into()
+    }
 }
 
 impl WeightInfo for CpuWeight {

@@ -1690,6 +1690,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "models"
+version = "0.0.1"
+dependencies = [
+ "candle-core",
+ "candle-transformers",
+ "tensor",
+]
+
+[[package]]
 name = "monostate"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"

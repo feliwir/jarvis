@@ -44,6 +44,14 @@ pub enum Op<'a, B: Backend + ?Sized> {
         x: Var,
         weight: &'a B::Weight,
     },
+    /// The values of `weight`, `[1, rows, cols]` (norms' weights, biases).
+    Weight(&'a B::Weight),
+    /// Rows `start..start + count` of each batch of `x`.
+    Rows {
+        x: Var,
+        start: usize,
+        count: usize,
+    },
     /// The rows of `table` that `ids` name (whole numbers, as f32):
     /// `[1, 1, n] → [1, n, cols]`.
     GetRows {
@@ -177,6 +185,17 @@ where
             "matmul: {shape:?} × [{n}, {k}]ᵀ"
         );
         self.push(Op::MatMul { x, weight }, Shape([1, shape.rows(), n]))
+    }
+
+    pub fn weight(&mut self, weight: &'a B::Weight) -> Var {
+        let (rows, cols) = weight.dims();
+        self.push(Op::Weight(weight), Shape([1, rows, cols]))
+    }
+
+    pub fn rows(&mut self, x: Var, start: usize, count: usize) -> Var {
+        let [b, rows, c] = self.shape(x).0;
+        assert!(start + count <= rows, "rows: {start}..+{count} of {rows}");
+        self.push(Op::Rows { x, start, count }, Shape([b, count, c]))
     }
 
     pub fn get_rows(&mut self, table: &'a B::Weight, ids: Var) -> Var {
