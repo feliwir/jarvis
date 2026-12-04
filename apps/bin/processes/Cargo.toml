@@ -1,0 +1,24 @@
+[package]
+name = "processes"
+description = "The programs that run, with what they use, and ending them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+gfx = { path = "../../lib/gfx" }
+ui = { path = "../../lib/ui" }
+libc = "0.2"
+
+# The process manager's list and the information page exist only on
+# Jarvis; elsewhere (the host's tests) the list comes from /proc.
+[target.'cfg(target_os = "redox")'.dependencies]
+jarvis-native = { path = "../../lib/native" }
+
+[build-dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+clap_mangen = "0.3.4"
+
+[dev-dependencies]
+png = "0.17"

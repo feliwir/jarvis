@@ -1,0 +1,28 @@
+[package]
+version = "0.0.1"
+description = "A process manager in a window"
+
+[source]
+# Jarvis's own: built from this repository.
+path = "apps/bin/processes"
+
+[build]
+template = "cargo"
+
+[build.cargo]
+package = "processes"
+
+# How it is found and opened (see the appinfo library): installed as
+# /share/apps/processes.toml.
+[app]
+name = "Processes"
+description = "See the programs that are running and end one that hangs or is not wanted, with the machine's memory and uptime"
+keywords = ["processes", "process manager", "task manager", "system monitor", "running programs", "kill", "end program", "stop program", "memory"]
+exec = "processes"
+window = true
+
+# What the assistant can open it showing (see the appinfo library).
+[app.actions.find]
+description = "Show the running programs whose names contain some text, to end one"
+args = ["--filter={name}"]
+parameters = { name = "Part of the program's name, like vkcube or terminal" }
