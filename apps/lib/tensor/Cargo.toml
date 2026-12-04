@@ -11,7 +11,7 @@ half = "2"
 
 [dev-dependencies]
 candle-core = { version = "0.11", default-features = false }
-criterion = "0.8"
+criterion = { version = "0.8", features = ["html_reports"] }
 
 [[bench]]
 name = "cpu"
