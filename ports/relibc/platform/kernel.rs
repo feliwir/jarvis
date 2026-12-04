@@ -67,6 +67,37 @@ pub fn exit(code: u64) -> ! {
     }
 }
 
+/// Ends the process as killed by `signal`; the kernel prints `last_word`
+/// with the process's name.
+pub fn exit_killed(signal: u64, last_word: &str) -> ! {
+    let length = last_word.len().min(sc::DEBUG_WRITE_MAX) as u64;
+    let text = last_word.as_ptr() as u64;
+    loop {
+        let _ = raw(sc::EXIT, [signal, text, length, sc::EXIT_KILLED, 0, 0]);
+    }
+}
+
+/// Names the process in the kernel's messages: the last part of `path`,
+/// cut to fit.
+pub fn set_name(path: &[u8]) {
+    let base = path.rsplit(|&byte| byte == b'/').next().unwrap_or(path);
+    let mut name = match core::str::from_utf8(base) {
+        Ok(name) => name,
+        Err(error) => core::str::from_utf8(&base[..error.valid_up_to()]).unwrap_or(""),
+    };
+    let mut end = name.len().min(sc::NAME_MAX);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name = &name[..end];
+    if !name.is_empty() {
+        let _ = raw(
+            sc::SET_NAME,
+            [name.as_ptr() as u64, name.len() as u64, 0, 0, 0, 0],
+        );
+    }
+}
+
 pub fn yield_now() {
     let _ = raw(sc::YIELD, [0; 6]);
 }

@@ -1301,3 +1301,10 @@ fn poll_until(fds: &mut [pollfd], deadline: Option<u64>) -> Result<c_int> {
         }
     }
 }
+
+/// `abort`: the program ends as killed by `SIGABRT`, as on Unix, and the
+/// kernel says so on its console with the program's name (its own
+/// message, a panic's say, went to its standard error before).
+pub(crate) fn abort() -> ! {
+    kernel::exit_killed(crate::header::signal::SIGABRT as u64, "aborted")
+}

@@ -33,8 +33,15 @@ use crate::{CapId, Rights};
 pub const DEBUG_WRITE: u64 = 0;
 /// Let another thread run.
 pub const YIELD: u64 = 1;
-/// End the calling process, all threads. Argument: exit code.
+/// End the calling process, all threads. Arguments: exit code, and the
+/// process's last word: pointer and length of at most
+/// [`DEBUG_WRITE_MAX`] bytes of UTF-8 that the kernel prints on its
+/// debug console with the process's name (length 0: none), and flags
+/// ([`EXIT_KILLED`]). The process ends even if the text cannot be read.
 pub const EXIT: u64 = 2;
+/// [`EXIT`] flag: the process ends as if killed ([`WAIT`] reports
+/// [`KILLED`]), the code being the signal: as `abort` ends a process.
+pub const EXIT_KILLED: u64 = 1;
 
 // ---- messages ----
 

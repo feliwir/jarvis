@@ -609,10 +609,31 @@ index 66d0c007..5d4a4d10 100644
      fn from(value: SiginfoAbi) -> Self {
          unsafe { core::mem::transmute(value) }
 diff --git a/src/header/stdlib/mod.rs b/src/header/stdlib/mod.rs
-index 08bbc007..fc652462 100644
+index 08bbc007..2f8ca958 100644
 --- a/src/header/stdlib/mod.rs
 +++ b/src/header/stdlib/mod.rs
-@@ -949,7 +949,7 @@ pub unsafe extern "C" fn posix_memalign(
+@@ -2,7 +2,7 @@
+ //!
+ //! See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/stdlib.h.html>.
+ 
+-use core::{convert::TryFrom, intrinsics, iter, mem, ptr, slice};
++use core::{convert::TryFrom, iter, mem, ptr, slice};
+ use rand::{
+     RngExt, SeedableRng,
+     distr::{Alphanumeric, Distribution, Uniform},
+@@ -116,7 +116,10 @@ pub unsafe extern "C" fn a64l(s: *const c_char) -> c_long {
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn abort() -> ! {
+     log::error!("Abort");
+-    intrinsics::abort();
++    #[cfg(target_os = "jarvis")]
++    crate::platform::sys::abort();
++    #[cfg(not(target_os = "jarvis"))]
++    core::intrinsics::abort();
+ }
+ 
+ #[cfg(not(target_pointer_width = "64"))]
+@@ -949,7 +952,7 @@ pub unsafe extern "C" fn posix_memalign(
  /// failure, returns `-1` and sets errno to indicate the error.
  #[unsafe(no_mangle)]
  pub unsafe extern "C" fn posix_openpt(flags: c_int) -> c_int {
@@ -621,7 +642,7 @@ index 08bbc007..fc652462 100644
      let r = unsafe { open(c"/scheme/pty/ptmx".as_ptr(), flags) };
      #[cfg(target_os = "linux")]
      let r = unsafe { open(c"/dev/ptmx".as_ptr(), flags) };
-@@ -1009,7 +1009,7 @@ pub unsafe extern "C" fn ptsname_r(fildes: c_int, name: *mut c_char, namesize: s
+@@ -1009,7 +1012,7 @@ pub unsafe extern "C" fn ptsname_r(fildes: c_int, name: *mut c_char, namesize: s
              // Linux and Redox use different resource names for PTS's.
              #[cfg(target_os = "linux")]
              let inner_name = format!("/dev/pts/{}", pty);

@@ -105,6 +105,9 @@ pub fn startup() -> (Vec<*mut c_char>, Vec<*mut c_char>) {
         }
     }
     if let Some(parsed) = proto::Block::parse(&block) {
+        if let Some(program) = parsed.arguments().next() {
+            kernel::set_name(program);
+        }
         argv.extend(parsed.arguments().map(leak_c_string));
         envp.extend(parsed.environment().map(leak_c_string));
         let directory = core::str::from_utf8(parsed.directory()).unwrap_or("/");

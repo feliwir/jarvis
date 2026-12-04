@@ -89,8 +89,19 @@ pub fn yield_now() {
 
 /// Ends the process.
 pub fn exit(code: u64) -> ! {
+    exit_saying(code, "")
+}
+
+/// Ends the process; the kernel prints `last_word` (at most
+/// [`syscall::DEBUG_WRITE_MAX`] bytes, cut off after) on its debug
+/// console with the process's name. No console capability is needed.
+pub fn exit_saying(code: u64, last_word: &str) -> ! {
+    let length = last_word.len().min(syscall::DEBUG_WRITE_MAX);
     loop {
-        let _ = call(syscall::EXIT, [code, 0, 0, 0, 0, 0]);
+        let _ = call(
+            syscall::EXIT,
+            [code, last_word.as_ptr() as u64, length as u64, 0, 0, 0],
+        );
     }
 }
 
@@ -745,8 +756,23 @@ macro_rules! println {
 /// Exit code of a program that panicked.
 pub const PANIC_EXIT_CODE: u64 = 0xdead;
 
+/// A panic ends the program with [`PANIC_EXIT_CODE`]; the kernel prints
+/// where and why, so a server that panics does not vanish without a word.
 #[cfg(target_os = "none")]
 #[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
-    exit(PANIC_EXIT_CODE)
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    use core::fmt::Write as _;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    // A panic while saying why (in a value's formatting, or in another
+    // thread meanwhile) ends the program without more words.
+    static PANICKING: AtomicBool = AtomicBool::new(false);
+    if PANICKING.swap(true, Ordering::Relaxed) {
+        exit(PANIC_EXIT_CODE)
+    }
+    let mut line = LineBuffer::default();
+    let _ = match info.location() {
+        Some(at) => write!(line, "panicked at {at}: {}", info.message()),
+        None => write!(line, "panicked: {}", info.message()),
+    };
+    exit_saying(PANIC_EXIT_CODE, line.as_str())
 }

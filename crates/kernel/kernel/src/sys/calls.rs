@@ -53,7 +53,13 @@ impl System {
             sc::DEBUG_WRITE => self.debug_write(pid, args[0], args[1], args[2]),
             sc::YIELD => Ok(Flow::Yield),
             sc::EXIT => {
-                self.terminate(pid, Exit::Code(args[0]), false);
+                self.last_word(pid, args[1], args[2]);
+                let exit = if args[3] & sc::EXIT_KILLED != 0 {
+                    Exit::Killed(args[0])
+                } else {
+                    Exit::Code(args[0])
+                };
+                self.terminate(pid, exit, false);
                 Ok(Flow::Handled)
             }
             sc::SEND => self.send(tid, pid, args, false),
@@ -144,6 +150,28 @@ impl System {
             text.trim_end_matches('\n')
         );
         DONE
+    }
+
+    /// Prints what an ending process says last, if it can be read: no
+    /// capability is needed, as it is one line, once per process.
+    fn last_word(&mut self, pid: Pid, address: u64, length: u64) {
+        let mut buffer = [0; sc::DEBUG_WRITE_MAX];
+        let Some(buffer) = buffer.get_mut(..length as usize) else {
+            return;
+        };
+        if buffer.is_empty() || self.read_user(pid, address, buffer).is_err() {
+            return;
+        }
+        let text = match core::str::from_utf8(buffer) {
+            Ok(text) => text,
+            // Cut off in the middle of a character: what comes before it.
+            Err(error) => core::str::from_utf8(&buffer[..error.valid_up_to()]).unwrap_or(""),
+        };
+        kprintln!(
+            "[{}:{pid}] {}",
+            self.processes[&pid].name.as_str(),
+            text.trim_end_matches('\n')
+        );
     }
 
     fn set_name(&mut self, pid: Pid, address: u64, length: u64) -> Result<Flow, SysError> {
