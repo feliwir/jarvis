@@ -163,7 +163,7 @@ pub fn quantize(dtype: DType, values: &[f32], out: &mut [u8]) {
                 let id = if d != 0.0 { 1.0 / d } else { 0.0 };
                 block[0..2].copy_from_slice(&f16::from_f32(d).to_le_bytes());
                 for (q, &v) in block[2..34].iter_mut().zip(values) {
-                    *q = (v * id).round() as i8 as u8;
+                    *q = round_small(v * id).clamp(-128, 127) as i8 as u8;
                 }
             }
             DType::Q8K => {
@@ -180,7 +180,7 @@ pub fn quantize(dtype: DType, values: &[f32], out: &mut [u8]) {
                 block[0..4].copy_from_slice(&(1.0 / iscale).to_le_bytes());
                 let mut qs = [0i8; 256];
                 for (q, &v) in qs.iter_mut().zip(values) {
-                    *q = (iscale * v).round().min(127.0) as i8;
+                    *q = round_small(iscale * v).min(127) as i8;
                 }
                 for (b, &q) in block[4..260].iter_mut().zip(&qs) {
                     *b = q as u8;
@@ -193,6 +193,16 @@ pub fn quantize(dtype: DType, values: &[f32], out: &mut [u8]) {
             other => panic!("quantizing to {other:?} is not supported"),
         }
     }
+}
+
+/// `v` rounded half away from zero, as [`f32::round`], for `|v|` well
+/// within `i32`. `f32::round` is a call into libm on the baseline x86-64
+/// target, one per value; this is a conversion and a comparison, and
+/// exact: `v` less its integer part is.
+fn round_small(v: f32) -> i32 {
+    let whole = v as i32;
+    let rest = v - whole as f32;
+    whole + (rest >= 0.5) as i32 - (rest <= -0.5) as i32
 }
 
 /// The format a weight format's rows are multiplied against: activations
@@ -426,6 +436,19 @@ mod tests {
 
     /// Activations survive a round trip through the 8-bit formats to
     /// within half a step of their scale.
+    #[test]
+    fn round_small_is_round() {
+        let ties = (-300..300).map(|i| i as f32 / 2.0);
+        let near = (-300..300).flat_map(|i| {
+            let v = i as f32 / 2.0;
+            [v.next_up(), v.next_down()]
+        });
+        let spread = (0..10_000).map(|i| (i as f32 * 0.7371).sin() * 140.0);
+        for v in ties.chain(near).chain(spread) {
+            assert_eq!(round_small(v), v.round() as i32, "{v}");
+        }
+    }
+
     #[test]
     fn quantize_round_trips() {
         let values: Vec<f32> = (0..512)
