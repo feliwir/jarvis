@@ -5,7 +5,7 @@ members = ["crates/lib/abi", "crates/kernel/kcore", "crates/lib/ipc", "crates/li
 # portable crates on the host.
 default-members = ["crates/lib/abi", "crates/kernel/kcore", "crates/lib/ipc", "crates/lib/tmpfs", "crates/lib/tty", "crates/lib/proto", "crates/drivers/pci", "crates/lib/ext2"]
 
-exclude = ["apps", "ports", "target"]
+exclude = ["apps", "target"]
 
 [workspace.package]
 version = "0.0.1"

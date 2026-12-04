@@ -3,7 +3,9 @@
 #
 # Cook builds relibc itself before any recipe (tools/build-relibc.sh):
 # programs linked statically take it from there, and so does this
-# package.
+# package. The Jarvis port lives here, next to this file: jarvis.patch
+# changes upstream files, platform/ is the Jarvis platform layer,
+# sys_ioctl.rs the terminal controls, plus the target and two C files.
 [package]
 version = "0.0.1"
 description = "The C library, shared, and the dynamic linker"
@@ -11,8 +13,8 @@ license = "MIT"
 dependencies = []
 
 [source]
-# Jarvis's port: built from this repository.
-path = "ports/relibc"
+# The port, here next to this file.
+path = "recipes/relibc"
 
 [build]
 template = "script"

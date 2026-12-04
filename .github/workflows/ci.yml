@@ -157,7 +157,7 @@ jobs:
             target
             apps/target
             tools/cook/target
-          key: boot-ubuntu-26.04-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'apps/Cargo.lock', 'tools/**', 'ports/**', 'recipes/**', 'images/**') }}
+          key: boot-ubuntu-26.04-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'apps/Cargo.lock', 'tools/**', 'recipes/**', 'images/**') }}
           restore-keys: boot-ubuntu-26.04-
       - name: Install cbindgen
         # relibc's C headers are generated with it.

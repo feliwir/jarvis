@@ -93,7 +93,7 @@ shell prompt. There is no AI code yet.
   below it, so a process given a directory cannot name anything outside it.
   The C library resolves `..` itself before asking.
 - **Unix compatibility** is source-level. relibc, the C library of Redox
-  OS, has a Jarvis platform layer (`ports/relibc`): descriptors are file
+  OS, has a Jarvis platform layer (`recipes/relibc`): descriptors are file
   capabilities, processes are started through the process manager, memory
   comes from memory objects. It keeps Redox's C ABI, so Rust's prebuilt
   `std` for `x86_64-unknown-redox` links against it as it is, and Rust
@@ -179,7 +179,7 @@ programs on top.
 | `crates/drivers/virtio-gpu` | The virtio GPU driver: the screen as a frame of memory shared with the display server, the pointer's picture, the host's Vulkan for programs (Venus), and frames the host's GPU drew shown as they are (blob scanout) |
 | **`crates/tests/`** | |
 | `crates/tests/demo` | Test program init starts in many roles |
-| `ports/relibc` | The Jarvis port of relibc: a patch and the platform layer |
+| `recipes/relibc` | The Jarvis port of relibc: a patch and the platform layer, next to its recipe |
 | **`apps/`** | **Unix programs in Rust, built with `std` against relibc (a workspace of their own)** |
 | `apps/lib` | Libraries for programs, one per folder: `gfx`, drawing on the GPU (vello on wgpu) or the CPU (vello_cpu), with parley and bundled fonts; `ui`, the toolkit (declarative views, Wayland client; `ui::host` shows other programs live inside a window and moves them to the desktop as they are); `appinfo`, the programs' descriptions (from their recipes' `[app]`); `tensor`, the inference library (GGUF weights, a CPU backend whose SIMD kernels are chosen at run time); `models`, language models built on it (Llama, Qwen2, Qwen3); `llm`, the model library with conversations, on `models`; `native`, native calls for `std` programs |
 | `apps/bin` | Programs, one per folder: `jarvisd`, the AI daemon; `jarvis`, its frontend; `skills`, the skill services; `infer`, one-off inference; `jsh`, the shell; `accounts` (`login`, `passwd`, `useradd`, `userdel`, `su`, `id`); `desktop`, the Wayland compositor and shell; `assistant`, the assistant in a window; `terminal`, a terminal emulator (alacritty_terminal); `calculator`, `clock`, `files`; `processes`, a process manager (the running programs, ending one); `weather`, the weather from Open-Meteo; `archives`, an archive manager (zip, 7z and tar with gzip, bzip2, xz or zstd: browse, extract, pack); `hello`, a test of `std`; `bench`, benchmarks; and the check programs the boot runs (`*-check`, `dynamic-rust`, `vulkan-rust`) |

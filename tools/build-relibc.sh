@@ -4,7 +4,8 @@
 # and C compiler wrapper (tools/jarvis-cc.sh) find them.
 #
 # relibc is fetched at a pinned commit into target/ports/relibc. The
-# Jarvis port lives in ports/relibc: jarvis.patch changes upstream files,
+# Jarvis port lives in its recipe, recipes/relibc: jarvis.patch changes
+# upstream files,
 # platform/ is the Jarvis platform layer, sys_ioctl.rs the terminal
 # controls. Edit those, not the checkout; each run brings the checkout in
 # line with them.
@@ -15,7 +16,7 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-port="$root/ports/relibc"
+port="$root/recipes/relibc"
 src="$root/target/ports/relibc"
 sysroot="$root/target/sysroot"
 lib="$sysroot/lib"
@@ -24,8 +25,14 @@ commit="fb9c8eb0a7d1cccffa6ba0e541f08e0113091e3a"
 spec="$port/x86_64-unknown-jarvis.json"
 
 # Nothing to do if the installed library is newer than everything it is
-# built from: the port, and the Jarvis crates it uses.
-if [ -f "$lib/libc.a" ] && [ -f "$sysroot/include/stdio.h" ] && [ -z "$(find "$port" "$root/crates/lib/abi" "$root/crates/lib/proto" \
+# built from: the port, the Jarvis crates it uses, and of jarvis-proto
+# only the modules it uses (other protocols change often, and relibc
+# takes minutes to build). Name a module here when the port starts using
+# it.
+proto="$root/crates/lib/proto"
+if [ -f "$lib/libc.a" ] && [ -f "$sysroot/include/stdio.h" ] && [ -z "$(find "$port" "$root/crates/lib/abi" \
+        "$proto/Cargo.toml" "$proto/src/lib.rs" "$proto/src/file.rs" "$proto/src/process.rs" \
+        "$proto/src/net.rs" "$proto/src/local.rs" \
         "$0" -newer "$lib/libc.a" -type f -print -quit)" ]; then
     exit 0
 fi
