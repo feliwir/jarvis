@@ -1,0 +1,28 @@
+[package]
+name = "archives"
+description = "Opens, extracts and makes archives: zip, 7z and tar with gzip, bzip2, xz or zstd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+gfx = { path = "../../lib/gfx" }
+ui = { path = "../../lib/ui" }
+libc = "0.2"
+# All in Rust: deflate through zlib-rs and zopfli, bzip2 through
+# libbz2-rs-sys, LZMA and xz through lzma-rust2. No passwords.
+zip = { version = "9.9.0", default-features = false, features = ["deflate", "deflate64", "bzip2", "lzma", "xz"] }
+tar = "0.4.46"
+flate2 = "1.1.11"
+bzip2 = "0.6.1"
+lzma-rust2 = "0.26.0"
+ruzstd = "0.9.1"
+sevenz-rust2 = { version = "0.27.0", default-features = false, features = ["bzip2", "compress", "deflate", "ppmd", "util"] }
+
+[build-dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+clap_mangen = "0.3.4"
+
+[dev-dependencies]
+png = "0.17"

@@ -1,0 +1,39 @@
+[package]
+version = "0.0.1"
+description = "An archive manager in a window"
+
+[source]
+# Jarvis's own: built from this repository.
+path = "apps/bin/archives"
+
+[build]
+template = "cargo"
+
+[build.cargo]
+package = "archives"
+
+# How it is found and opened (see the appinfo library): installed as
+# /share/apps/archives.toml.
+[app]
+name = "Archives"
+description = "Look inside zip, 7z and tar archives (gzip, bzip2, xz or zstd), extract them, and pack files and folders into a new archive"
+keywords = ["archive", "zip", "unzip", "tar", "7z", "gzip", "xz", "compress", "extract", "unpack", "pack"]
+exec = "archives"
+window = true
+
+# What the assistant can open it showing (see the appinfo library).
+[app.actions.open]
+description = "Show what an archive holds"
+args = ["--", "{archive}"]
+parameters = { archive = "The archive, as a full path like /home/user/photos.zip" }
+
+[app.actions.extract]
+description = "Extract an archive into a folder"
+args = ["--extract", "--extract-to={folder}", "--", "{archive}"]
+parameters = { archive = "The archive, as a full path", folder = "Where to put its files (next to the archive if left out)" }
+optional = ["folder"]
+
+[app.actions.pack]
+description = "Pack a file or folder into a new archive"
+args = ["--pack={archive}", "--", "{path}"]
+parameters = { path = "The file or folder to pack, as a full path", archive = "The archive to make, ending in .zip, .tar.gz, .tar.xz or .7z" }
