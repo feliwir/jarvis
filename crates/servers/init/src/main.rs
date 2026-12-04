@@ -1864,8 +1864,10 @@ fn check_files(
         Some((endpoint, Rights::SEND | Rights::RECV | Rights::GRANT)),
         Some((console, Rights::WRITE)),
     ];
-    // Room for copies of the boot programs, which are large in debug builds.
-    require(spawn(fs_image, fs_size, 65536, 0, caps), 132);
+    // Room (512 MiB) for the root archive's programs and copies of the
+    // boot programs, which are large in debug builds: the full image's
+    // root.tar alone is about 150 MB.
+    require(spawn(fs_image, fs_size, 131072, 0, caps), 132);
     let _ = cap_delete(endpoint);
     let root = File::from_cap(root_cap);
     let rw = READ_ACCESS | WRITE_ACCESS;
