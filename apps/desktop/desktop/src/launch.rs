@@ -1,5 +1,5 @@
 //! Opening programs on request (see `appinfo::desktop`): from the
-//! assistant's skill that opens programs, say, and later a launcher.
+//! assistant's skill that opens programs, say, or the desktop's menu.
 //!
 //! A request names an installed description (`appinfo`); only programs
 //! it says open a window, or run in a terminal (opened in the `terminal`
@@ -96,6 +96,15 @@ impl Launcher {
             let _ = stream.set_nonblocking(false);
             let _ = stream.write_all(answer.as_bytes());
         }
+    }
+
+    /// Opens the installed program `id` (a description's id), as a request
+    /// without an action would: chosen in the menu, say.
+    pub fn open_program(&self, id: &str) -> Result<String, String> {
+        self.open(&appinfo::desktop::Request {
+            id: id.to_string(),
+            ..Default::default()
+        })
     }
 
     /// Opens the program the request names, if its description says it

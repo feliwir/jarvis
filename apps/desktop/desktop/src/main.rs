@@ -9,6 +9,10 @@
 //! (keyboard); a click focuses and raises a window, and a window's
 //! `move` request (its title bar) drags it.
 //!
+//! The top bar's Jarvis button, or the logo (Super) key tapped alone,
+//! opens the programs menu (`menu`): the installed programs, found by
+//! typing, opened with Enter or a click.
+//!
 //! On Jarvis, init starts it with the screen's driver (slot `SLOT_GPU`,
 //! where the machine has a virtio GPU; `JARVIS_RESOLUTION` asks for a
 //! size), the framebuffer (slot `SLOT_FRAMEBUFFER`, geometry in
@@ -19,12 +23,15 @@
 //! seconds: for testing on a development machine.
 //!
 //! Started programs: `DESKTOP_START` (a command line, run once the
-//! socket is up), and those asked for on the `jarvis-desktop` socket
-//! (see `launch`).
+//! socket is up), those asked for on the `jarvis-desktop` socket (see
+//! `launch`), and those chosen in the menu. `DESKTOP_MENU=text` opens
+//! the menu at start with `text` typed (a line end is Enter): for
+//! screenshots and tests.
 
 mod clients;
 mod input;
 mod launch;
+mod menu;
 mod screen;
 
 use std::collections::HashMap;
@@ -43,6 +50,9 @@ use screen::Screen;
 
 /// Height of the top bar.
 const BAR: f64 = 32.0;
+/// The logo (Super) keys, Linux's `KEY_LEFTMETA` and `KEY_RIGHTMETA`.
+const KEY_LEFTMETA: u32 = 125;
+const KEY_RIGHTMETA: u32 = 126;
 /// How long to wait for something to happen when nothing is animating.
 const IDLE: Duration = Duration::from_millis(500);
 /// The shortest time between frames.
@@ -113,6 +123,21 @@ pub struct Desktop {
     /// The background (with its glow), drawn once for the screen's size:
     /// blurring it every frame took most of a frame's time.
     background: Option<Image>,
+    pub menu: menu::Menu,
+    /// The bar's Jarvis button, which opens the menu, as last drawn; and
+    /// whether the pointer is on it.
+    button: Rect,
+    button_hover: bool,
+    /// The logo key is down and nothing else was pressed since: letting
+    /// it go opens or closes the menu.
+    logo_alone: bool,
+    /// A press the desktop took for itself: its release is not passed on.
+    swallow_release: bool,
+    /// Keys pressed in the menu, still down: their releases are the
+    /// menu's too, even once it closed.
+    menu_keys: Vec<u32>,
+    /// Programs chosen in the menu, by id, for the launcher to open.
+    pub to_open: Vec<String>,
 }
 
 /// Room around a window for its shadow.
@@ -222,6 +247,10 @@ impl Desktop {
         if self.keyboard_focus.as_ref() == Some(surface) {
             return;
         }
+        // A window taking the keyboard closes the menu.
+        if self.menu.open {
+            self.close_menu();
+        }
         let serial = self.next_serial();
         // Both windows' shadows and borders change, and the bar's title.
         if let Some(old) = self.keyboard_focus.clone() {
@@ -241,6 +270,69 @@ impl Desktop {
         self.keyboard_focus = Some(surface.clone());
     }
 
+    fn height(&self) -> f64 {
+        self.screen.height as f64
+    }
+
+    /// Opens the programs menu. It takes the keyboard: the focused window
+    /// is told it lost it (so it repeats no key), and gets it back when
+    /// the menu closes.
+    pub fn open_menu(&mut self) {
+        if self.menu.open {
+            return;
+        }
+        self.menu.show();
+        if let Some(surface) = self.keyboard_focus.clone() {
+            let serial = self.next_serial();
+            for keyboard in self.keyboards.iter().filter(|k| same_client(*k, &surface)) {
+                keyboard.leave(serial, &surface);
+            }
+        }
+        self.damage(self.menu.area(self.height()));
+        self.damage_bar();
+        // The window under the pointer may be under the menu now.
+        self.pointer_moved(self.pointer);
+    }
+
+    pub fn close_menu(&mut self) {
+        if !self.menu.open {
+            return;
+        }
+        self.damage(self.menu.area(self.height()));
+        self.damage_bar();
+        self.menu.hide();
+        if let Some(surface) = self.keyboard_focus.clone() {
+            let serial = self.next_serial();
+            for keyboard in self.keyboards.iter().filter(|k| same_client(*k, &surface)) {
+                keyboard.enter(serial, &surface, Vec::new());
+                keyboard.modifiers(serial, self.input.modifier_mask(), 0, 0, 0);
+            }
+        }
+        self.pointer_moved(self.pointer);
+    }
+
+    /// Changes the menu with `change` and does what it asks.
+    fn menu_did(&mut self, change: impl FnOnce(&mut menu::Menu, f64) -> menu::Outcome) {
+        let height = self.height();
+        // Before and after: its height follows what is found.
+        self.damage(self.menu.area(height));
+        let outcome = change(&mut self.menu, height);
+        self.damage(self.menu.area(height));
+        match outcome {
+            menu::Outcome::Stay => {}
+            menu::Outcome::Close => self.close_menu(),
+            menu::Outcome::Open(id) => {
+                self.to_open.push(id);
+                self.close_menu();
+            }
+        }
+    }
+
+    /// Whether `at` is on the open menu.
+    fn on_menu(&self, at: Point) -> bool {
+        self.menu.open && self.menu.rect(self.height()).contains(at)
+    }
+
     /// The pointer moved to `at`.
     pub fn pointer_moved(&mut self, at: Point) {
         let (width, height) = (self.screen.width as f64, self.screen.height as f64);
@@ -257,8 +349,22 @@ impl Desktop {
             self.damage_window(&surface);
             return;
         }
+        let on_button = self.button.contains(self.pointer);
+        if on_button != self.button_hover {
+            self.button_hover = on_button;
+            self.damage_bar();
+        }
+        let pointer = self.pointer;
+        if self.on_menu(pointer) {
+            let height = self.height();
+            if self.menu.hover(height, pointer) {
+                self.damage(self.menu.area(height));
+            }
+        }
+        // Nothing under the menu or the bar's button has the pointer.
         let under = self
             .window_at(self.pointer)
+            .filter(|_| !self.on_menu(pointer) && !on_button)
             .map(|i| self.windows[i].surface.clone());
         let time = self.now();
         if under != self.pointer_focus {
@@ -298,7 +404,26 @@ impl Desktop {
 
     /// A mouse button changed (`code`: Linux's `BTN_*`).
     pub fn button(&mut self, code: u32, pressed: bool) {
+        if !pressed && std::mem::take(&mut self.swallow_release) {
+            return;
+        }
         if !pressed && self.drag.take().is_some() {
+            return;
+        }
+        if pressed {
+            self.logo_alone = false;
+        }
+        // The menu takes every click while it is open: on it, or
+        // elsewhere to close it (the bar's button too).
+        if pressed && self.menu.open {
+            self.swallow_release = true;
+            let pointer = self.pointer;
+            self.menu_did(|menu, height| menu.click(height, pointer));
+            return;
+        }
+        if pressed && self.button.contains(self.pointer) {
+            self.swallow_release = true;
+            self.open_menu();
             return;
         }
         if pressed && let Some(index) = self.window_at(self.pointer) {
@@ -332,6 +457,13 @@ impl Desktop {
 
     /// The wheel turned: `steps` notches, positive down.
     pub fn scroll(&mut self, steps: i32) {
+        if self.on_menu(self.pointer) {
+            self.menu_did(|menu, height| {
+                menu.scroll(height, steps);
+                menu::Outcome::Stay
+            });
+            return;
+        }
         let Some(surface) = self.pointer_focus.clone() else {
             return;
         };
@@ -344,6 +476,40 @@ impl Desktop {
 
     /// A key changed (`code`: Linux's `KEY_*`).
     pub fn key(&mut self, code: u32, pressed: bool) {
+        let menus = !pressed
+            && self
+                .menu_keys
+                .iter()
+                .position(|&k| k == code)
+                .map(|index| self.menu_keys.swap_remove(index))
+                .is_some();
+        // The logo key tapped alone opens or closes the menu; held with
+        // another key or a click, it is a modifier as ever.
+        if matches!(code, KEY_LEFTMETA | KEY_RIGHTMETA) {
+            if pressed {
+                self.logo_alone = true;
+            } else if std::mem::take(&mut self.logo_alone) {
+                if self.menu.open {
+                    self.close_menu();
+                } else {
+                    self.open_menu();
+                }
+                return;
+            }
+        } else if pressed {
+            self.logo_alone = false;
+        }
+        if self.menu.open {
+            if pressed {
+                self.menu_keys.push(code);
+                let modifiers = self.input.modifiers;
+                self.menu_did(|menu, height| menu.key(height, code, modifiers));
+            }
+            return;
+        }
+        if menus {
+            return;
+        }
         let Some(surface) = self.keyboard_focus.clone() else {
             return;
         };
@@ -416,7 +582,7 @@ impl Desktop {
             canvas.image(image, window.position);
             canvas.stroke_rounded(rect, 0.0, 1.0, if lifted { ZINC[7] } else { BORDER });
         }
-        draw_bar(
+        self.button = draw_bar(
             canvas,
             &mut self.fonts,
             width as f64,
@@ -426,7 +592,11 @@ impl Desktop {
                     .find(|w| w.surface == s)
                     .map(|w| w.title.clone())
             }),
+            self.menu.open || self.button_hover,
         );
+        if self.menu.open {
+            self.menu.draw(canvas, &mut self.fonts, height as f64);
+        }
         self.screen.present_region(
             canvas,
             region,
@@ -452,9 +622,16 @@ fn same_client(object: &impl Resource, surface: &wl_surface::WlSurface) -> bool 
     object.client().map(|c| c.id()) == surface.client().map(|c| c.id())
 }
 
-/// The top bar: the system's name on the left, the focused window's title
-/// in the middle, the time on the right.
-fn draw_bar(canvas: &mut Canvas, fonts: &mut Fonts, width: f64, title: Option<String>) {
+/// The top bar: the Jarvis button (which opens the menu; lit when
+/// `lit`) on the left, the focused window's title in the middle, the time
+/// on the right. Returns where the button is.
+fn draw_bar(
+    canvas: &mut Canvas,
+    fonts: &mut Fonts,
+    width: f64,
+    title: Option<String>,
+    lit: bool,
+) -> Rect {
     canvas.fill_rect(Rect::new(0.0, 0.0, width, BAR), Color::BLACK);
     canvas.fill_rect(Rect::new(0.0, BAR - 1.0, width, BAR), BORDER);
     let name = fonts.layout("Jarvis", &TextStyle::sans(BODY).semibold(), None);
@@ -464,7 +641,7 @@ fn draw_bar(canvas: &mut Canvas, fonts: &mut Fonts, width: f64, title: Option<St
         SPACE_2 + name.size().width + 2.0 * SPACE_3,
         BAR - 5.0,
     );
-    canvas.fill_rounded(pill, RADIUS_PILL, SURFACE);
+    canvas.fill_rounded(pill, RADIUS_PILL, if lit { ZINC[7] } else { SURFACE });
     canvas.text(
         &name,
         Point::new(
@@ -492,6 +669,7 @@ fn draw_bar(canvas: &mut Canvas, fonts: &mut Fonts, width: f64, title: Option<St
         Point::new(width - size.width - SPACE_4, BAR / 2.0 - size.height / 2.0),
         TEXT,
     );
+    pill
 }
 
 /// The time of day, UTC, as HH:MM.
@@ -561,6 +739,16 @@ fn draw_pointer(canvas: &mut Canvas, at: Point) {
     white.line_to(p(9.5, 10.5));
     white.close_path();
     canvas.fill_path(&white, Color::WHITE);
+}
+
+/// The key that types `c` (lower case letters, digits and space; a line
+/// end is Enter), for `DESKTOP_MENU`.
+fn key_for(c: char) -> Option<u32> {
+    if c == '\n' {
+        return Some(28);
+    }
+    let c = c.to_ascii_lowercase();
+    (1..128).find(|&code| ui::keys::text(code, ui::keys::Modifiers::default()) == Some(c))
 }
 
 /// The keymap clients get, in a memory file: the US layout, NUL ended.
@@ -637,6 +825,13 @@ fn main() {
         input: input::Input::open(),
         background: None,
         stats: Stats::default(),
+        menu: menu::Menu::default(),
+        button: Rect::ZERO,
+        button_hover: false,
+        logo_alone: false,
+        swallow_release: false,
+        menu_keys: Vec::new(),
+        to_open: Vec::new(),
     };
     let (cursor, cursor_width, cursor_height, hotspot) = cursor_picture();
     desktop
@@ -659,6 +854,13 @@ fn main() {
         }
     }
     let mut launcher = launch::Launcher::new(&runtime, &socket_name);
+    if let Ok(typed) = std::env::var("DESKTOP_MENU") {
+        desktop.open_menu();
+        for code in typed.chars().filter_map(key_for) {
+            desktop.key(code, true);
+            desktop.key(code, false);
+        }
+    }
     let screenshot = std::env::var("DESKTOP_SCREENSHOT").ok();
     let screenshot_after = std::env::var("DESKTOP_SCREENSHOT_AFTER")
         .ok()
@@ -753,6 +955,11 @@ fn main() {
                 desktop.stats.moves += 1;
             }
             input::apply(&mut desktop, event);
+        }
+        for id in std::mem::take(&mut desktop.to_open) {
+            if let Err(why) = launcher.open_program(&id) {
+                eprintln!("desktop: {why}");
+            }
         }
         if let Err(error) = display.dispatch_clients(&mut desktop) {
             eprintln!("desktop: dispatching: {error}");
