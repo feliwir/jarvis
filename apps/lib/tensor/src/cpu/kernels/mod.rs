@@ -19,6 +19,8 @@ use crate::{DType, quant};
 
 /// The dot product of two f32 rows.
 type DotF32 = unsafe fn(&[f32], &[f32]) -> f32;
+/// `y += a × x`, element by element.
+type Axpy = unsafe fn(a: f32, x: &[f32], y: &mut [f32]);
 /// The dot products of a row of weights `w` with `out.len()` rows of
 /// activations (1 to [`ROWS`]) in the weights'
 /// [`quant::activation_format`], starting at `a`, `stride` bytes apart.
@@ -43,6 +45,7 @@ const WEIGHT_TILE: usize = 16;
 pub(super) struct Kernels {
     pub(super) level: Level,
     dot_f32: DotF32,
+    axpy: Axpy,
     q4_0: DotQuantized,
     q8_0: DotQuantized,
     q4k: DotQuantized,
@@ -60,6 +63,7 @@ pub(super) struct Kernels {
 static SCALAR: Kernels = Kernels {
     level: Level::Scalar,
     dot_f32: scalar::dot_f32,
+    axpy: scalar::axpy,
     q4_0: scalar::q4_0,
     q8_0: scalar::q8_0,
     q4k: scalar::q4k,
@@ -83,6 +87,7 @@ static SSE41: Kernels = Kernels {
 static AVX2: Kernels = Kernels {
     level: Level::Avx2,
     dot_f32: x86::avx2::dot_f32_avx2,
+    axpy: x86::avx2::axpy_avx2,
     q4_0: x86::avx2::q4_0_avx2,
     q8_0: x86::avx2::q8_0_avx2,
     q4k: x86::avx2::q4k_avx2,
@@ -138,6 +143,12 @@ impl Kernels {
             #[cfg(not(target_arch = "x86_64"))]
             _ => &SCALAR,
         }
+    }
+
+    pub(super) fn axpy(&self, a: f32, x: &[f32], y: &mut [f32]) {
+        assert_eq!(x.len(), y.len());
+        // SAFETY: as in `Kernels::dot`.
+        unsafe { (self.axpy)(a, x, y) }
     }
 
     pub(super) fn dot(&self, a: &[f32], b: &[f32]) -> f32 {
@@ -326,15 +337,21 @@ impl<T> Out<T> {
         }
     }
 
-    /// Writes `values` at `at`, as [`Out::set`] each.
-    fn write(&self, at: usize, values: &[T])
+    /// Writes `values` at `at`, as [`Out::set`] each, and returns them
+    /// where they now are, to be changed further.
+    #[allow(clippy::mut_from_ref)]
+    pub(super) fn write(&self, at: usize, values: &[T]) -> &mut [T]
     where
         T: Copy,
     {
         assert!(at <= self.len && values.len() <= self.len - at);
-        // SAFETY: in bounds, and written by this thread alone; `values`
-        // is not in the output.
-        unsafe { std::ptr::copy_nonoverlapping(values.as_ptr(), self.start.add(at), values.len()) };
+        // SAFETY: in bounds, and this thread's alone; `values` is not in
+        // the output. Once copied, the elements are initialized.
+        unsafe {
+            let start = self.start.add(at);
+            std::ptr::copy_nonoverlapping(values.as_ptr(), start, values.len());
+            std::slice::from_raw_parts_mut(start, values.len())
+        }
     }
 
     /// Writes element `index`. No other thread writes it during the same

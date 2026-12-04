@@ -98,7 +98,13 @@ impl CacheInfo for CpuCache {
 pub struct Cpu {
     kernels: &'static kernels::Kernels,
     pool: pool::Pool,
+    /// Time per kind of operation, when `TENSOR_PROFILE` is set.
+    profile: Option<Mutex<Profile>>,
 }
+
+/// Per kind of operation: how many ran, and for how long in all.
+#[derive(Default)]
+pub(super) struct Profile(std::collections::BTreeMap<&'static str, (u64, std::time::Duration)>);
 
 impl Cpu {
     /// A backend using the best kernels this processor can run.
@@ -118,7 +124,26 @@ impl Cpu {
         Self {
             kernels: kernels::Kernels::for_level(level.min(Level::detect())),
             pool: pool::Pool::new(threads.max(1)),
+            profile: std::env::var_os("TENSOR_PROFILE").map(|_| Mutex::default()),
         }
+    }
+
+    /// With `TENSOR_PROFILE` set: the time each kind of operation took
+    /// since the last call, longest first, one line each; and starts over.
+    pub fn profile(&self) -> Option<String> {
+        let mut profile = self.profile.as_ref()?.lock().expect("profile");
+        let mut kinds: Vec<_> = std::mem::take(&mut profile.0).into_iter().collect();
+        kinds.sort_by_key(|&(_, (_, time))| std::cmp::Reverse(time));
+        let total: std::time::Duration = kinds.iter().map(|(_, (_, time))| *time).sum();
+        let mut out = String::new();
+        for (kind, (count, time)) in kinds {
+            out += &format!(
+                "{kind:<14} {count:>8} times {:>10.1} ms {:>5.1} %\n",
+                time.as_secs_f64() * 1e3,
+                100.0 * time.as_secs_f64() / total.as_secs_f64().max(1e-12)
+            );
+        }
+        Some(out)
     }
 
     pub fn threads(&self) -> usize {
@@ -391,6 +416,54 @@ mod tests {
                 let mut got = vec![0xaau8; reference.len()];
                 kernels::Kernels::for_level(level).quantize(act, &x, &mut got);
                 assert!(got == reference, "{act:?} at {level:?}");
+            }
+        }
+    }
+
+    /// The fused attention gives what its parts give: the products with
+    /// the cached keys and values, the scale and the causal softmax. With
+    /// grouped heads, rows after cached ones, and enough work to be split
+    /// across threads.
+    #[test]
+    fn attention_is_its_parts() {
+        let (heads, kv_heads, dim, capacity) = (8, 2, 64, 96);
+        for (cached, t) in [(0, 1), (0, 37), (40, 1), (40, 23)] {
+            let cpu = Cpu::with(Level::detect(), 4);
+            let shape = Shape([kv_heads, capacity, dim]);
+            let (keys, values) = (cpu.cache(shape), cpu.cache(shape));
+            let seen = cached + t;
+            let fill = |cache: &CpuCache, seed: usize| {
+                let mut data = cache.data.lock().unwrap();
+                for (i, v) in data.iter_mut().enumerate() {
+                    *v = ((i * seed) % 97) as f32 / 97.0 - 0.5;
+                }
+            };
+            fill(&keys, 13);
+            fill(&values, 29);
+            let q: Vec<f32> = (0..heads * t * dim)
+                .map(|i| ((i * 7) % 89) as f32 / 89.0 - 0.5)
+                .collect();
+            let scale = 0.125;
+
+            let mut graph = Graph::new();
+            let x = graph.input(Shape([heads, t, dim]));
+            let fused = graph.attention(x, &keys, &values, seen, Some(cached), scale);
+            graph.output(fused);
+            let k = graph.read_cache(&keys, seen);
+            let v = graph.read_cache(&values, seen);
+            let scores = graph.batch_matmul(x, k, true);
+            let scores = graph.scale(scores, scale);
+            let weights = graph.softmax(scores, Some(cached));
+            let parts = graph.batch_matmul(weights, v, false);
+            let parts = graph.swap_batch_rows(parts);
+            let parts = graph.reshape(parts, Shape([1, t, heads * dim]));
+            graph.output(parts);
+            let out = cpu.run(&graph, &[&q]);
+            for (a, b) in out[0].iter().zip(&out[1]) {
+                assert!(
+                    (a - b).abs() <= 1e-5,
+                    "{cached} cached, {t} new: {a} vs {b}"
+                );
             }
         }
     }

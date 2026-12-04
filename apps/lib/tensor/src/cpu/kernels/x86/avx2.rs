@@ -54,6 +54,35 @@ pub(crate) unsafe fn dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
     total
 }
 
+/// `y += a × x`.
+///
+/// # Safety
+/// See [`super`].
+#[target_feature(enable = "avx2,fma,f16c")]
+pub(crate) unsafe fn axpy_avx2(a: f32, x: &[f32], y: &mut [f32]) {
+    let n = x.len().min(y.len());
+    let factor = _mm256_set1_ps(a);
+    let mut i = 0;
+    // SAFETY: every access is within `n` elements of both slices.
+    unsafe {
+        while i + 8 <= n {
+            let at = y.as_mut_ptr().add(i);
+            _mm256_storeu_ps(
+                at,
+                _mm256_fmadd_ps(
+                    factor,
+                    _mm256_loadu_ps(x.as_ptr().add(i)),
+                    _mm256_loadu_ps(at),
+                ),
+            );
+            i += 8;
+        }
+    }
+    for j in i..n {
+        y[j] += a * x[j];
+    }
+}
+
 /// Q8_0 weights against rows of Q8_0 activations.
 #[target_feature(enable = "avx2,fma,f16c")]
 fn q8_0<const N: usize>(w: &[u8], a: [&[u8]; N]) -> [f32; N] {

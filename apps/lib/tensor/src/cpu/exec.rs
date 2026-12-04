@@ -1,42 +1,142 @@
 //! Running a graph on the processor, node by node.
+//!
+//! Operations on large values are split across the threads by rows;
+//! small ones (a token at a time) run on the calling thread, where
+//! waking the others would cost more than it saves.
 
-use std::borrow::Cow;
+use std::ops::Deref;
+use std::sync::Arc;
 
-use super::{Cpu, kernels};
+use super::{Cpu, CpuCache, kernels};
 use crate::graph::{Graph, Op, Shape};
 
-pub(super) fn run(cpu: &Cpu, graph: &Graph<'_, Cpu>, inputs: &[&[f32]]) -> Vec<Vec<f32>> {
+/// Elements from which an operation is split across the threads.
+const SPLIT_FROM: usize = 1 << 14;
+
+/// A value of the graph: borrowed (inputs, F32 weights), or computed and
+/// shared by the operations that only see it differently (reshapes,
+/// cache writes).
+enum Value<'a> {
+    Borrowed(&'a [f32]),
+    Shared(Arc<Vec<f32>>),
+}
+
+impl Deref for Value<'_> {
+    type Target = [f32];
+
+    fn deref(&self) -> &[f32] {
+        match self {
+            Value::Borrowed(values) => values,
+            Value::Shared(values) => values,
+        }
+    }
+}
+
+impl Clone for Value<'_> {
+    fn clone(&self) -> Self {
+        match self {
+            Value::Borrowed(values) => Value::Borrowed(values),
+            Value::Shared(values) => Value::Shared(values.clone()),
+        }
+    }
+}
+
+impl Value<'_> {
+    fn into_vec(self) -> Vec<f32> {
+        match self {
+            Value::Borrowed(values) => values.to_vec(),
+            Value::Shared(values) => {
+                Arc::try_unwrap(values).unwrap_or_else(|values| (*values).clone())
+            }
+        }
+    }
+}
+
+pub(super) fn run<'a>(cpu: &Cpu, graph: &'a Graph<'a, Cpu>, inputs: &[&'a [f32]]) -> Vec<Vec<f32>> {
     assert_eq!(inputs.len(), graph.inputs.len(), "inputs");
-    // Inputs are read where they are, and reshapes share their input's
-    // values until something changes them.
-    let mut values: Vec<Cow<'_, [f32]>> = Vec::with_capacity(graph.nodes.len());
+    let mut values: Vec<Value<'a>> = Vec::with_capacity(graph.nodes.len());
     let mut next_input = 0;
     for node in &graph.nodes {
         let shape = node.shape;
+        let started = cpu.profile.as_ref().map(|_| std::time::Instant::now());
         let value = match &node.op {
             Op::Input => {
                 let input = inputs[next_input];
                 next_input += 1;
                 assert_eq!(input.len(), shape.elems(), "input {next_input}: {shape:?}");
-                Cow::Borrowed(input)
+                Value::Borrowed(input)
             }
             Op::Reshape(x, _) => values[x.0].clone(),
-            Op::Weight(weight) => weight.values(),
-            op => Cow::Owned(compute(cpu, graph, op, shape, &values)),
+            Op::Weight(weight) => match weight.values() {
+                std::borrow::Cow::Borrowed(values) => Value::Borrowed(values),
+                std::borrow::Cow::Owned(values) => Value::Shared(Arc::new(values)),
+            },
+            Op::WriteCache { cache, x, row } => {
+                write_cache(cache, &values[x.0], shape, *row);
+                values[x.0].clone()
+            }
+            op => Value::Shared(Arc::new(compute(cpu, graph, op, shape, &values))),
         };
         debug_assert_eq!(value.len(), shape.elems());
+        if let (Some(profile), Some(started)) = (&cpu.profile, started) {
+            let mut profile = profile.lock().expect("profile");
+            let entry = profile.0.entry(node.op.kind()).or_default();
+            entry.0 += 1;
+            entry.1 += started.elapsed();
+        }
         values.push(value);
     }
-    // Each output moved out, unless an earlier output was the same value.
-    let mut outputs: Vec<Vec<f32>> = Vec::with_capacity(graph.outputs.len());
-    for (i, var) in graph.outputs.iter().enumerate() {
-        let value = match graph.outputs[..i].iter().position(|v| v.0 == var.0) {
-            Some(earlier) => outputs[earlier].clone(),
-            None => std::mem::take(&mut values[var.0]).into_owned(),
-        };
-        outputs.push(value);
+    let outputs: Vec<Value<'a>> = graph
+        .outputs
+        .iter()
+        .map(|var| values[var.0].clone())
+        .collect();
+    // Only the outputs' own references remain, so they move out whole.
+    drop(values);
+    outputs.into_iter().map(Value::into_vec).collect()
+}
+
+/// `rows` rows of `cols` elements: row `r` copied from `source(r)`, then
+/// changed in place by `then(r, row)`; split across the threads if large.
+fn rows_from<'s>(
+    cpu: &Cpu,
+    rows: usize,
+    cols: usize,
+    source: impl Fn(usize) -> &'s [f32] + Sync,
+    then: impl Fn(usize, &mut [f32]) + Sync,
+) -> Vec<f32> {
+    let mut out = Vec::with_capacity(rows * cols);
+    let shared = kernels::Out::uninit(&mut out.spare_capacity_mut()[..rows * cols]);
+    let part = |range: std::ops::Range<usize>| {
+        for r in range {
+            let row = shared.write(r * cols, &source(r)[..cols]);
+            then(r, row);
+        }
+    };
+    if rows * cols >= SPLIT_FROM && rows > 1 {
+        cpu.pool.split(rows, part);
+    } else {
+        part(0..rows);
     }
-    outputs
+    // SAFETY: every row was written.
+    unsafe { out.set_len(rows * cols) };
+    out
+}
+
+/// The same rows of `x` (of `cols`), changed by `then(r, row)`.
+fn map_rows(
+    cpu: &Cpu,
+    x: &[f32],
+    cols: usize,
+    then: impl Fn(usize, &mut [f32]) + Sync,
+) -> Vec<f32> {
+    rows_from(
+        cpu,
+        x.len() / cols,
+        cols,
+        |r| &x[r * cols..(r + 1) * cols],
+        then,
+    )
 }
 
 /// The values of the operation `op`, of `shape`, from `values`, the ones
@@ -46,8 +146,9 @@ fn compute(
     graph: &Graph<'_, Cpu>,
     op: &Op<'_, Cpu>,
     shape: Shape,
-    values: &[Cow<'_, [f32]>],
+    values: &[Value<'_>],
 ) -> Vec<f32> {
+    let cols = shape.cols();
     match op {
         Op::MatMul { x, weight } => {
             let prepared = kernels::prepare(
@@ -69,19 +170,22 @@ fn compute(
             out
         }
         Op::Rows { x, start, count } => {
-            let [b, rows, c] = graph.shape(*x).0;
+            let rows = graph.shape(*x).rows();
             let input = &values[x.0];
-            let mut out = Vec::with_capacity(b * count * c);
-            for i in 0..b {
-                out.extend_from_slice(
-                    &input[(i * rows + start) * c..(i * rows + start + count) * c],
-                );
-            }
-            out
+            rows_from(
+                cpu,
+                shape.batch() * count,
+                cols,
+                |r| {
+                    let (batch, row) = (r / count, r % count);
+                    &input[(batch * rows + start + row) * cols..]
+                },
+                |_, _| {},
+            )
         }
         Op::GetRows { table, ids } => {
             let mut out = vec![0.0; shape.elems()];
-            for (row, &id) in out.chunks_exact_mut(shape.cols()).zip(values[ids.0].iter()) {
+            for (row, &id) in out.chunks_exact_mut(cols).zip(values[ids.0].iter()) {
                 let id = id as usize;
                 assert!(id < table.rows, "row {id} of {}", table.rows);
                 table.dequantize_row(id, row);
@@ -89,70 +193,87 @@ fn compute(
             out
         }
         Op::Add(a, b) => broadcast(
+            cpu,
             graph.shape(*a),
             &values[a.0],
             graph.shape(*b),
             &values[b.0],
-            |x, y| x + y,
+            |x, y| *x += y,
         ),
         Op::Mul(a, b) => broadcast(
+            cpu,
             graph.shape(*a),
             &values[a.0],
             graph.shape(*b),
             &values[b.0],
-            |x, y| x * y,
+            |x, y| *x *= y,
         ),
-        Op::Scale(x, factor) => values[x.0].iter().map(|v| v * factor).collect(),
-        Op::RmsNorm { x, eps } => {
-            let mut out = values[x.0].to_vec();
-            for row in out.chunks_exact_mut(shape.cols()) {
-                let mean = row.iter().map(|v| v * v).sum::<f32>() / row.len() as f32;
-                let scale = 1.0 / (mean + eps).sqrt();
-                row.iter_mut().for_each(|v| *v *= scale);
-            }
-            out
-        }
-        Op::LayerNorm { x, eps } => {
-            let mut out = values[x.0].to_vec();
-            for row in out.chunks_exact_mut(shape.cols()) {
-                let n = row.len() as f32;
-                let mean = row.iter().sum::<f32>() / n;
-                let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n;
-                let scale = 1.0 / (var + eps).sqrt();
-                row.iter_mut().for_each(|v| *v = (*v - mean) * scale);
-            }
-            out
-        }
-        Op::Silu(x) => values[x.0]
-            .iter()
-            .map(|&v| v / (1.0 + (-v).exp()))
-            .collect(),
-        Op::Gelu(x) => values[x.0]
-            .iter()
-            .map(|&v| {
-                // The tanh approximation, as llama.cpp computes it.
-                const SQRT_2_OVER_PI: f32 = 0.797_884_6;
-                0.5 * v * (1.0 + (SQRT_2_OVER_PI * v * (1.0 + 0.044_715 * v * v)).tanh())
-            })
-            .collect(),
+        Op::Scale(x, factor) => map_rows(cpu, &values[x.0], cols, |_, row| {
+            row.iter_mut().for_each(|v| *v *= factor)
+        }),
+        Op::RmsNorm { x, eps } => map_rows(cpu, &values[x.0], cols, |_, row| {
+            let mean = row.iter().map(|v| v * v).sum::<f32>() / row.len() as f32;
+            let scale = 1.0 / (mean + eps).sqrt();
+            row.iter_mut().for_each(|v| *v *= scale);
+        }),
+        Op::LayerNorm { x, eps } => map_rows(cpu, &values[x.0], cols, |_, row| {
+            let n = row.len() as f32;
+            let mean = row.iter().sum::<f32>() / n;
+            let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n;
+            let scale = 1.0 / (var + eps).sqrt();
+            row.iter_mut().for_each(|v| *v = (*v - mean) * scale);
+        }),
+        Op::Silu(x) => map_rows(cpu, &values[x.0], cols, |_, row| {
+            row.iter_mut().for_each(|v| *v /= 1.0 + (-*v).exp());
+        }),
+        Op::Gelu(x) => map_rows(cpu, &values[x.0], cols, |_, row| {
+            // The tanh approximation, as llama.cpp computes it.
+            const SQRT_2_OVER_PI: f32 = 0.797_884_6;
+            row.iter_mut().for_each(|v| {
+                *v = 0.5 * *v * (1.0 + (SQRT_2_OVER_PI * *v * (1.0 + 0.044_715 * *v * *v)).tanh());
+            });
+        }),
         Op::Rope {
             x,
             position,
             theta,
             neox,
         } => {
-            let mut out = values[x.0].to_vec();
-            rope(&mut out, shape, *position, *theta, *neox);
-            out
+            let rows = shape.rows();
+            let half = cols / 2;
+            let freqs: Vec<f32> = (0..half)
+                .map(|i| theta.powf(-2.0 * i as f32 / cols as f32))
+                .collect();
+            map_rows(cpu, &values[x.0], cols, |r, row| {
+                let pos = (position + r % rows) as f32;
+                for (i, &freq) in freqs.iter().enumerate() {
+                    let (sin, cos) = (pos * freq).sin_cos();
+                    let (a, b) = if *neox {
+                        (i, i + half)
+                    } else {
+                        (2 * i, 2 * i + 1)
+                    };
+                    let (x, y) = (row[a], row[b]);
+                    row[a] = x * cos - y * sin;
+                    row[b] = x * sin + y * cos;
+                }
+            })
         }
         Op::Softmax {
             x,
             causal,
             causal_offset,
         } => {
-            let mut out = values[x.0].to_vec();
-            softmax(&mut out, shape, causal.then_some(*causal_offset));
-            out
+            let rows = shape.rows();
+            map_rows(cpu, &values[x.0], cols, |r, row| {
+                let visible = if *causal {
+                    (r % rows + causal_offset + 1).min(cols)
+                } else {
+                    cols
+                };
+                softmax(&mut row[..visible]);
+                row[visible..].fill(0.0);
+            })
         }
         Op::BatchMatMul {
             a,
@@ -169,18 +290,37 @@ fn compute(
             );
             out
         }
+        Op::Attention {
+            q,
+            keys,
+            values: cached,
+            rows,
+            causal,
+            causal_offset,
+            scale,
+        } => attention(
+            cpu,
+            (graph.shape(*q), &values[q.0]),
+            keys,
+            cached,
+            *rows,
+            causal.then_some(*causal_offset),
+            *scale,
+        ),
         Op::SwapBatchRows(x) => {
-            let [b, r, c] = graph.shape(*x).0;
+            let [b, r, _] = graph.shape(*x).0;
             let input = &values[x.0];
-            let mut out = vec![0.0; shape.elems()];
-            for i in 0..b {
-                for j in 0..r {
-                    let from = (i * r + j) * c;
-                    let to = (j * b + i) * c;
-                    out[to..to + c].copy_from_slice(&input[from..from + c]);
-                }
-            }
-            out
+            // Row `j × b + i` of the result is row `i × r + j` of `x`.
+            rows_from(
+                cpu,
+                b * r,
+                cols,
+                |row| {
+                    let (j, i) = (row / b, row % b);
+                    &input[(i * r + j) * cols..]
+                },
+                |_, _| {},
+            )
         }
         Op::ReadCache { cache, rows } => {
             let data = cache.data.lock().expect("cache");
@@ -191,73 +331,106 @@ fn compute(
             }
             out
         }
-        Op::WriteCache { cache, x, row } => {
-            let mut data = cache.data.lock().expect("cache");
-            let [b, capacity, c] = cache.shape.0;
-            let rows = shape.rows();
-            let input = &values[x.0];
-            for i in 0..b {
-                let to = (i * capacity + row) * c;
-                data[to..to + rows * c].copy_from_slice(&input[i * rows * c..(i + 1) * rows * c]);
-            }
-            input.to_vec()
+        Op::Input | Op::Reshape(..) | Op::Weight(..) | Op::WriteCache { .. } => {
+            unreachable!("handled in `run`")
         }
-        Op::Input | Op::Reshape(..) | Op::Weight(..) => unreachable!("handled in `run`"),
     }
 }
 
-/// `a op b`, `b` repeating over `a`'s rows or batch where it has one.
-fn broadcast(sa: Shape, a: &[f32], sb: Shape, b: &[f32], op: impl Fn(f32, f32) -> f32) -> Vec<f32> {
+fn write_cache(cache: &CpuCache, x: &[f32], shape: Shape, row: usize) {
+    let mut data = cache.data.lock().expect("cache");
+    let [b, capacity, c] = cache.shape.0;
+    let rows = shape.rows();
+    for i in 0..b {
+        let to = (i * capacity + row) * c;
+        data[to..to + rows * c].copy_from_slice(&x[i * rows * c..(i + 1) * rows * c]);
+    }
+}
+
+/// `a op= b`, `b` repeating over `a`'s rows or batch where it has one.
+fn broadcast(
+    cpu: &Cpu,
+    sa: Shape,
+    a: &[f32],
+    sb: Shape,
+    b: &[f32],
+    op: impl Fn(&mut f32, f32) + Sync,
+) -> Vec<f32> {
     let [_, rows, cols] = sa.0;
-    let mut out = Vec::with_capacity(a.len());
-    for (index, row) in a.chunks_exact(cols).enumerate() {
+    map_rows(cpu, a, cols, |index, row| {
         let (batch, r) = (index / rows, index % rows);
         let bb = if sb.batch() == 1 { 0 } else { batch };
         let br = if sb.rows() == 1 { 0 } else { r };
         let other = &b[(bb * sb.rows() + br) * cols..][..cols];
-        out.extend(row.iter().zip(other).map(|(&x, &y)| op(x, y)));
+        row.iter_mut().zip(other).for_each(|(x, &y)| op(x, y));
+    })
+}
+
+/// Softmax of `row`, in place.
+fn softmax(row: &mut [f32]) {
+    let max = row.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
+    let mut sum = 0.0;
+    for v in row.iter_mut() {
+        *v = (*v - max).exp();
+        sum += *v;
     }
+    let inverse = 1.0 / sum;
+    row.iter_mut().for_each(|v| *v *= inverse);
+}
+
+/// See [`Op::Attention`]: per head and row of queries, the scores against
+/// the visible keys, their softmax, and the values weighted by it, read
+/// straight from the caches. Split across the threads by heads and rows.
+fn attention(
+    cpu: &Cpu,
+    (shape, q): (Shape, &[f32]),
+    keys: &CpuCache,
+    values: &CpuCache,
+    rows: usize,
+    causal: Option<usize>,
+    scale: f32,
+) -> Vec<f32> {
+    let [heads, t, dim] = shape.0;
+    let [kv_heads, capacity, _] = keys.shape.0;
+    let per_kv = heads / kv_heads;
+    let (keys, values) = (
+        keys.data.lock().expect("cache"),
+        values.data.lock().expect("cache"),
+    );
+    let (keys, values): (&[f32], &[f32]) = (&keys, &values);
+    let mut out = Vec::with_capacity(t * heads * dim);
+    let shared = kernels::Out::uninit(&mut out.spare_capacity_mut()[..t * heads * dim]);
+    let part = |units: std::ops::Range<usize>| {
+        let mut scores = vec![0f32; rows];
+        let mut sum = vec![0f32; dim];
+        for unit in units {
+            let (h, i) = (unit / t, unit % t);
+            let kv = h / per_kv;
+            let visible = causal.map_or(rows, |offset| (i + offset + 1).min(rows));
+            let query = &q[(h * t + i) * dim..][..dim];
+            let base = kv * capacity * dim;
+            for (j, score) in scores[..visible].iter_mut().enumerate() {
+                let key = &keys[base + j * dim..][..dim];
+                *score = cpu.kernels.dot(query, key) * scale;
+            }
+            softmax(&mut scores[..visible]);
+            sum.fill(0.0);
+            for (j, &weight) in scores[..visible].iter().enumerate() {
+                cpu.kernels
+                    .axpy(weight, &values[base + j * dim..][..dim], &mut sum);
+            }
+            shared.write((i * heads + h) * dim, &sum);
+        }
+    };
+    let units = heads * t;
+    if units > 1 {
+        cpu.pool.split(units, part);
+    } else {
+        part(0..units);
+    }
+    // SAFETY: every head of every row was written.
+    unsafe { out.set_len(t * heads * dim) };
     out
-}
-
-fn rope(data: &mut [f32], shape: Shape, position: usize, theta: f32, neox: bool) {
-    let [_, rows, dim] = shape.0;
-    let half = dim / 2;
-    for (index, row) in data.chunks_exact_mut(dim).enumerate() {
-        let pos = (position + index % rows) as f32;
-        for i in 0..half {
-            let freq = theta.powf(-2.0 * i as f32 / dim as f32);
-            let (sin, cos) = (pos * freq).sin_cos();
-            let (a, b) = if neox {
-                (i, i + half)
-            } else {
-                (2 * i, 2 * i + 1)
-            };
-            let (x, y) = (row[a], row[b]);
-            row[a] = x * cos - y * sin;
-            row[b] = x * sin + y * cos;
-        }
-    }
-}
-
-fn softmax(data: &mut [f32], shape: Shape, causal: Option<usize>) {
-    let [_, rows, cols] = shape.0;
-    for (index, row) in data.chunks_exact_mut(cols).enumerate() {
-        let visible = match causal {
-            Some(offset) => (index % rows + offset + 1).min(cols),
-            None => cols,
-        };
-        let max = row[..visible]
-            .iter()
-            .fold(f32::NEG_INFINITY, |m, &v| m.max(v));
-        let mut sum = 0.0;
-        for v in &mut row[..visible] {
-            *v = (*v - max).exp();
-            sum += *v;
-        }
-        row[..visible].iter_mut().for_each(|v| *v /= sum);
-        row[visible..].fill(0.0);
-    }
 }
 
 fn batch_matmul(

@@ -2748,6 +2748,8 @@ name = "tensor-bench"
 version = "0.0.1"
 dependencies = [
  "candle-core",
+ "candle-transformers",
+ "models",
  "tensor",
 ]
 

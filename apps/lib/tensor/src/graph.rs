@@ -103,6 +103,22 @@ pub enum Op<'a, B: Backend + ?Sized> {
         bt: Var,
         transposed_b: bool,
     },
+    /// Attention of the queries `q`, `[heads, t, head_dim]`, to the first
+    /// `rows` rows of the caches `keys` and `values`, `[kv_heads,
+    /// capacity, head_dim]`, `heads` a multiple of `kv_heads` (as for
+    /// [`Op::BatchMatMul`]): scores scaled by `scale`, a softmax over
+    /// them, the values weighted by it. With `causal`, query row `r` sees
+    /// rows up to `r + causal_offset` only. The result is `[1, t, heads ×
+    /// head_dim]`: each row's heads side by side.
+    Attention {
+        q: Var,
+        keys: &'a B::Cache,
+        values: &'a B::Cache,
+        rows: usize,
+        causal: bool,
+        causal_offset: usize,
+        scale: f32,
+    },
     /// The same elements as another shape with as many elements.
     Reshape(Var, Shape),
     /// Batch and rows swapped: `[b, r, c] → [r, b, c]`.
@@ -120,6 +136,34 @@ pub enum Op<'a, B: Backend + ?Sized> {
         x: Var,
         row: usize,
     },
+}
+
+impl<B: Backend + ?Sized> Op<'_, B> {
+    /// The operation's name, for profiles.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Op::Input => "input",
+            Op::Weight(_) => "weight",
+            Op::Rows { .. } => "rows",
+            Op::MatMul { .. } => "matmul",
+            Op::GetRows { .. } => "get_rows",
+            Op::Add(..) => "add",
+            Op::Mul(..) => "mul",
+            Op::Scale(..) => "scale",
+            Op::RmsNorm { .. } => "rms_norm",
+            Op::LayerNorm { .. } => "layer_norm",
+            Op::Silu(_) => "silu",
+            Op::Gelu(_) => "gelu",
+            Op::Rope { .. } => "rope",
+            Op::Softmax { .. } => "softmax",
+            Op::BatchMatMul { .. } => "batch_matmul",
+            Op::Attention { .. } => "attention",
+            Op::Reshape(..) => "reshape",
+            Op::SwapBatchRows(_) => "swap",
+            Op::ReadCache { .. } => "read_cache",
+            Op::WriteCache { .. } => "write_cache",
+        }
+    }
 }
 
 /// A node: an operation and the shape of its value.
@@ -292,6 +336,42 @@ where
                 transposed_b,
             },
             Shape([sa.batch(), sa.rows(), n]),
+        )
+    }
+
+    pub fn attention(
+        &mut self,
+        q: Var,
+        keys: &'a B::Cache,
+        values: &'a B::Cache,
+        rows: usize,
+        causal: Option<usize>,
+        scale: f32,
+    ) -> Var {
+        let [heads, t, dim] = self.shape(q).0;
+        let [kv_heads, capacity, key_dim] = keys.shape().0;
+        assert!(
+            values.shape() == keys.shape()
+                && key_dim == dim
+                && rows <= capacity
+                && kv_heads > 0
+                && heads.is_multiple_of(kv_heads),
+            "attention: {:?} to {rows} rows of {:?} and {:?}",
+            self.shape(q),
+            keys.shape(),
+            values.shape()
+        );
+        self.push(
+            Op::Attention {
+                q,
+                keys,
+                values,
+                rows,
+                causal: causal.is_some(),
+                causal_offset: causal.unwrap_or(0),
+                scale,
+            },
+            Shape([1, t, heads * dim]),
         )
     }
 

@@ -6,6 +6,11 @@
 //! reading a prompt). For each, the tensor library at every SIMD level the
 //! processor has, and candle, at the same number of threads.
 //!
+//! `tensor-bench e2e [MODEL.gguf] [THREADS]` runs a whole model, the
+//! `models` crate's and candle's: reading a prompt of 512 tokens at once,
+//! then writing 128, each choosing its likeliest token. It reports tokens
+//! per second, and how many written tokens the two agree on.
+//!
 //! Runs on the Linux host (`cargo run --target x86_64-unknown-linux-gnu
 //! --release -p tensor-bench`) and on Jarvis.
 
@@ -13,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use candle_core::quantized::{QMatMul, gguf_file};
 use candle_core::{Device, Module, Tensor};
+use candle_transformers::models::{quantized_llama, quantized_qwen2, quantized_qwen3};
 use tensor::cpu::{Cpu, Level};
 use tensor::source::WeightSource;
 use tensor::source::gguf::Gguf;
@@ -45,8 +51,15 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("ops") | None => ops(args.get(1).map_or(DEFAULT_MODEL, String::as_str)),
+        Some("e2e") => e2e(
+            args.get(1).map_or(DEFAULT_MODEL, String::as_str),
+            args.get(2)
+                .map_or(8, |n| n.parse().expect("a number of threads")),
+        ),
         Some(other) => {
-            eprintln!("tensor-bench: unknown benchmark {other}; try `ops [MODEL.gguf]`");
+            eprintln!(
+                "tensor-bench: unknown benchmark {other}; try `ops [MODEL.gguf]` or `e2e [MODEL.gguf] [THREADS]`"
+            );
             std::process::exit(2);
         }
     }
@@ -126,4 +139,147 @@ fn ops(model: &str) {
             }
         }
     }
+}
+
+/// Tokens of the prompt, and written after it.
+const PROMPT: usize = 512;
+const WRITE: usize = 128;
+
+/// Candle's model, by architecture.
+enum Theirs {
+    Llama(quantized_llama::ModelWeights),
+    Qwen2(quantized_qwen2::ModelWeights),
+    Qwen3(quantized_qwen3::ModelWeights),
+}
+
+impl Theirs {
+    fn load(model: &str) -> Self {
+        let mut file = std::fs::File::open(model).expect("the model");
+        let content = gguf_file::Content::read(&mut file).expect("candle reads the model");
+        let arch = content.metadata["general.architecture"]
+            .to_string()
+            .expect("an architecture")
+            .clone();
+        let device = Device::Cpu;
+        match arch.as_str() {
+            "llama" => Self::Llama(
+                quantized_llama::ModelWeights::from_gguf(content, &mut file, &device)
+                    .expect("candle's model"),
+            ),
+            "qwen2" => Self::Qwen2(
+                quantized_qwen2::ModelWeights::from_gguf(content, &mut file, &device)
+                    .expect("candle's model"),
+            ),
+            "qwen3" => Self::Qwen3(
+                quantized_qwen3::ModelWeights::from_gguf(content, &mut file, &device)
+                    .expect("candle's model"),
+            ),
+            other => panic!("candle: architecture {other}"),
+        }
+    }
+
+    fn forward(&mut self, tokens: &[u32], position: usize) -> Vec<f32> {
+        let input = Tensor::new(tokens, &Device::Cpu)
+            .and_then(|t| t.unsqueeze(0))
+            .expect("input");
+        let logits = match self {
+            Self::Llama(m) => m.forward(&input, position),
+            Self::Qwen2(m) => m.forward(&input, position),
+            Self::Qwen3(m) => m.forward(&input, position),
+        }
+        .expect("candle's forward pass");
+        logits
+            .flatten_all()
+            .and_then(|l| l.to_vec1())
+            .expect("logits")
+    }
+}
+
+/// How one model did: the time to read the prompt, to write, and what it
+/// wrote.
+struct Run {
+    prompt: Duration,
+    write: Duration,
+    written: Vec<u32>,
+}
+
+impl Run {
+    /// Reads `prompt` with `forward(tokens, position)`, then writes.
+    fn of(prompt: &[u32], mut forward: impl FnMut(&[u32], usize) -> Vec<f32>) -> Self {
+        let started = Instant::now();
+        let mut next = models::argmax(&forward(prompt, 0));
+        let prompt_time = started.elapsed();
+        let mut written = vec![next];
+        let started = Instant::now();
+        for i in 1..WRITE {
+            next = models::argmax(&forward(&[next], prompt.len() + i - 1));
+            written.push(next);
+        }
+        Self {
+            prompt: prompt_time,
+            write: started.elapsed(),
+            written,
+        }
+    }
+
+    fn report(&self, who: &str) {
+        println!(
+            "{who:<8} prompt {:>8.1} tokens/s ({:>6.0} ms)   writing {:>6.1} tokens/s ({:>6.0} ms)",
+            PROMPT as f64 / self.prompt.as_secs_f64(),
+            self.prompt.as_secs_f64() * 1e3,
+            (WRITE - 1) as f64 / self.write.as_secs_f64(),
+            self.write.as_secs_f64() * 1e3,
+        );
+    }
+}
+
+fn e2e(model: &str, threads: usize) {
+    // SAFETY: no other thread runs yet; candle sizes its pool from this
+    // once, when first used.
+    unsafe { std::env::set_var("CANDLE_NUM_THREADS", threads.to_string()) };
+    // Ordinary token ids, the same for both.
+    let prompt: Vec<u32> = (0..PROMPT as u32)
+        .map(|i| 100 + (i * 7919) % 20_000)
+        .collect();
+    println!(
+        "model: {model}; {threads} threads; level {:?}; {PROMPT} tokens read, {WRITE} written",
+        Level::detect()
+    );
+
+    let ours = {
+        let cpu = Cpu::with(Level::detect(), threads);
+        let model = models::Model::load(&cpu, &mut Gguf::open(model).expect("the model"))
+            .expect("our model");
+        let mut state = model.state(&cpu, PROMPT + WRITE);
+        let mut profiled = |tokens: &[u32], _| {
+            let logits = model.forward(&cpu, &mut state, tokens);
+            // The prompt's profile, then the writing's (at the end).
+            if tokens.len() > 1
+                && let Some(profile) = cpu.profile()
+            {
+                println!("reading the prompt:\n{profile}");
+            }
+            logits
+        };
+        let run = Run::of(&prompt, &mut profiled);
+        if let Some(profile) = cpu.profile() {
+            println!("writing:\n{profile}");
+        }
+        run
+    };
+    ours.report("tensor");
+
+    let theirs = {
+        let mut model = Theirs::load(model);
+        Run::of(&prompt, |tokens, position| model.forward(tokens, position))
+    };
+    theirs.report("candle");
+
+    let same = ours
+        .written
+        .iter()
+        .zip(&theirs.written)
+        .take_while(|(a, b)| a == b)
+        .count();
+    println!("the same first {same} of {WRITE} tokens written");
 }

@@ -11,6 +11,12 @@ pub(super) unsafe fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
+pub(super) unsafe fn axpy(a: f32, x: &[f32], y: &mut [f32]) {
+    for (y, x) in y.iter_mut().zip(x) {
+        *y += a * x;
+    }
+}
+
 /// The products of `w` with the `out.len()` rows of activations at `a`,
 /// `stride` bytes apart.
 fn by_rows(dtype: DType, w: &[u8], a: &[u8], stride: usize, out: &mut [f32]) {

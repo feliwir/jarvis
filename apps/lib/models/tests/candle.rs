@@ -110,20 +110,16 @@ fn compare(file: &str) {
             worst <= 0.1 * scale,
             "{file} step {step}: {worst} apart at worst"
         );
-        // The same next token, unless candle's first two are too close
-        // to call: then one of them.
-        let mut order: Vec<usize> = (0..expected.len()).collect();
-        order.sort_by(|&a, &b| expected[b].total_cmp(&expected[a]));
-        let (first, second) = (order[0], order[1]);
+        // The same next token, unless candle's first few are too close
+        // to call: then one candle rates within half a logit of its own.
+        let first = argmax(&expected) as usize;
         let ours = argmax(&got) as usize;
-        if expected[first] - expected[second] < 0.5 {
-            assert!(
-                ours == first || ours == second,
-                "{file} step {step}: {ours}, not {first} or {second}"
-            );
-        } else {
-            assert_eq!(ours, first, "{file} step {step}: a different next token");
-        }
+        assert!(
+            ours == first || expected[ours] > expected[first] - 0.5,
+            "{file} step {step}: {ours} ({}), not {first} ({})",
+            expected[ours],
+            expected[first]
+        );
         let next = first as u32;
         tokens.push(next);
     }

@@ -324,14 +324,8 @@ where
             let k = g.rope(k, position, c.rope_theta, neox);
             g.write_cache(keys, k, position);
             g.write_cache(values, v, position);
-            let all_keys = g.read_cache(keys, seen);
-            let all_values = g.read_cache(values, seen);
-            let scores = g.batch_matmul(q, all_keys, true);
-            let scores = g.scale(scores, 1.0 / (c.head_dim as f32).sqrt());
-            let weights = g.softmax(scores, Some(position));
-            let attended = g.batch_matmul(weights, all_values, false);
-            let attended = g.swap_batch_rows(attended);
-            let attended = g.reshape(attended, Shape([1, t, c.heads * c.head_dim]));
+            let scale = 1.0 / (c.head_dim as f32).sqrt();
+            let attended = g.attention(q, keys, values, seen, Some(position), scale);
             let attended = g.matmul(attended, &layer.out);
             x = g.add(x, attended);
 
