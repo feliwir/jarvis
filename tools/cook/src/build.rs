@@ -119,11 +119,14 @@ pub fn build(cook: &Cook, name: &str) -> Result<(), String> {
         Template::Cargo => context.cargo(toolchain_changed),
     }
     .and_then(|()| match &found.recipe.build.post {
-        Some(post) => context.run(
-            context
-                .command("bash")
-                .args(["-euo", "pipefail", "-c", post]),
-        ),
+        // Post scripts build with cargo too (tools for the host, say).
+        Some(post) => context.again_if_rustc_crashed(|| {
+            context.run(
+                context
+                    .command("bash")
+                    .args(["-euo", "pipefail", "-c", post]),
+            )
+        }),
         None => Ok(()),
     });
     if let Err(error) = built {
@@ -273,6 +276,33 @@ impl Context<'_> {
 
     fn run(&self, command: &mut Command) -> Result<(), String> {
         run(command, Some(self.log))
+    }
+
+    /// Runs `build` again, up to twice, when it failed because rustc
+    /// crashed (a segfault, a panic, a broken LLVM module); cargo then
+    /// redoes only what failed.
+    fn again_if_rustc_crashed<T>(
+        &self,
+        mut build: impl FnMut() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut tries = 0;
+        loop {
+            match build() {
+                Err(error) if tries < 2 && rustc_crashed(self.log) => {
+                    tries += 1;
+                    eprintln!(
+                        "cook: {}: rustc crashed, building again ({error})",
+                        self.found.name
+                    );
+                    // The log keeps the crash; later tries look for a new one.
+                    let _ = std::fs::rename(
+                        self.log,
+                        self.log.with_extension(format!("crash{tries}.log")),
+                    );
+                }
+                result => return result,
+            }
+        }
     }
 
     fn make(&self) -> Result<(), String> {
@@ -457,40 +487,7 @@ impl Context<'_> {
         if !cargo.features.is_empty() {
             command.args(["--features", &cargo.features.join(",")]);
         }
-        // rustc crashes now and then on the development machine (a
-        // segfault, a panic, a broken LLVM module), each time somewhere
-        // else, once with a single bit flipped in its data: most likely
-        // the hardware. Once more, cargo redoes only what failed.
-        let mut tries = 0;
-        let output = loop {
-            match files::output_of(&mut command, self.log) {
-                Ok(output) => break output,
-                Err(error)
-                    if tries < 2
-                        && std::fs::read_to_string(self.log).is_ok_and(|log| {
-                            [
-                                "rustc interrupted by SIG",
-                                "compiler unexpectedly panicked",
-                                "LLVM ERROR",
-                            ]
-                            .iter()
-                            .any(|sign| log.contains(sign))
-                        }) =>
-                {
-                    tries += 1;
-                    eprintln!(
-                        "cook: {}: rustc crashed, building again ({error})",
-                        self.found.name
-                    );
-                    // The log keeps the crash; later tries look for a new one.
-                    let _ = std::fs::rename(
-                        self.log,
-                        self.log.with_extension(format!("crash{tries}.log")),
-                    );
-                }
-                Err(error) => return Err(error),
-            }
-        };
+        let output = self.again_if_rustc_crashed(|| files::output_of(&mut command, self.log))?;
         let directory = if self.found.recipe.install.boot {
             "boot"
         } else {
@@ -690,4 +687,22 @@ pub fn describe(all: &BTreeMap<String, Found>) -> String {
         ));
     }
     out
+}
+
+/// Whether the build in `log` failed because rustc crashed: cargo says
+/// so in its own words, or names the signal that ended rustc.
+fn rustc_crashed(log: &Path) -> bool {
+    let Ok(log) = std::fs::read_to_string(log) else {
+        return false;
+    };
+    log.lines().any(|line| {
+        [
+            "rustc interrupted by SIG",
+            "compiler unexpectedly panicked",
+            "LLVM ERROR",
+        ]
+        .iter()
+        .any(|sign| line.contains(sign))
+            || (line.contains("rustc") && line.contains("(signal: "))
+    })
 }
