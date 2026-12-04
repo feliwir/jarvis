@@ -94,10 +94,36 @@ struct Waiter {
     points: Vec<(u32, u64)>,
 }
 
+/// The pixel formats a blob may be shown in.
+const SCANOUT_FORMATS: [u64; 8] = [
+    proto::FORMAT_BGRA,
+    proto::FORMAT_BGRX,
+    proto::FORMAT_ARGB,
+    proto::FORMAT_XRGB,
+    proto::FORMAT_RGBA,
+    proto::FORMAT_XBGR,
+    proto::FORMAT_ABGR,
+    proto::FORMAT_RGBX,
+];
+
 struct Blob {
     resource: u32,
     /// Where it is mapped in the window, and its capability.
     mapped: Option<(u64, u64, CapId)>,
+    /// The picture it is copied into to be shown
+    /// ([`proto::RENDER_SCANOUT_COPY`]).
+    copy: Option<Copied>,
+}
+
+/// A 2D resource of the host's renderer whose memory is a blob's: what
+/// the host's display shows when it cannot show the blob itself.
+#[derive(Clone, Copy, PartialEq)]
+struct Copied {
+    resource: u32,
+    /// In pixels: the blob's bytes per line over 4.
+    width: u32,
+    height: u32,
+    format: u32,
 }
 
 struct Context {
@@ -541,6 +567,7 @@ impl Device {
         let mut blob = Blob {
             resource,
             mapped: None,
+            copy: None,
         };
         let mapped = self.map_blob(context, &mut blob, pages, flags);
         match mapped {
@@ -618,6 +645,10 @@ impl Device {
         {
             self.unscan();
         }
+        // The copy's memory is the blob's: it goes first.
+        if let Some(copy) = blob.copy {
+            let _ = self.simple(crate::RESOURCE_UNREF, &[copy.resource, 0]);
+        }
         if let Some((start, pages, memory)) = blob.mapped {
             let _ = cap_revoke(memory);
             let _ = cap_delete(memory);
@@ -659,17 +690,7 @@ impl Device {
         (width, height): (u32, u32),
         (stride, format): (u32, u32),
     ) -> Result<(), Error> {
-        const FORMATS: [u64; 8] = [
-            proto::FORMAT_BGRA,
-            proto::FORMAT_BGRX,
-            proto::FORMAT_ARGB,
-            proto::FORMAT_XRGB,
-            proto::FORMAT_RGBA,
-            proto::FORMAT_XBGR,
-            proto::FORMAT_ABGR,
-            proto::FORMAT_RGBX,
-        ];
-        if !FORMATS.contains(&(format as u64))
+        if !SCANOUT_FORMATS.contains(&(format as u64))
             || width == 0
             || height == 0
             || width > proto::MAX_WIDTH
@@ -693,6 +714,122 @@ impl Device {
         self.simple(crate::RESOURCE_FLUSH, &[0, 0, width, height, resource, 0])?;
         self.shown += 1;
         Ok(())
+    }
+
+    /// Shows the context's blob `resource` through a copy: the host's
+    /// renderer takes the blob's memory into a picture of its own, which
+    /// the host's display can show whatever it takes.
+    fn scanout_copy(
+        &mut self,
+        badge: u64,
+        resource: u32,
+        (width, height): (u32, u32),
+        (stride, format): (u32, u32),
+    ) -> Result<(), Error> {
+        if !SCANOUT_FORMATS.contains(&(format as u64))
+            || width == 0
+            || height == 0
+            || width > proto::MAX_WIDTH
+            || height > proto::MAX_HEIGHT
+            || stride < width * 4
+            || stride % 4 != 0
+        {
+            return Err(Error::BadRequest);
+        }
+        let render = self.render_mut()?;
+        let blob = render
+            .contexts
+            .iter_mut()
+            .find(|context| context.badge == badge)
+            .and_then(|context| context.blobs.iter_mut().find(|b| b.resource == resource))
+            .ok_or(Error::BadRequest)?;
+        let Some((_, mapped_pages, memory)) = blob.mapped else {
+            return Err(Error::BadRequest);
+        };
+        let pages = (stride as u64 * height as u64).div_ceil(PAGE);
+        if pages > mapped_pages {
+            return Err(Error::BadRequest);
+        }
+        let wanted = Copied {
+            resource: 0,
+            width: stride / 4,
+            height,
+            format,
+        };
+        let old = blob.copy.take();
+        let reused = old.filter(|copy| {
+            Copied {
+                resource: 0,
+                ..*copy
+            } == wanted
+        });
+        let copy = match reused {
+            Some(copy) => copy,
+            None => {
+                if let Some(old) = old {
+                    if render.scanned == Some((badge, resource)) {
+                        self.unscan();
+                    }
+                    let _ = self.simple(crate::RESOURCE_UNREF, &[old.resource, 0]);
+                }
+                self.copy_resource(wanted, memory, pages)?
+            }
+        };
+        let shown = self.render_mut()?.scanned == Some((badge, resource)) && reused.is_some();
+        // Back on the blob before anything can fail, so it is dropped with it.
+        self.put_copy(badge, resource, copy)?;
+        // The blob's lines into the picture, from the start of its memory.
+        self.simple(
+            crate::TRANSFER_TO_HOST_2D,
+            &[0, 0, width, height, 0, 0, copy.resource, 0],
+        )?;
+        if !shown {
+            self.simple(crate::SET_SCANOUT, &[0, 0, width, height, 0, copy.resource])?;
+            self.render_mut()?.scanned = Some((badge, resource));
+        }
+        self.simple(
+            crate::RESOURCE_FLUSH,
+            &[0, 0, width, height, copy.resource, 0],
+        )?;
+        self.shown += 1;
+        Ok(())
+    }
+
+    /// Makes the 2D resource `copy` (its number aside) on the first
+    /// `pages` pages of `memory`.
+    fn copy_resource(&mut self, copy: Copied, memory: CapId, pages: u64) -> Result<Copied, Error> {
+        let render = self.render_mut()?;
+        let resource = render.next_resource;
+        render.next_resource = resource.checked_add(1).ok_or(Error::NoSpace)?;
+        self.simple(
+            crate::RESOURCE_CREATE_2D,
+            &[resource, copy.format, copy.width, copy.height],
+        )?;
+        if let Err(error) = self.attach(resource, memory, pages) {
+            let _ = self.simple(crate::RESOURCE_UNREF, &[resource, 0]);
+            return Err(error);
+        }
+        Ok(Copied { resource, ..copy })
+    }
+
+    /// Gives the blob `resource` of the context `badge` its copy back.
+    fn put_copy(&mut self, badge: u64, resource: u32, copy: Copied) -> Result<(), Error> {
+        let blob = self
+            .render_mut()?
+            .contexts
+            .iter_mut()
+            .find(|context| context.badge == badge)
+            .and_then(|context| context.blobs.iter_mut().find(|b| b.resource == resource));
+        match blob {
+            Some(blob) => {
+                blob.copy = Some(copy);
+                Ok(())
+            }
+            None => {
+                let _ = self.simple(crate::RESOURCE_UNREF, &[copy.resource, 0]);
+                Err(Error::BadRequest)
+            }
+        }
     }
 
     /// A message on the render capability.
@@ -752,6 +889,10 @@ impl Device {
                     return Err(Error::BadRequest);
                 }
                 self.scanout(badge, a as u32, unpack(b), unpack(c))?;
+                Ok(Answer::status(proto::OK))
+            }
+            proto::RENDER_SCANOUT_COPY if screen => {
+                self.scanout_copy(badge, a as u32, unpack(b), unpack(c))?;
                 Ok(Answer::status(proto::OK))
             }
             proto::RENDER_INFO => {

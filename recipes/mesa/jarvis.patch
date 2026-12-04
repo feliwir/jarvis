@@ -206,7 +206,7 @@ diff --git a/src/virtio/vulkan/vn_renderer.h b/src/virtio/vulkan/vn_renderer.h
 index ea224ea..a36a6a5 100644
 --- a/src/virtio/vulkan/vn_renderer.h
 +++ b/src/virtio/vulkan/vn_renderer.h
-@@ -225,12 +225,37 @@ vn_renderer_create_vtest(struct vn_instance *instance,
+@@ -225,12 +225,38 @@ vn_renderer_create_vtest(struct vn_instance *instance,
                           const VkAllocationCallbacks *alloc,
                           struct vn_renderer **renderer);
  
@@ -230,7 +230,8 @@ index ea224ea..a36a6a5 100644
 +                           uint32_t width,
 +                           uint32_t height,
 +                           uint32_t stride,
-+                           uint32_t format);
++                           uint32_t format,
++                           bool copy);
 +#endif
 +
  static inline VkResult
@@ -250,7 +251,7 @@ new file mode 100644
 index 0000000..65fd419
 --- /dev/null
 +++ b/src/virtio/vulkan/vn_renderer_jarvis.c
-@@ -0,0 +1,747 @@
+@@ -0,0 +1,749 @@
 +/*
 + * Copyright 2026 The Jarvis authors
 + * SPDX-License-Identifier: MIT
@@ -325,6 +326,7 @@ index 0000000..65fd419
 +#define JARVIS_GPU_SYNC_WAIT 149
 +#define JARVIS_GPU_RENDER_SCREEN 150
 +#define JARVIS_GPU_RENDER_SCANOUT 151
++#define JARVIS_GPU_RENDER_SCANOUT_COPY 152
 +#define JARVIS_GPU_SUBMIT_MORE 1
 +#define JARVIS_GPU_SYNC_POINT 16
 +#define JARVIS_GPU_SYNC_POINTS_MAX 256
@@ -980,14 +982,15 @@ index 0000000..65fd419
 +                           uint32_t width,
 +                           uint32_t height,
 +                           uint32_t stride,
-+                           uint32_t format)
++                           uint32_t format,
++                           bool copy)
 +{
 +   struct jarvis_gpu *gpu = (struct jarvis_gpu *)renderer;
 +   if (!gpu->screen)
 +      return VK_ERROR_SURFACE_LOST_KHR;
 +
 +   uint64_t words[4] = {
-+      JARVIS_GPU_RENDER_SCANOUT,
++      copy ? JARVIS_GPU_RENDER_SCANOUT_COPY : JARVIS_GPU_RENDER_SCANOUT,
 +      res_id,
 +      width | (uint64_t)height << 32,
 +      stride | (uint64_t)format << 32,
@@ -1020,7 +1023,7 @@ diff --git a/src/virtio/vulkan/vn_wsi.c b/src/virtio/vulkan/vn_wsi.c
 index 0721e05..b0b8b44 100644
 --- a/src/virtio/vulkan/vn_wsi.c
 +++ b/src/virtio/vulkan/vn_wsi.c
-@@ -128,6 +128,35 @@ vn_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
+@@ -128,6 +128,36 @@ vn_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
        &physical_dev->instance->base.vk, pName);
  }
  
@@ -1048,26 +1051,34 @@ index 0721e05..b0b8b44 100644
 +   struct vn_device_memory *mem = vn_device_memory_from_handle(memory);
 +   if (!mem->base_bo)
 +      return VK_ERROR_SURFACE_LOST_KHR;
-+   return vn_renderer_jarvis_scanout(dev->renderer, mem->base_bo->res_id,
-+                                     width, height, stride, format);
++   return vn_renderer_jarvis_scanout(
++      dev->renderer, mem->base_bo->res_id, width, height, stride, format,
++      dev->physical_device->wsi_device.jarvis.copy);
 +}
 +#endif
 +
  VkResult
  vn_wsi_init(struct vn_physical_device *physical_dev)
  {
-@@ -187,6 +216,10 @@ vn_wsi_init(struct vn_physical_device *physical_dev)
+@@ -187,6 +216,17 @@ vn_wsi_init(struct vn_physical_device *physical_dev)
        return result;
  
     physical_dev->wsi_device.supports_scanout = false;
 +#if DETECT_OS_JARVIS
 +   physical_dev->wsi_device.jarvis.screen = vn_wsi_jarvis_screen;
 +   physical_dev->wsi_device.jarvis.scanout = vn_wsi_jarvis_scanout;
++   /* QEMU shows a blob through the host's EGL without a modifier, as a
++    * linear image; NVIDIA's driver takes those only as external textures,
++    * which QEMU cannot draw: the screen stays black. On NVIDIA the host
++    * copies the frame into a texture of its own instead.
++    */
++   physical_dev->wsi_device.jarvis.copy =
++      physical_dev->base.vk.properties.vendorID == 0x10de;
 +#endif
     physical_dev->wsi_device.supports_modifiers =
        physical_dev->base.vk.supported_extensions.EXT_image_drm_format_modifier;
     physical_dev->base.vk.wsi_device = &physical_dev->wsi_device;
-@@ -1002,7 +1035,10 @@ vn_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
+@@ -1002,7 +1043,10 @@ vn_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
     VK_FROM_HANDLE(vk_queue, queue_vk, _queue);
     struct vn_device *dev = vn_device_from_vk(queue_vk->base.device);
  
@@ -1110,7 +1121,7 @@ diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
 index cfb921d..7be7bfd 100644
 --- a/src/vulkan/wsi/wsi_common.h
 +++ b/src/vulkan/wsi/wsi_common.h
-@@ -162,6 +162,21 @@ struct wsi_device {
+@@ -162,6 +162,25 @@ struct wsi_device {
                               bool opaque_alpha);
     } metal;
  
@@ -1127,6 +1138,10 @@ index cfb921d..7be7bfd 100644
 +      VkResult (*scanout)(VkDevice device, VkDeviceMemory memory,
 +                          uint32_t width, uint32_t height, uint32_t stride,
 +                          uint32_t format);
++      /* the host copies what is shown, from memory the CPU reaches: it
++       * must be host-visible, and is best in system memory
++       */
++      bool copy;
 +   } jarvis;
 +
  
@@ -1137,7 +1152,7 @@ new file mode 100644
 index 0000000..e3940d2
 --- /dev/null
 +++ b/src/vulkan/wsi/wsi_common_jarvis.c
-@@ -0,0 +1,797 @@
+@@ -0,0 +1,813 @@
 +/*
 + * Copyright 2026 The Jarvis authors
 + * SPDX-License-Identifier: MIT
@@ -1676,6 +1691,22 @@ index 0000000..e3940d2
 +   return &chain->images[index].base;
 +}
 +
++/* The memory of the linear buffer shown. The host's display takes it
++ * as it is, in the GPU's own memory; or, where the host copies it
++ * (wsi_device::jarvis.copy), the host's CPU reads it: then it is in
++ * system memory, where reading is fast.
++ */
++static uint32_t
++wsi_jarvis_select_buffer_memory_type(const struct wsi_device *wsi,
++                                     uint32_t type_bits)
++{
++   if (!wsi->jarvis.copy)
++      return wsi_select_device_memory_type(wsi, type_bits);
++   return wsi_select_memory_type(wsi, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
++                                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
++                                 type_bits);
++}
++
 +/* The image's memory: optimal for drawing, and a linear buffer to show,
 + * whose memory the host can share.
 + */
@@ -1852,12 +1883,12 @@ index 0000000..e3940d2
 +      vk_free(pAllocator, chain);
 +      return VK_ERROR_INITIALIZATION_FAILED;
 +   }
-+   /* The buffer in the device's memory, shared with the host: not the
-+    * CPU's, as an image read by the CPU would be.
++   /* The buffer shared with the host (see
++    * wsi_jarvis_select_buffer_memory_type).
 +    */
 +   chain->base.image_info.create_mem = wsi_jarvis_create_mem;
 +   chain->base.image_info.select_blit_dst_memory_type =
-+      wsi_select_device_memory_type;
++      wsi_jarvis_select_buffer_memory_type;
 +
 +   mtx_init(&chain->mutex, mtx_plain);
 +   cnd_init(&chain->released);

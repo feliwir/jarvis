@@ -95,6 +95,12 @@ pub const RENDER_SCREEN: u64 = 150;
 /// has shown it. It stays until another is shown, a frame is made, or the
 /// blob or the context is gone; the frame comes back then.
 pub const RENDER_SCANOUT: u64 = 151;
+/// As [`RENDER_SCANOUT`], for a blob the host's display cannot show
+/// as it is (NVIDIA's driver takes no linear buffers): the blob must be
+/// mappable ([`BLOB_MAPPABLE`]), `bytes per line` a multiple of 4. The
+/// driver copies it into a picture of the host's own each time, so it is
+/// meant for blobs in the host's main memory.
+pub const RENDER_SCANOUT_COPY: u64 = 152;
 
 /// Pixel formats of [`RENDER_SCANOUT`], as the device numbers them: the
 /// byte order in memory, `X` unused.
