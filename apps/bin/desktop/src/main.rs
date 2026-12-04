@@ -776,6 +776,16 @@ fn render_workers() -> u16 {
     if workers < 2 { 0 } else { workers }
 }
 
+/// Whether accepting failed for this connection only (its client left,
+/// or a signal came), not for the listening socket.
+fn passing(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{ConnectionAborted, ConnectionReset, Interrupted};
+    matches!(
+        error.kind(),
+        ConnectionAborted | ConnectionReset | Interrupted
+    )
+}
+
 fn main() {
     let screen = match Screen::open() {
         Ok(screen) => screen,
@@ -796,8 +806,9 @@ fn main() {
         }
     };
     let socket_name = std::env::var("DESKTOP_SOCKET").unwrap_or_else(|_| "wayland-0".into());
-    let listener = match ListeningSocket::bind(&socket_name) {
-        Ok(listener) => listener,
+    // `None` once accepting fails for good: the socket server is gone.
+    let mut listener = match ListeningSocket::bind(&socket_name) {
+        Ok(listener) => Some(listener),
         Err(error) => {
             eprintln!("desktop: cannot listen on {runtime}/{socket_name}: {error}");
             std::process::exit(1);
@@ -905,10 +916,17 @@ fn main() {
             let backend_fd = display.backend().poll_fd().as_raw_fd();
             // SAFETY: the display outlives this borrow.
             let backend = unsafe { std::os::fd::BorrowedFd::borrow_raw(backend_fd) };
-            let mut fds = vec![
-                rustix::event::PollFd::new(&listener, rustix::event::PollFlags::IN),
-                rustix::event::PollFd::new(&backend, rustix::event::PollFlags::IN),
-            ];
+            let mut fds = vec![rustix::event::PollFd::new(
+                &backend,
+                rustix::event::PollFlags::IN,
+            )];
+            if let Some(listener) = &listener {
+                fds.push(rustix::event::PollFd::new(
+                    listener,
+                    rustix::event::PollFlags::IN,
+                ));
+            }
+            let first_input = fds.len();
             let input_fds = desktop.input.fds();
             for fd in &input_fds {
                 fds.push(rustix::event::PollFd::new(fd, rustix::event::PollFlags::IN));
@@ -920,7 +938,7 @@ fn main() {
             }
             let timeout = rustix::event::Timespec::try_from(wait).ok();
             let _ = rustix::event::poll(&mut fds, timeout.as_ref());
-            if fds[2..2 + input_count]
+            if fds[first_input..first_input + input_count]
                 .iter()
                 .any(|fd| !fd.revents().is_empty())
             {
@@ -928,7 +946,19 @@ fn main() {
             }
         }
         let turn = Instant::now();
-        while let Ok(Some(stream)) = listener.accept() {
+        while let Some(socket) = &listener {
+            let stream = match socket.accept() {
+                Ok(Some(stream)) => stream,
+                Ok(None) => break,
+                // A connection whose client already left: the next one.
+                Err(error) if passing(&error) => continue,
+                Err(error) => {
+                    // Waiting on it again would wake at once, for ever.
+                    eprintln!("desktop: no more clients can connect: {error}");
+                    listener = None;
+                    break;
+                }
+            };
             let inserted = display
                 .handle()
                 .insert_client(stream, Arc::new(clients::ClientState));

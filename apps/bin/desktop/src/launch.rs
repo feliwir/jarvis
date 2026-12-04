@@ -59,10 +59,19 @@ impl Launcher {
 
     /// Takes new connections and answers the requests that are complete.
     pub fn serve(&mut self) {
-        if let Some(listener) = &self.listener {
-            while let Ok((stream, _)) = listener.accept() {
-                let _ = stream.set_nonblocking(true);
-                self.pending.push((stream, Vec::new()));
+        while let Some(listener) = &self.listener {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(true);
+                    self.pending.push((stream, Vec::new()));
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) if crate::passing(&error) => {}
+                Err(error) => {
+                    // Waiting on it again would wake at once, for ever.
+                    eprintln!("desktop: no more requests to open programs: {error}");
+                    self.listener = None;
+                }
             }
         }
         let mut index = 0;
