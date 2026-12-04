@@ -497,6 +497,9 @@ impl Server {
 
     /// Gives the accepting side of `connection` a socket.
     fn hand_out(&mut self, connection: u64) -> Outcome {
+        if !self.connections.contains_key(&connection) {
+            return Err(Error::ConnectionReset);
+        }
         let (badge, answer) = self.new_socket(State::Connected {
             connection,
             side: 1,
@@ -692,7 +695,9 @@ impl Server {
         // What it would have read goes; what it wrote stays for the peer.
         entry.directions[side].release();
         entry.directions[1 - side].closed = true;
-        if entry.sockets[1 - side].is_none() {
+        // A connection still in a listener's backlog stays: it is accepted
+        // later, and its accepting side then reads the end.
+        if entry.sockets[1 - side].is_none() && !self.is_pending(connection) {
             let mut entry = self.connections.remove(&connection).expect("seen");
             for direction in &mut entry.directions {
                 direction.release();

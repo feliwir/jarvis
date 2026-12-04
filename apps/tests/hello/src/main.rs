@@ -550,6 +550,20 @@ fn main() {
             );
         }
         let _ = std::fs::remove_file(SOCKET_NAME);
+        // A client gone before its connection is accepted (a program that
+        // crashed right after connecting): the accept still gets it, and
+        // reads the end.
+        if let Ok(listener) = UnixListener::bind(SOCKET_NAME) {
+            drop(UnixStream::connect(SOCKET_NAME));
+            let ended = listener.accept().is_ok_and(|(mut stream, _)| {
+                let mut rest = Vec::new();
+                stream.read_to_end(&mut rest).is_ok_and(|n| n == 0)
+            });
+            check(ended, "unix: a connection whose client left is accepted, and ends");
+            let again = UnixStream::connect(SOCKET_NAME).is_ok() && listener.accept().is_ok();
+            check(again, "unix: connections work after a client left early");
+        }
+        let _ = std::fs::remove_file(SOCKET_NAME);
         let pair = UnixStream::pair();
         let paired = pair.is_ok_and(|(mut a, mut b)| {
             let mut got = [0u8; 4];
