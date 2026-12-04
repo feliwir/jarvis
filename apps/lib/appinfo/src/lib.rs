@@ -43,7 +43,13 @@
 //! description = "The weather now and for the coming days at a place"
 //! args = ["--report", "--place={place}"]
 //! parameters = { place = "The town or city" }
+//! show = "place"
 //! ```
+//!
+//! A tool can name one of the program's actions to `show`: the assistant's
+//! chat then shows the program itself, opened with that action and the
+//! same values, inside the answer (see `ui::host`). The action takes
+//! every parameter the tool does.
 //!
 //! No list is kept anywhere: a program is found because its description
 //! is installed. [`installed`] reads them all, [`pick`] finds the one
@@ -101,6 +107,10 @@ pub struct Action {
     /// The parameters that may be left out.
     #[serde(default)]
     pub optional: Vec<String>,
+    /// For a tool: the action whose window the chat shows with the
+    /// answer, given the same values.
+    #[serde(default)]
+    pub show: Option<String>,
 }
 
 /// Whether `name` may name an action or a parameter: lower-case letters,
@@ -238,12 +248,29 @@ impl App {
             action
                 .check()
                 .map_err(|why| format!("action {name}: {why}"))?;
+            if action.show.is_some() {
+                return Err(format!("action {name}: only tools show an action"));
+            }
         }
         for (name, tool) in &app.tools {
             if !is_name(name) {
                 return Err(format!("{name:?} is not a tool name"));
             }
             tool.check().map_err(|why| format!("tool {name}: {why}"))?;
+            if let Some(shown) = &tool.show {
+                let Some(action) = app.actions.get(shown) else {
+                    return Err(format!("tool {name} shows {shown}, which is not an action"));
+                };
+                if let Some(missing) = tool
+                    .parameters
+                    .keys()
+                    .find(|p| !action.parameters.contains_key(*p))
+                {
+                    return Err(format!(
+                        "tool {name} shows {shown}, which does not take {missing}"
+                    ));
+                }
+            }
         }
         app.id = id.to_string();
         Ok(app)
@@ -699,6 +726,23 @@ parameters = { place = "The town" }
         );
         assert!(app.tool_arguments("forecast", &BTreeMap::new()).is_err());
         assert!(app.tool_arguments("radar", &values).is_err());
+        let shows = |show: &str| {
+            App::parse(
+                "weather",
+                &format!(
+                    "name = \"W\"\nexec = \"w\"\nwindow = true\n\
+                     [actions.place]\ndescription = \"P\"\nargs = [\"{{place}}\"]\n\
+                     parameters = {{ place = \"P\" }}\n\
+                     [tools.forecast]\ndescription = \"F\"\nargs = [\"{{place}}\"]\n\
+                     parameters = {{ place = \"P\" }}\nshow = \"{show}\"\n"
+                ),
+            )
+        };
+        assert_eq!(
+            shows("place").unwrap().tools["forecast"].show.as_deref(),
+            Some("place")
+        );
+        assert!(shows("radar").is_err());
         assert!(
             App::parse(
                 "x",

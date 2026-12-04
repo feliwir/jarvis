@@ -194,7 +194,11 @@ impl Weather {
             return;
         };
         self.settings.place = Some(place);
-        self.settings.save(self.store.as_ref());
+        // Shown in the assistant's chat, it shows what was asked about;
+        // the place kept for the window stays.
+        if !ui::embedded() {
+            self.settings.save(self.store.as_ref());
+        }
         self.search = Search::default();
         self.choosing = false;
         self.forecast = None;
@@ -281,6 +285,10 @@ impl App for Weather {
         (560, 720)
     }
 
+    fn embedded_size(&self) -> (u32, u32) {
+        (440, 250)
+    }
+
     fn update(&mut self, message: Message) {
         match message {
             Message::Type(text) => self.search.typed = text,
@@ -324,6 +332,11 @@ impl App for Weather {
     }
 
     fn view(&self) -> Element<Message> {
+        // Shown in the chat, the place it was given is looked up first;
+        // if that finds nothing, the places to choose from.
+        if ui::embedded() && (!self.choosing || self.search.first) {
+            return self.compact();
+        }
         let body = if self.choosing {
             self.chooser()
         } else {
@@ -341,6 +354,93 @@ impl App for Weather {
 }
 
 impl Weather {
+    /// Shown inside the assistant's chat: the weather now and over the
+    /// next hours, small.
+    fn compact(&self) -> Element<Message> {
+        if self.choosing {
+            return text_styled(
+                format!("Looking up {}…", self.search.typed.trim()),
+                TextStyle::sans(BODY),
+                TEXT_MUTED,
+            )
+            .padding(SPACE_4);
+        }
+        let Some(place) = &self.settings.place else {
+            return spacer();
+        };
+        let Some(forecast) = &self.forecast else {
+            let text = match &self.problem {
+                Some(problem) if !self.loading => format!("No weather to show: {problem}"),
+                _ => format!("Getting the weather for {}…", place.name),
+            };
+            return text_styled(text, TextStyle::sans(BODY), TEXT_MUTED).padding(SPACE_4);
+        };
+        let now = &forecast.current;
+        let (_, sky_text) = sky::describe(now.code);
+        let whereabouts = place.whereabouts();
+        let current = row(
+            SPACE_3,
+            vec![
+                sky::icon(now.code, now.day, 64.0),
+                column(
+                    0.0,
+                    vec![
+                        text_line(
+                            if whereabouts.is_empty() {
+                                place.name.clone()
+                            } else {
+                                format!("{} · {whereabouts}", place.name)
+                            },
+                            TextStyle::sans(LABEL),
+                            TEXT_MUTED,
+                        ),
+                        text_line(
+                            self.degrees(now.temperature),
+                            TextStyle::sans(DISPLAY).semibold(),
+                            TEXT,
+                        ),
+                        text_line(
+                            format!(
+                                "{sky_text} · Feels like {} · Wind {}",
+                                self.degrees(now.feels_like),
+                                self.wind(now.wind_speed)
+                            ),
+                            TextStyle::sans(BODY),
+                            TEXT,
+                        ),
+                    ],
+                )
+                .el(),
+            ],
+        )
+        .cross(Cross::Center)
+        .el();
+        let slots = forecast
+            .hours
+            .iter()
+            .take(12)
+            .enumerate()
+            .map(|(i, hour)| strip::Slot {
+                label: if i == 0 {
+                    "Now".into()
+                } else {
+                    clock(&hour.time).get(..2).unwrap_or("").to_string()
+                },
+                temperature: self.temperature(hour.temperature),
+                code: hour.code,
+                day: hour.day,
+                chance: hour.precipitation_chance,
+            })
+            .collect();
+        let (_, height) = self.embedded_size();
+        column(SPACE_3, vec![current, strip::strip(slots)])
+            .el()
+            .padding(SPACE_3)
+            .height(height as f64)
+            .background(SURFACE)
+            .el()
+    }
+
     /// Asking where: a field, and the places found.
     fn chooser(&self) -> Element<Message> {
         let search = &self.search;
@@ -809,6 +909,31 @@ mod tests {
         assert!(count(&pixels, BLUE[5]) > 300);
         app.settings.fahrenheit = true;
         draw(&app, "fahrenheit");
+
+        // Small, as the assistant's chat shows it.
+        app.settings.fahrenheit = false;
+        ui::set_embedded(true);
+        let (width, height) = app.embedded_size();
+        let pixels = render(
+            &app,
+            Size::new(width as f64, height as f64),
+            &mut Fonts::new(),
+            &mut State::default(),
+        );
+        ui::set_embedded(false);
+        if let Ok(dir) = std::env::var("UI_PNG_DIR") {
+            let file = std::fs::File::create(format!("{dir}/weather-compact.png")).unwrap();
+            let mut encoder = png::Encoder::new(file, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&pixels)
+                .unwrap();
+        }
+        // The icon's sun and the hours' curve, in the small view too.
+        assert!(count(&pixels, AMBER[4]) > 100);
         // A failed update over an older forecast.
         app.problem = Some(Problem::Status(502));
         draw(&app, "stale");

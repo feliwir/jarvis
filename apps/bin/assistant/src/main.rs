@@ -8,8 +8,19 @@
 //! The call waits until the answer is complete, so it runs in a thread of
 //! its own and hands what arrives to the window through a channel, which
 //! the window looks at on every tick.
+//!
+//! When the assistant calls a program's tool that names an action to
+//! show (`show` in the program's description, see `appinfo`), the answer
+//! shows the program itself, live, opened with that action and the same
+//! values: the window hosts it (`ui::host`). "Open in …" moves it to the
+//! desktop as an ordinary window, as it is; a program that cannot move
+//! is opened anew there instead.
 
+use std::collections::BTreeMap;
+use std::os::fd::RawFd;
 use std::sync::mpsc;
+
+use ui::host::{GuestId, GuestInput, Host, Status};
 
 use gfx::TextStyle;
 use gfx::palette::*;
@@ -22,6 +33,8 @@ enum Turn {
         tools: Vec<String>,
         text: String,
         done: bool,
+        /// Programs shown with it.
+        cards: Vec<Card>,
     },
     Problem(String),
 }
@@ -35,17 +48,134 @@ enum Arrived {
     Failed(String),
 }
 
+/// A program shown in an answer.
+struct Card {
+    guest: GuestId,
+    /// Its description's id and name, and how it was opened: to open it
+    /// on the desktop anew if it cannot move there.
+    app: String,
+    name: String,
+    action: String,
+    values: BTreeMap<String, String>,
+}
+
 #[derive(Clone, Debug)]
 enum Message {
     Edit(String),
     Send,
     New,
+    /// The user did something on a shown program.
+    Guest(GuestId, GuestInput),
+    /// Open a shown program on the desktop.
+    Open(GuestId),
 }
+
+/// Most programs running in the chat at once; older ones are closed and
+/// keep their last picture.
+const LIVE_MOST: usize = 4;
 
 struct Assistant {
     draft: String,
     turns: Vec<Turn>,
     arriving: Option<mpsc::Receiver<Arrived>>,
+    /// Where shown programs run; none if it could not start.
+    host: Option<Host>,
+    /// Its files, for `wake_fds`, as of the last change.
+    host_fds: Vec<RawFd>,
+    /// The installed programs, for the tools that show one.
+    apps: Vec<appinfo::App>,
+}
+
+impl Assistant {
+    /// Every card, oldest first.
+    fn cards(&self) -> impl Iterator<Item = &Card> {
+        self.turns.iter().flat_map(|turn| match turn {
+            Turn::Answer { cards, .. } => cards.as_slice(),
+            _ => &[],
+        })
+    }
+
+    /// The program a tool call (`name {arguments}`) shows, started.
+    fn show(&mut self, line: &str) -> Option<Card> {
+        let (name, arguments) = line.trim().split_once(' ').unwrap_or((line.trim(), "{}"));
+        let (app, tool) = self.apps.iter().find_map(|app| {
+            app.tools.iter().find_map(|(tool_name, tool)| {
+                let called = format!("{}_{tool_name}", app.id).replace(['-', '.'], "_");
+                (called == name).then_some((app, tool))
+            })
+        })?;
+        let action = tool.show.clone()?;
+        let arguments: serde_json::Value = serde_json::from_str(arguments).ok()?;
+        let values: BTreeMap<String, String> = arguments
+            .as_object()?
+            .iter()
+            .filter_map(|(key, value)| match value {
+                serde_json::Value::String(text) => Some((key.clone(), text.trim().to_string())),
+                serde_json::Value::Null => None,
+                other => Some((key.clone(), other.to_string())),
+            })
+            .collect();
+        let args = app.arguments(&action, &values).ok()?;
+        let program = app.program(&std::env::var("PATH").unwrap_or_else(|_| "/bin".into()))?;
+        let mut command = std::process::Command::new(program);
+        command.args(args);
+        let (app_id, app_name) = (app.id.clone(), app.name.clone());
+        let host = self.host.as_mut()?;
+        let guest = match host.start(command) {
+            Ok(guest) => guest,
+            Err(why) => {
+                eprintln!("assistant: {why}");
+                return None;
+            }
+        };
+        self.host_fds = host.fds();
+        Some(Card {
+            guest,
+            app: app_id,
+            name: app_name,
+            action,
+            values,
+        })
+    }
+
+    /// Closes the oldest programs beyond [`LIVE_MOST`].
+    fn close_old(&mut self) {
+        let Some(host) = &self.host else { return };
+        let live: Vec<GuestId> = self
+            .cards()
+            .map(|card| card.guest)
+            .filter(|&guest| matches!(host.status(guest), Status::Starting | Status::Shown))
+            .collect();
+        let extra = live.len().saturating_sub(LIVE_MOST);
+        let host = self.host.as_mut().unwrap();
+        for &guest in &live[..extra] {
+            host.close(guest);
+        }
+    }
+
+    /// Opens a shown program on the desktop: moves it there, or opens it
+    /// anew if it cannot move.
+    fn open(&mut self, guest: GuestId) {
+        let Some(card) = self.cards().find(|card| card.guest == guest) else {
+            return;
+        };
+        let request = appinfo::desktop::Request {
+            id: card.app.clone(),
+            action: Some(card.action.clone()),
+            values: card.values.clone(),
+        };
+        let name = card.name.clone();
+        let Some(host) = self.host.as_mut() else {
+            return;
+        };
+        let desktop = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".into());
+        if host.status(guest) == Status::Shown && host.move_out(guest, &desktop) {
+            return;
+        }
+        if let Err(why) = appinfo::desktop::send(&request) {
+            eprintln!("assistant: could not open {name}: {why}");
+        }
+    }
 }
 
 impl App for Assistant {
@@ -69,6 +199,7 @@ impl App for Assistant {
                     tools: Vec::new(),
                     text: String::new(),
                     done: false,
+                    cards: Vec::new(),
                 });
                 let (sender, receiver) = mpsc::channel();
                 std::thread::spawn(move || ask(&question, &sender));
@@ -77,22 +208,42 @@ impl App for Assistant {
             Message::New => {
                 if self.arriving.is_none() {
                     forget();
+                    let shown: Vec<GuestId> = self.cards().map(|card| card.guest).collect();
+                    if let Some(host) = self.host.as_mut() {
+                        for guest in shown {
+                            host.close(guest);
+                        }
+                    }
                     self.turns.clear();
                 }
             }
+            Message::Guest(guest, input) => {
+                if let Some(host) = self.host.as_mut() {
+                    host.input(guest, input);
+                }
+            }
+            Message::Open(guest) => self.open(guest),
         }
     }
 
     fn tick(&mut self) -> bool {
-        let Some(receiver) = &self.arriving else {
-            return false;
-        };
         let mut changed = false;
+        if let Some(host) = self.host.as_mut() {
+            changed |= host.poll();
+            self.host_fds = host.fds();
+        }
+        let Some(receiver) = &self.arriving else {
+            return changed;
+        };
+        let mut shown = Vec::new();
         while let Ok(arrived) = receiver.try_recv() {
             changed = true;
             let last = self.turns.last_mut();
             match (arrived, last) {
-                (Arrived::Tool(line), Some(Turn::Answer { tools, .. })) => tools.push(line),
+                (Arrived::Tool(line), Some(Turn::Answer { tools, .. })) => {
+                    shown.push(line.clone());
+                    tools.push(line);
+                }
                 (Arrived::Text(more), Some(Turn::Answer { text, .. })) => text.push_str(&more),
                 (Arrived::Done, Some(Turn::Answer { done, .. })) => {
                     *done = true;
@@ -111,11 +262,31 @@ impl App for Assistant {
                 _ => {}
             }
         }
+        for line in shown {
+            if let Some(card) = self.show(&line)
+                && let Some(Turn::Answer { cards, .. }) = self
+                    .turns
+                    .iter_mut()
+                    .rev()
+                    .find(|turn| matches!(turn, Turn::Answer { .. }))
+            {
+                cards.push(card);
+            }
+        }
+        self.close_old();
         changed
     }
 
+    fn wake_fds(&self) -> Vec<RawFd> {
+        self.host_fds.clone()
+    }
+
     fn view(&self) -> Element<Message> {
-        let mut items: Vec<Element<Message>> = self.turns.iter().map(turn).collect();
+        let mut items: Vec<Element<Message>> = self
+            .turns
+            .iter()
+            .map(|t| turn(t, self.host.as_ref()))
+            .collect();
         if items.is_empty() {
             items.push(
                 column(
@@ -172,7 +343,7 @@ impl App for Assistant {
 }
 
 /// One turn, as a bubble.
-fn turn(turn: &Turn) -> Element<Message> {
+fn turn(turn: &Turn, host: Option<&Host>) -> Element<Message> {
     match turn {
         Turn::Question(text) => label(text.clone())
             .padding_xy(SPACE_3, SPACE_2)
@@ -180,7 +351,12 @@ fn turn(turn: &Turn) -> Element<Message> {
             .radius(RADIUS_PANEL)
             .el()
             .align(1.0, 0.0),
-        Turn::Answer { tools, text, done } => {
+        Turn::Answer {
+            tools,
+            text,
+            done,
+            cards,
+        } => {
             let mut parts: Vec<Element<Message>> = tools
                 .iter()
                 .map(|tool| text_styled(format!("· {tool}"), TextStyle::mono(LABEL), TEXT_MUTED))
@@ -191,6 +367,9 @@ fn turn(turn: &Turn) -> Element<Message> {
                 text.trim().to_string()
             };
             parts.push(label(shown));
+            if let Some(host) = host {
+                parts.extend(cards.iter().map(|c| card(c, host)));
+            }
             column(SPACE_1, parts)
                 .el()
                 .padding_xy(SPACE_3, SPACE_2)
@@ -202,6 +381,59 @@ fn turn(turn: &Turn) -> Element<Message> {
         }
         Turn::Problem(text) => text_styled(text.clone(), TextStyle::sans(BODY), RED[4]),
     }
+}
+
+/// A program shown in an answer: its name, a way to open it on the
+/// desktop, and the program itself.
+fn card(card: &Card, host: &Host) -> Element<Message> {
+    let status = host.status(card.guest);
+    let header = match status {
+        Status::Moving | Status::Moved => row(
+            SPACE_2,
+            vec![text_styled(
+                format!("Opened in {}", card.name),
+                TextStyle::sans(LABEL),
+                TEXT_MUTED,
+            )],
+        ),
+        _ => row(
+            SPACE_2,
+            vec![
+                text_styled(card.name.clone(), TextStyle::sans(LABEL).semibold(), TEXT),
+                spacer(),
+                button(
+                    format!("Open in {}", card.name),
+                    Some(Message::Open(card.guest)),
+                )
+                .kind(ButtonKind::Subtle)
+                .el(),
+            ],
+        ),
+    };
+    let guest = card.guest;
+    // The header spans the program's picture, not the answer.
+    let width = host
+        .image(guest)
+        .map_or(ui::wayland::EMBEDDED_SIZE.0 as f64, |image| image.size().width)
+        + 2.0;
+    let picture = ui::host::embed(
+        host.image(guest),
+        Size::new(
+            ui::wayland::EMBEDDED_SIZE.0 as f64,
+            ui::wayland::EMBEDDED_SIZE.1 as f64,
+        ),
+        move |input| Message::Guest(guest, input),
+    );
+    // Framed, so it reads as the program, apart from the answer.
+    let picture = picture
+        .padding(1.0)
+        .background(SURFACE)
+        .border(BORDER)
+        .el();
+    column(SPACE_1, vec![header.el(), picture])
+        .el()
+        .width(width)
+        .padding_xy(0.0, SPACE_2)
 }
 
 /// Asks the daemon `question` and reports what arrives.
@@ -286,7 +518,13 @@ fn ask(question: &str, report: &mpsc::Sender<Arrived>) {
 /// like a real one, so the window can be tried out.
 #[cfg(not(target_os = "redox"))]
 fn ask(question: &str, report: &mpsc::Sender<Arrived>) {
-    let _ = report.send(Arrived::Tool("list_programs {}".into()));
+    let _ = report.send(Arrived::Tool(
+        if question.to_lowercase().contains("weather") {
+            "weather_forecast {\"place\":\"Wiesloch\"}".into()
+        } else {
+            "list_programs {}".into()
+        },
+    ));
     for word in
         format!("This is not Jarvis, so nobody can answer “{question}”.").split_inclusive(' ')
     {
@@ -314,11 +552,28 @@ fn forget() {
 }
 
 fn main() {
+    let mut host = match Host::new() {
+        Ok(host) => Some(host),
+        Err(why) => {
+            eprintln!("assistant: programs cannot be shown in the chat: {why}");
+            None
+        }
+    };
+    let host_fds = host.as_mut().map(Host::fds).unwrap_or_default();
     let app = Assistant {
         draft: String::new(),
         turns: Vec::new(),
         arriving: None,
+        host,
+        host_fds,
+        apps: appinfo::installed(),
     };
+    let mut app = app;
+    // ASSISTANT_ASK: a question asked at once, for checks and screenshots.
+    if let Ok(question) = std::env::var("ASSISTANT_ASK") {
+        app.update(Message::Edit(question));
+        app.update(Message::Send);
+    }
     if let Err(error) = ui::wayland::run(app) {
         eprintln!("assistant: {error:?}");
         std::process::exit(1);

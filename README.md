@@ -129,7 +129,12 @@ shell prompt. There is no AI code yet.
   keyword and description as you type. A program can also declare tools
   in its `[app.tools.*]`, which `skill-programs` offers the assistant as
   tools of their own: `weather_forecast` runs `weather --report` for a
-  place and answers with what it prints. The daemon itself offers a summary of the audit stream it
+  place and answers with what it prints. A tool that names an action to
+  `show` brings the program itself into the assistant's window: the
+  answer shows Weather live, in a compact view, on a Wayland server of
+  the window's own (`ui::host`); "Open in Weather" moves that same
+  program onto the desktop as an ordinary window (the toolkit reconnects
+  to the desktop when told to, through `jarvis_embedding_v1`). The daemon itself offers a summary of the audit stream it
   follows. Conversations stay in memory; nothing is stored, and nothing
   leaves the machine.
 - **Graphics are optional.** The display server is an ordinary userspace
@@ -176,7 +181,7 @@ programs on top.
 | `crates/tests/demo` | Test program init starts in many roles |
 | `ports/relibc` | The Jarvis port of relibc: a patch and the platform layer |
 | **`apps/`** | **Unix programs in Rust, built with `std` against relibc (a workspace of their own)** |
-| `apps/lib` | Libraries for programs, one per folder: `gfx`, drawing on the GPU (vello on wgpu) or the CPU (vello_cpu), with parley and bundled fonts; `ui`, the toolkit (declarative views, Wayland client); `appinfo`, the programs' descriptions (from their recipes' `[app]`); `tensor`, the inference library (GGUF weights, a CPU backend whose SIMD kernels are chosen at run time); `models`, language models built on it (Llama, Qwen2, Qwen3); `llm`, the model library with conversations, on `models`; `native`, native calls for `std` programs |
+| `apps/lib` | Libraries for programs, one per folder: `gfx`, drawing on the GPU (vello on wgpu) or the CPU (vello_cpu), with parley and bundled fonts; `ui`, the toolkit (declarative views, Wayland client; `ui::host` shows other programs live inside a window and moves them to the desktop as they are); `appinfo`, the programs' descriptions (from their recipes' `[app]`); `tensor`, the inference library (GGUF weights, a CPU backend whose SIMD kernels are chosen at run time); `models`, language models built on it (Llama, Qwen2, Qwen3); `llm`, the model library with conversations, on `models`; `native`, native calls for `std` programs |
 | `apps/bin` | Programs, one per folder: `jarvisd`, the AI daemon; `jarvis`, its frontend; `skills`, the skill services; `infer`, one-off inference; `jsh`, the shell; `accounts` (`login`, `passwd`, `useradd`, `userdel`, `su`, `id`); `desktop`, the Wayland compositor and shell; `assistant`, the assistant in a window; `terminal`, a terminal emulator (alacritty_terminal); `calculator`, `clock`, `files`; `processes`, a process manager (the running programs, ending one); `weather`, the weather from Open-Meteo; `archives`, an archive manager (zip, 7z and tar with gzip, bzip2, xz or zstd: browse, extract, pack); `hello`, a test of `std`; `bench`, benchmarks; and the check programs the boot runs (`*-check`, `dynamic-rust`, `vulkan-rust`) |
 | `fuzz` | Fuzz targets: the capability store (`kcore`) and the ELF parser (`abi`) |
 | `recipes/` | One directory per package, with its `recipe.toml`: Jarvis's own programs and servers (pointing at their sources), programs and libraries from elsewhere (curl, rustls-ffi, zlib, coreutils, CA certificates), and the meta packages `base` and `desktop-session` |
@@ -612,7 +617,7 @@ editing itself is tested on the host.
 | 7 | AI daemon with a text frontend: local model, conversations, skills as services with tool calls, Unix users and login (done so far); next: approvals for skills that act, long-term memory |
 | 7b | Networking: virtio network, TCP/IP with DHCP, TCP and UDP sockets, TLS with rustls (done so far); next: remote model providers, a WebAssembly runtime with WASI |
 | 8 | Just-in-time apps: generate, review, approve, launch |
-| 9 | Graphics: framebuffer, input, Unix sockets and memory files, a Wayland compositor (toplevel windows and subsurfaces), a UI toolkit, the assistant in a window, a terminal on pseudo-terminals, the screen through virtio-gpu (2D), Vulkan on the host's GPU through virtio-gpu (the Khronos loader and Mesa's Venus driver), drawing on the GPU (vello on wgpu) and the desktop shown from it (done so far); next: a login screen, PS/2, client windows on the GPU |
+| 9 | Graphics: framebuffer, input, Unix sockets and memory files, a Wayland compositor (toplevel windows and subsurfaces), a UI toolkit (with programs shown live inside other windows), the assistant in a window, a terminal on pseudo-terminals, the screen through virtio-gpu (2D), Vulkan on the host's GPU through virtio-gpu (the Khronos loader and Mesa's Venus driver), drawing on the GPU (vello on wgpu) and the desktop shown from it (done so far); next: a login screen, PS/2, client windows on the GPU |
 | 10 | aarch64 and riscv64, real hardware |
 
 Virtio block is in milestone 6, next to virtio networking, since both need

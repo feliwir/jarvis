@@ -33,3 +33,5 @@ parameters = { place = "The town or city, like Berlin or Paris, Texas" }
 description = "The weather at a place: now, the next 24 hours and the coming week (temperature, sky, rain or snow, wind), from Open-Meteo over the network. Use it for any question about the weather or temperature somewhere."
 args = ["--report", "--place={place}"]
 parameters = { place = "The town or city, like Berlin, Wiesloch or Paris, Texas" }
+# The chat shows the program itself with the answer, opened this way.
+show = "place"
