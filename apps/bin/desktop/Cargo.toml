@@ -20,3 +20,8 @@ jarvis-native = { path = "../../lib/native" }
 # passes `--cfg vulkan`, and this gives wgpu-hal the backend to go with
 # it.
 wgpu-hal = { version = "30", default-features = false, features = ["vulkan"] }
+
+[dev-dependencies]
+# The tests' own Wayland client.
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }

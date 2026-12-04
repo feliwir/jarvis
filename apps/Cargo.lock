@@ -799,6 +799,7 @@ dependencies = [
  "jarvis-native",
  "rustix",
  "ui",
+ "wayland-client",
  "wayland-protocols",
  "wayland-server",
  "wgpu-hal",

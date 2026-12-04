@@ -1,9 +1,10 @@
 //! The Wayland protocol, server side: the globals the desktop offers and
 //! what it does with each request.
 //!
-//! Offered: `wl_compositor`, `wl_shm` (ARGB8888 and XRGB8888), `wl_seat`
-//! (pointer and keyboard), `wl_output` and `xdg_wm_base` (toplevel
-//! windows; popups are refused for now). A surface's contents are copied
+//! Offered: `wl_compositor`, `wl_subcompositor` (see `subsurfaces`),
+//! `wl_shm` (ARGB8888 and XRGB8888), `wl_seat` (pointer and keyboard),
+//! `wl_output` and `xdg_wm_base` (toplevel windows; popups are refused
+//! for now). A surface's contents are copied
 //! out of its buffer at commit and the buffer released at once, so
 //! clients may reuse it straight away.
 
@@ -35,6 +36,11 @@ impl ClientData for ClientState {
 
 pub fn create_globals(handle: &DisplayHandle, screen: &Screen) {
     handle.create_global::<Desktop, wl_compositor::WlCompositor, ()>(5, ());
+    handle
+        .create_global::<Desktop, wayland_server::protocol::wl_subcompositor::WlSubcompositor, ()>(
+            1,
+            (),
+        );
     handle.create_global::<Desktop, wl_shm::WlShm, ()>(1, ());
     handle.create_global::<Desktop, wl_seat::WlSeat, ()>(7, ());
     handle.create_global::<Desktop, wl_output::WlOutput, (u32, u32)>(
@@ -151,7 +157,12 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for Desktop {
                     .or_default()
                     .extend(callbacks);
                 let damage = pending.damage.take();
-                if let Some(buffer) = pending.buffer.take() {
+                let buffer = pending.buffer.take();
+                drop(pending);
+                if desktop.commit_subsurface(surface, buffer.clone(), damage) {
+                    return;
+                }
+                if let Some(buffer) = buffer {
                     let before = desktop
                         .window_mut(&surface.id())
                         .filter(|w| w.mapped)
@@ -192,6 +203,8 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for Desktop {
                         }
                     }
                 }
+                // What its subsurfaces waited for shows with it.
+                desktop.apply_children(&surface.id());
             }
             wl_surface::Request::Destroy => desktop.remove_surface(&surface.id()),
             _ => {}
@@ -272,7 +285,7 @@ pub struct BufferData {
 /// A buffer's pixels as a picture, if they are where it says. With the
 /// picture of the buffer before it (`kept`) and what changed since, only
 /// that part is read, if the two are alike.
-fn read_buffer(buffer: &wl_buffer::WlBuffer, kept: Option<(Image, Rect)>) -> Option<Image> {
+pub fn read_buffer(buffer: &wl_buffer::WlBuffer, kept: Option<(Image, Rect)>) -> Option<Image> {
     let data = buffer.data::<BufferData>()?;
     let (address, length) = *data.pool.map.lock().unwrap();
     let needed = data.offset + data.stride * data.height as usize;
@@ -596,6 +609,10 @@ impl Dispatch<xdg_surface::XdgSurface, wl_surface::WlSurface> for Desktop {
         match request {
             xdg_surface::Request::GetToplevel { id } => {
                 let toplevel = data_init.init(id, surface.clone());
+                if desktop.subsurfaces.get(&surface.id()).is_some() {
+                    xdg.post_error(xdg_wm_base::Error::Role, "the surface is a subsurface");
+                    return;
+                }
                 desktop.add_window(Window {
                     surface: surface.clone(),
                     xdg: xdg.clone(),

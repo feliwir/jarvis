@@ -33,6 +33,7 @@ mod input;
 mod launch;
 mod menu;
 mod screen;
+mod subsurfaces;
 
 use std::collections::HashMap;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -101,6 +102,8 @@ pub struct Desktop {
     fonts: Fonts,
     /// Back to front.
     pub windows: Vec<Window>,
+    /// The windows' subsurfaces, and their order.
+    pub subsurfaces: subsurfaces::Subsurfaces,
     /// Frame callbacks to answer after the next frame, by surface.
     pub callbacks: HashMap<ObjectId, Vec<wl_callback::WlCallback>>,
     pub pointers: Vec<wl_pointer::WlPointer>,
@@ -176,6 +179,10 @@ impl Desktop {
             .map(|w| w.rect().inflate(SHADOW_ROOM, SHADOW_ROOM));
         if let Some(area) = area {
             self.damage(area);
+            // Subsurfaces may reach beyond it.
+            if let Some(tree) = self.tree_bounds(surface) {
+                self.damage(tree);
+            }
         }
     }
 
@@ -209,6 +216,10 @@ impl Desktop {
     /// A surface is gone: its window goes with it.
     pub fn remove_surface(&mut self, surface: &ObjectId) {
         self.damage_window(surface);
+        // Its subsurfaces are no longer shown; as one, it goes.
+        self.damage_tree_of(surface);
+        self.remove_subsurface(surface);
+        self.subsurfaces.stacks.remove(surface);
         self.damage_bar();
         self.windows.retain(|w| &w.surface.id() != surface);
         self.callbacks.remove(surface);
@@ -235,11 +246,24 @@ impl Desktop {
         }
     }
 
-    /// The topmost shown window under `at`.
-    fn window_at(&self, at: Point) -> Option<usize> {
+    /// The topmost shown window under `at`, with the surface of it
+    /// there: the window's own, or one of its subsurfaces.
+    fn window_at(&self, at: Point) -> Option<(usize, wl_surface::WlSurface)> {
         self.windows
             .iter()
-            .rposition(|w| w.mapped && w.rect().contains(at))
+            .enumerate()
+            .rev()
+            .find_map(|(index, w)| {
+                let image = w.image.as_ref().filter(|_| w.mapped)?;
+                subsurfaces::surface_at(&self.subsurfaces, &w.surface, image.size(), w.position, at)
+                    .map(|surface| (index, surface))
+            })
+    }
+
+    fn damage_tree_of(&mut self, surface: &ObjectId) {
+        if let Some(rect) = self.tree_bounds(surface) {
+            self.damage(rect);
+        }
     }
 
     /// Gives `surface` the keyboard.
@@ -365,7 +389,7 @@ impl Desktop {
         let under = self
             .window_at(self.pointer)
             .filter(|_| !self.on_menu(pointer) && !on_button)
-            .map(|i| self.windows[i].surface.clone());
+            .map(|(_, surface)| surface);
         let time = self.now();
         if under != self.pointer_focus {
             let serial = self.next_serial();
@@ -392,14 +416,11 @@ impl Desktop {
         }
     }
 
-    /// Where the pointer is in `surface`'s window.
+    /// Where the pointer is in `surface` (a window's, or a subsurface).
     fn local(&self, surface: &wl_surface::WlSurface) -> Point {
-        self.windows
-            .iter()
-            .find(|w| &w.surface == surface)
-            .map_or(Point::ORIGIN, |w| {
-                Point::new(self.pointer.x - w.position.x, self.pointer.y - w.position.y)
-            })
+        self.origin(&surface.id()).map_or(Point::ORIGIN, |origin| {
+            Point::new(self.pointer.x - origin.x, self.pointer.y - origin.y)
+        })
     }
 
     /// A mouse button changed (`code`: Linux's `BTN_*`).
@@ -426,7 +447,7 @@ impl Desktop {
             self.open_menu();
             return;
         }
-        if pressed && let Some(index) = self.window_at(self.pointer) {
+        if pressed && let Some((index, _)) = self.window_at(self.pointer) {
             // Raise and focus.
             let window = self.windows.remove(index);
             let surface = window.surface.clone();
@@ -579,7 +600,13 @@ impl Desktop {
                 blur,
                 Color::BLACK.alpha(0.55),
             );
-            canvas.image(image, window.position);
+            subsurfaces::draw(
+                canvas,
+                &self.subsurfaces,
+                &window.surface.id(),
+                Some(image),
+                window.position,
+            );
             canvas.stroke_rounded(rect, 0.0, 1.0, if lifted { ZINC[7] } else { BORDER });
         }
         self.button = draw_bar(
@@ -821,6 +848,7 @@ fn main() {
         screen,
         fonts: Fonts::new(),
         windows: Vec::new(),
+        subsurfaces: subsurfaces::Subsurfaces::default(),
         callbacks: HashMap::new(),
         pointers: Vec::new(),
         keyboards: Vec::new(),

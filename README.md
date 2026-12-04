@@ -612,7 +612,7 @@ editing itself is tested on the host.
 | 7 | AI daemon with a text frontend: local model, conversations, skills as services with tool calls, Unix users and login (done so far); next: approvals for skills that act, long-term memory |
 | 7b | Networking: virtio network, TCP/IP with DHCP, TCP and UDP sockets, TLS with rustls (done so far); next: remote model providers, a WebAssembly runtime with WASI |
 | 8 | Just-in-time apps: generate, review, approve, launch |
-| 9 | Graphics: framebuffer, input, Unix sockets and memory files, a Wayland compositor, a UI toolkit, the assistant in a window, a terminal on pseudo-terminals, the screen through virtio-gpu (2D), Vulkan on the host's GPU through virtio-gpu (the Khronos loader and Mesa's Venus driver), drawing on the GPU (vello on wgpu) and the desktop shown from it (done so far); next: a login screen, PS/2, client windows on the GPU |
+| 9 | Graphics: framebuffer, input, Unix sockets and memory files, a Wayland compositor (toplevel windows and subsurfaces), a UI toolkit, the assistant in a window, a terminal on pseudo-terminals, the screen through virtio-gpu (2D), Vulkan on the host's GPU through virtio-gpu (the Khronos loader and Mesa's Venus driver), drawing on the GPU (vello on wgpu) and the desktop shown from it (done so far); next: a login screen, PS/2, client windows on the GPU |
 | 10 | aarch64 and riscv64, real hardware |
 
 Virtio block is in milestone 6, next to virtio networking, since both need
