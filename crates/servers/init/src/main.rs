@@ -2462,9 +2462,11 @@ fn check_inference(
         (SLOT_ROOT, root.cap()),
         (SLOT_PIPES, pipes.cap()),
     ];
-    let started = manager.spawn(
+    // Linked dynamically: its dynamic linker reads it again from its path.
+    let started = manager.spawn_at(
         buffer,
         program,
+        "/bin/infer",
         &[
             "infer",
             "--model",
@@ -2478,6 +2480,7 @@ fn check_inference(
         &[],
         "/",
         &files,
+        &[],
     );
     program.close();
     writer.close();
@@ -2524,12 +2527,21 @@ fn start_assistant(
     let program = require_file(root.open(buffer, "bin/jarvisd", READ_ACCESS, 0), 212);
     // The assistant and its skills see every file, but change none.
     let view = require_file(read_only_view(buffer, root), 217);
-    let files = [
+    let mut files = [
         (1, terminal.cap()),
         (2, terminal.cap()),
         (SLOT_ROOT, view.cap()),
         (SLOT_PIPES, pipes.cap()),
+        (0, terminal.cap()),
     ];
+    // The host's Vulkan, where there is one: the model runs on the GPU.
+    let count = match CapId::from_raw(RENDER.load(core::sync::atomic::Ordering::Relaxed)) {
+        Some(render) => {
+            files[4] = (jarvis_proto::process::SLOT_RENDER, render);
+            5
+        }
+        None => 4,
+    };
     let special = [
         (SLOT_SERVE, endpoint, Rights::RECV),
         (SLOT_AUDIT, audit, Rights::OBSERVE),
@@ -2547,7 +2559,7 @@ fn start_assistant(
         arguments,
         &[],
         "/",
-        &files,
+        &files[..count],
         &special,
     );
     program.close();
