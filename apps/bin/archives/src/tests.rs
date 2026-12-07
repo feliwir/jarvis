@@ -348,7 +348,13 @@ fn stopping_ends_the_work_and_leaves_nothing() {
     fs::remove_dir_all(&root).unwrap();
 }
 
+/// Drawing reads settings of the whole process (whether the view is
+/// embedded, the window's size), which a test drawing at the same time
+/// would change under it: one test draws at a time.
+static DRAWING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn draw(app: &Archives, name: &str) -> Vec<u8> {
+    let _drawing = DRAWING.lock().unwrap_or_else(|e| e.into_inner());
     let (width, height) = app.size();
     let mut fonts = Fonts::new();
     let mut state = State::default();
@@ -458,6 +464,7 @@ fn the_compact_view_is_drawn() {
     pack::pack(&[project], &archive, &idle()).unwrap();
 
     let draw_small = |app: &Archives, name: &str| {
+        let _drawing = DRAWING.lock().unwrap_or_else(|e| e.into_inner());
         ui::set_embedded(true);
         let (width, height) = app.embedded_size();
         let pixels = render(
