@@ -476,8 +476,11 @@ fn ask(question: &str, report: &mpsc::Sender<Arrived>) {
         return;
     };
     let mut ends = [0; 2];
+    // Close-on-exec: a card's program, started while the answer comes,
+    // would otherwise keep the writing end open, and the answer would
+    // never end (the window stays "Thinking…" until that program does).
     // SAFETY: `ends` has room for both descriptors.
-    if unsafe { libc::pipe(ends.as_mut_ptr()) } != 0 {
+    if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
         let _ = report.send(Arrived::Failed("No pipe for the answer.".into()));
         return;
     }
