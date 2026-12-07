@@ -18,9 +18,28 @@ use clap::Parser;
 /// switches between fitting and a pixel a pixel. Ctrl+R turns right,
 /// Ctrl+Shift+R left; C crops (Enter applies, Escape cancels); I shows
 /// the details; Ctrl+Z and Ctrl+Y undo and redo.
+///
+/// Without a window: --details prints what FILE is (its size, kind, and
+/// when, with what and where it was taken). --turn, --mirror and --crop
+/// save the picture changed as a copy beside it, "photo (edited).jpg",
+/// leaving FILE as it is; the mirroring is done first, then the turn,
+/// then the crop. A JPEG only turned or mirrored loses nothing.
 #[derive(Parser, Debug)]
 #[command(name = "images", version)]
 pub struct Cli {
+    /// Print what FILE is, without a window.
+    #[arg(long, conflicts_with_all = ["turn", "mirror", "crop"], requires = "file")]
+    pub details: bool,
+    /// Turn FILE right (clockwise), left or around, saving a copy.
+    #[arg(long, value_name = "WAY", requires = "file")]
+    pub turn: Option<String>,
+    /// Mirror FILE sideways or upside-down, saving a copy.
+    #[arg(long, value_name = "HOW", requires = "file")]
+    pub mirror: Option<String>,
+    /// Crop FILE to its middle with a ratio (square, 4:3, 16:9, 9:16),
+    /// saving a copy.
+    #[arg(long, value_name = "RATIO", requires = "file")]
+    pub crop: Option<String>,
     /// The picture to show.
     #[arg(value_name = "FILE")]
     pub file: Option<String>,
@@ -34,5 +53,12 @@ mod tests {
     fn arguments() {
         let cli = Cli::parse_from(["images", "--", "/a b.jpg"]);
         assert_eq!(cli.file.as_deref(), Some("/a b.jpg"));
+        let cli = Cli::parse_from(["images", "--details", "--", "/a.jpg"]);
+        assert!(cli.details);
+        let cli = Cli::parse_from(["images", "--turn=right", "--crop=square", "--", "/a.jpg"]);
+        assert_eq!(cli.turn.as_deref(), Some("right"));
+        assert_eq!(cli.crop.as_deref(), Some("square"));
+        assert!(Cli::try_parse_from(["images", "--details"]).is_err());
+        assert!(Cli::try_parse_from(["images", "--details", "--turn=left", "/a.jpg"]).is_err());
     }
 }

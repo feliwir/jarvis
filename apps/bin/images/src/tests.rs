@@ -636,3 +636,61 @@ fn the_window_is_drawn() {
     draw(&empty, "images-empty");
     fs::remove_dir_all(&folder).unwrap();
 }
+
+#[test]
+fn the_assistant_reads_details_and_gets_edited_copies() {
+    let folder = folder("headless");
+    let path = folder.join("photo.jpg");
+    two_halves_jpeg(&path, Some(exif_block(6)));
+    let before = fs::read(&path).unwrap();
+    // What it is, shown the right way up.
+    let said = headless::details(&path).unwrap();
+    assert!(said.contains("Size: 20 × 40 pixels"), "{said}");
+    assert!(said.contains("Software: abc"), "{said}");
+    // Turned right: a copy, by its tag; the photo as it was.
+    let change = headless::Change {
+        turn: Some(headless::turn("right").unwrap()),
+        ..Default::default()
+    };
+    let (copy, said) = headless::change(&path, &change).unwrap();
+    assert_eq!(copy, folder.join("photo (edited).jpg"));
+    assert!(said.contains("40 × 20 pixels"), "{said}");
+    assert!(said.contains("no pixel changed"), "{said}");
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(stored_orientation(&copy), Orientation::Rotate180);
+    // Mirrored and cropped square: encoded anew, the next copy's name.
+    let change = headless::Change {
+        mirror: Some(headless::mirror("upside-down").unwrap()),
+        crop: Some(headless::ratio("square").unwrap()),
+        ..Default::default()
+    };
+    let (copy, said) = headless::change(&path, &change).unwrap();
+    assert_eq!(copy, folder.join("photo (edited 2).jpg"));
+    assert!(said.contains("20 × 20 pixels"), "{said}");
+    let picture = load::load(&copy).unwrap();
+    assert_eq!((picture.width(), picture.height()), (20, 20));
+    // Shown, the red half is on top; upside down, it is at the bottom,
+    // and the square is the middle.
+    let pixels = picture.source.to_rgba8();
+    assert!(
+        is_red(pixels.get_pixel(10, 17)),
+        "{:?}",
+        pixels.get_pixel(10, 17)
+    );
+    assert!(!is_red(pixels.get_pixel(10, 2)));
+    // Nothing to do, and words not understood, are said so.
+    assert!(headless::change(&path, &headless::Change::default()).is_err());
+    assert!(headless::turn("sideways").is_err());
+    assert!(headless::ratio("0:3").is_err());
+    assert_eq!(headless::ratio("16:9").unwrap(), 16.0 / 9.0);
+    assert_eq!(
+        headless::centred(40, 20, 1.0),
+        Area {
+            x: 10,
+            y: 0,
+            width: 20,
+            height: 20
+        }
+    );
+    fs::remove_dir_all(&folder).unwrap();
+}

@@ -4,6 +4,7 @@
 mod cli;
 mod edit;
 mod exif;
+mod headless;
 mod load;
 mod orient;
 mod render;
@@ -486,6 +487,31 @@ impl Widget<Message> for Keys {
 
 fn main() {
     let cli = cli::Cli::parse();
+    if let Some(file) = &cli.file
+        && (cli.details || cli.turn.is_some() || cli.mirror.is_some() || cli.crop.is_some())
+    {
+        let path = absolute(Path::new(file));
+        let answer = if cli.details {
+            headless::details(&path)
+        } else {
+            (|| {
+                let change = headless::Change {
+                    mirror: cli.mirror.as_deref().map(headless::mirror).transpose()?,
+                    turn: cli.turn.as_deref().map(headless::turn).transpose()?,
+                    crop: cli.crop.as_deref().map(headless::ratio).transpose()?,
+                };
+                headless::change(&path, &change).map(|(_, said)| said)
+            })()
+        };
+        match answer {
+            Ok(text) => print!("{text}"),
+            Err(why) => {
+                eprintln!("images: {}: {why}", path.display());
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let mut viewer = Viewer::new();
     if let Some(file) = &cli.file {
         viewer.open(&absolute(Path::new(file)));

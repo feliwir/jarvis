@@ -31,3 +31,18 @@ parameters = { picture = "The picture, as a full path like /home/user/photo.jpg"
 types = ["image/jpeg", "image/png", "image/gif", "image/webp", "image/bmp", "image/vnd.microsoft.icon",
          "image/tiff", "image/x-tga", "image/x-portable-anymap", "image/qoi", "image/vnd.radiance",
          "image/x-exr", "image/vnd.ms-dds", "image/x-farbfeld"]
+
+# What the assistant can ask it, without a window (see the appinfo
+# library): it runs `images --details` and reads what it prints.
+[app.tools.details]
+description = "What a picture or photo is: its size in pixels, kind, file size, and from its EXIF when it was taken, with which camera and lens, the exposure, and where (GPS). Use it for any question about a picture file."
+args = ["--details", "--", "{picture}"]
+parameters = { picture = "The picture, as a full path like /home/user/photo.jpg" }
+# The chat shows the picture itself with the answer.
+show = "open"
+
+[app.tools.edit]
+description = "Turn, mirror or crop a picture, saved as a copy beside it (\"photo (edited).jpg\"); the picture itself stays as it is. Mirroring is done first, then turning, then cropping. A JPEG that is only turned or mirrored loses no quality. Says where the copy is."
+args = ["--turn={turn}", "--mirror={mirror}", "--crop={crop}", "--", "{picture}"]
+parameters = { picture = "The picture, as a full path like /home/user/photo.jpg", turn = "right (clockwise), left or around", mirror = "sideways (left and right swapped) or upside-down", crop = "The shape to crop its middle to: square, or a width:height ratio like 4:3, 16:9 or 9:16" }
+optional = ["turn", "mirror", "crop"]
