@@ -2,7 +2,9 @@
 //!
 //! Places on the left, the folder's files and folders in the middle, the
 //! selected one's details and the start of its text on the right. The
-//! path can be typed; a search looks for names under the folder. See
+//! path can be typed; a search looks for names under the folder. A file
+//! opens in the programs whose descriptions say they open its kind (see
+//! the `appinfo` library), through the desktop. See
 //! `cli.rs` for how it is started, also by the assistant (the recipe's
 //! `[app]` actions and tools; `report.rs` for the text the tools print).
 
@@ -36,6 +38,9 @@ enum Message {
     /// The arrows: one down (+1) or up (−1).
     Move(i32),
     OpenSelected,
+    /// Open the selected file in the program of this index among those
+    /// that open it.
+    OpenWith(usize),
 }
 
 /// A search's results.
@@ -62,6 +67,10 @@ struct Files {
     query: String,
     search: Option<Search>,
     hidden: bool,
+    /// The installed programs, for those that open a file.
+    apps: Vec<appinfo::App>,
+    /// What opening a file did, or why it could not.
+    notice: Option<String>,
 }
 
 /// Where people usually go.
@@ -93,6 +102,8 @@ impl Files {
             query: String::new(),
             search: None,
             hidden: false,
+            apps: appinfo::installed(),
+            notice: None,
         };
         files.go(start);
         files.back.clear();
@@ -162,6 +173,7 @@ impl Files {
     }
 
     fn select(&mut self, index: usize) {
+        self.notice = None;
         let entry = self.shown().get(index).map(|entry| (*entry).clone());
         self.selected = entry.as_ref().map(|_| index);
         self.preview = entry
@@ -180,7 +192,36 @@ impl Files {
             self.go(&entry.path);
         } else {
             self.select(index);
+            // In the first program that opens it, if one does.
+            if !self.openers(&entry.path).is_empty() {
+                self.open_with(0);
+            }
         }
+    }
+
+    /// The programs that open the file at `path`, the first the usual one.
+    fn openers(&self, path: &Path) -> Vec<appinfo::Opener<'_>> {
+        appinfo::openers(&self.apps, path)
+    }
+
+    /// Opens the selected file in the program `which` of those that open
+    /// it, through the desktop.
+    fn open_with(&mut self, which: usize) {
+        let shown = self.shown();
+        let Some(entry) = self.selected.and_then(|index| shown.get(index)) else {
+            return;
+        };
+        let path = entry.path.clone();
+        let openers = self.openers(&path);
+        let Some(opener) = openers.get(which) else {
+            return;
+        };
+        let name = opener.app.name.clone();
+        let sent = appinfo::desktop::send(&opener.request(&path));
+        self.notice = Some(match sent {
+            Ok(_) => format!("Opened in {name}."),
+            Err(why) => format!("Could not open it in {name}: {why}"),
+        });
     }
 
     fn search_for(&mut self, text: &str) {
@@ -302,6 +343,7 @@ impl App for Files {
                     self.open(index);
                 }
             }
+            Message::OpenWith(which) => self.open_with(which),
         }
     }
 
@@ -634,6 +676,30 @@ impl Files {
                     .kind(ButtonKind::Primary)
                     .el(),
             );
+        } else {
+            // The programs that open it; the first is the usual one.
+            for (which, opener) in self.openers(&entry.path).iter().enumerate() {
+                let kind = if which == 0 {
+                    ButtonKind::Primary
+                } else {
+                    ButtonKind::Regular
+                };
+                parts.push(
+                    button(
+                        format!("Open in {}", opener.app.name),
+                        Some(Message::OpenWith(which)),
+                    )
+                    .kind(kind)
+                    .el(),
+                );
+            }
+        }
+        if let Some(notice) = &self.notice {
+            parts.push(text_styled(
+                notice.clone(),
+                TextStyle::sans(LABEL),
+                TEXT_MUTED,
+            ));
         }
         if let Some(preview) = &self.preview {
             parts.push(
@@ -834,5 +900,51 @@ mod tests {
             .filter(|p| p[..3] == [0xfb, 0xbf, 0x24])
             .count();
         assert!(amber > 20, "{amber} amber pixels");
+    }
+
+    #[test]
+    fn files_open_in_the_programs_that_say_they_do() {
+        let root = std::env::temp_dir().join(format!("files-open-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("photos.zip"), "PK").unwrap();
+        std::fs::write(root.join("notes.txt"), "text").unwrap();
+        let archives = appinfo::App::parse(
+            "archives",
+            "name = \"Archives\"\nexec = \"archives\"\nwindow = true\n\
+             [actions.open]\ndescription = \"Show what an archive holds\"\n\
+             args = [\"--\", \"{archive}\"]\nparameters = { archive = \"The archive\" }\n\
+             files = [\"zip\"]\n",
+        )
+        .unwrap();
+        let mut app = Files::new(&root.join("photos.zip"));
+        app.apps = vec![archives];
+        let zip = root.join("photos.zip");
+        let openers = app.openers(&zip);
+        assert_eq!(openers.len(), 1);
+        assert_eq!(openers[0].app.name, "Archives");
+        assert_eq!(
+            openers[0].request(&zip).values["archive"],
+            zip.display().to_string()
+        );
+        assert!(app.openers(&root.join("notes.txt")).is_empty());
+        let (width, height) = app.size();
+        let pixels = render(
+            &app,
+            Size::new(width as f64, height as f64),
+            &mut Fonts::new(),
+            &mut State::default(),
+        );
+        if let Ok(dir) = std::env::var("UI_PNG_DIR") {
+            let file = std::fs::File::create(format!("{dir}/files-open-with.png")).unwrap();
+            let mut encoder = png::Encoder::new(file, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&pixels)
+                .unwrap();
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

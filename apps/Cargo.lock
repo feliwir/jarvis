@@ -984,6 +984,7 @@ dependencies = [
 name = "files"
 version = "0.0.1"
 dependencies = [
+ "appinfo",
  "clap",
  "clap_mangen",
  "gfx",

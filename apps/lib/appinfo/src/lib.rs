@@ -46,6 +46,22 @@
 //! show = "place"
 //! ```
 //!
+//! An action can also open *files*: it names the endings of the files'
+//! names it opens (without the dot, in lower case; `tar.gz` is one), and
+//! its one parameter that is not optional takes the file's full path.
+//! The file browser offers it for such files, and opens them with it:
+//!
+//! ```toml
+//! [actions.open]
+//! description = "Show what an archive holds"
+//! args = ["--", "{archive}"]
+//! parameters = { archive = "The archive, as a full path" }
+//! files = ["zip", "7z", "tar", "tar.gz", "tgz"]
+//! ```
+//!
+//! Several programs may open the same files; [`openers`] lists those that
+//! open one, the one naming the longest ending first.
+//!
 //! A tool can name one of the program's actions to `show`: the assistant's
 //! chat then shows the program itself, opened with that action and the
 //! same values, inside the answer (see `ui::host`). The action takes
@@ -53,7 +69,8 @@
 //!
 //! No list is kept anywhere: a program is found because its description
 //! is installed. [`installed`] reads them all, [`pick`] finds the one
-//! someone means, and [`desktop::open`] asks the desktop to open it.
+//! someone means, [`openers`] those that open a file, and
+//! [`desktop::open`] asks the desktop to open it.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -111,6 +128,11 @@ pub struct Action {
     /// answer, given the same values.
     #[serde(default)]
     pub show: Option<String>,
+    /// For an action: the endings of the names of the files it opens
+    /// (`zip`, `tar.gz`), given as its one parameter that is not
+    /// optional.
+    #[serde(default)]
+    pub files: Vec<String>,
 }
 
 /// Whether `name` may name an action or a parameter: lower-case letters,
@@ -120,6 +142,18 @@ fn is_name(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+/// Whether `ending` may name files: `zip`, `tar.gz`; lower-case letters,
+/// digits, `+`, `-` and `_`, in parts between dots.
+fn is_ending(ending: &str) -> bool {
+    !ending.is_empty()
+        && ending.split('.').all(|part| {
+            !part.is_empty()
+                && part.chars().all(|c| {
+                    c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '+' | '-' | '_')
+                })
+        })
 }
 
 /// The pieces of an argument: text, and the names of the values in it.
@@ -178,7 +212,43 @@ impl Action {
         {
             return Err(format!("the parameter {name} is not used in args"));
         }
+        if let Some(ending) = self.files.iter().find(|ending| !is_ending(ending)) {
+            return Err(format!(
+                "{ending:?} is not a file name's ending (lower case, without the first dot: tar.gz)"
+            ));
+        }
+        if !self.files.is_empty() && self.file_parameter().is_none() {
+            return Err("opens files, so needs exactly one parameter that is not optional".into());
+        }
         Ok(())
+    }
+
+    /// For an action that opens files: the parameter the file's path goes
+    /// in, its one that is not optional.
+    pub fn file_parameter(&self) -> Option<&str> {
+        let mut needed = self
+            .parameters
+            .keys()
+            .filter(|name| !self.optional.contains(name));
+        match (needed.next(), needed.next()) {
+            (Some(name), None) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// The longest of its endings the file named `name` has, if one: how
+    /// well it fits the file.
+    fn fits(&self, name: &str) -> Option<usize> {
+        let name = name.to_lowercase();
+        self.files
+            .iter()
+            .filter(|ending| {
+                name.len() > ending.len() + 1
+                    && name.ends_with(ending.as_str())
+                    && name.as_bytes()[name.len() - ending.len() - 1] == b'.'
+            })
+            .map(String::len)
+            .max()
     }
 
     /// The program's arguments for `values`, which must give every
@@ -257,6 +327,9 @@ impl App {
                 return Err(format!("{name:?} is not a tool name"));
             }
             tool.check().map_err(|why| format!("tool {name}: {why}"))?;
+            if !tool.files.is_empty() {
+                return Err(format!("tool {name}: only actions open files"));
+            }
             if let Some(shown) = &tool.show {
                 let Some(action) = app.actions.get(shown) else {
                     return Err(format!("tool {name} shows {shown}, which is not an action"));
@@ -474,6 +547,64 @@ pub fn search<'a>(apps: &'a [App], query: &str) -> Vec<&'a App> {
 /// `error <why>`. The desktop reads the description itself and opens
 /// only programs it says open a window or run in a terminal (those in
 /// the `terminal` program), with the arguments of declared actions.
+/// A program's action that opens a file (see [`openers`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Opener<'a> {
+    pub app: &'a App,
+    /// The action's name.
+    pub action: &'a str,
+    /// The parameter the file's path goes in.
+    pub parameter: &'a str,
+}
+
+impl Opener<'_> {
+    /// What to ask the desktop for to open `path` with it.
+    pub fn request(&self, path: &Path) -> desktop::Request {
+        desktop::Request {
+            id: self.app.id.clone(),
+            action: Some(self.action.to_string()),
+            values: [(self.parameter.to_string(), path.display().to_string())].into(),
+        }
+    }
+}
+
+/// The programs that open the file at `path`, by its name's ending: the
+/// one naming the longest ending first (`tar.gz` before `gz`), then by
+/// name. One action per program, its best fitting one.
+pub fn openers<'a>(apps: &'a [App], path: &Path) -> Vec<Opener<'a>> {
+    let Some(name) = path.file_name().map(|name| name.to_string_lossy()) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(usize, Opener<'a>)> = apps
+        .iter()
+        .filter(|app| app.opens())
+        .filter_map(|app| {
+            app.actions
+                .iter()
+                .filter_map(|(action, found)| {
+                    let fit = found.fits(&name)?;
+                    let parameter = found.file_parameter()?;
+                    Some((
+                        fit,
+                        Opener {
+                            app,
+                            action,
+                            parameter,
+                        },
+                    ))
+                })
+                .max_by_key(|(fit, _)| *fit)
+        })
+        .collect();
+    found.sort_by(|(a_fit, a), (b_fit, b)| {
+        b_fit
+            .cmp(a_fit)
+            .then_with(|| a.app.name.to_lowercase().cmp(&b.app.name.to_lowercase()))
+            .then_with(|| a.app.id.cmp(&b.app.id))
+    });
+    found.into_iter().map(|(_, opener)| opener).collect()
+}
+
 pub mod desktop {
     use std::collections::BTreeMap;
     use std::io::{BufRead, BufReader, Write};
@@ -912,5 +1043,94 @@ parameters = { place = "The town" }
             Ok("Assistant".into())
         );
         assert!(pick(&apps, "paint").unwrap_err().is_empty());
+    }
+
+    fn opener(id: &str, name: &str, files: &[&str]) -> App {
+        App::parse(
+            id,
+            &format!(
+                "name = {name:?}\nexec = {id:?}\nwindow = true\n\
+                 [actions.open]\ndescription = \"Opens one\"\n\
+                 args = [\"--depth={{depth}}\", \"--\", \"{{file}}\"]\n\
+                 parameters = {{ file = \"The file\", depth = \"How deep\" }}\n\
+                 optional = [\"depth\"]\nfiles = {files:?}\n"
+            ),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn programs_open_files_by_their_endings() {
+        let apps = vec![
+            opener("archives", "Archives", &["zip", "tar.gz", "gz"]),
+            opener("unzip", "Unzip", &["zip"]),
+            opener("gunzip", "Gunzip", &["gz"]),
+        ];
+        let names = |path: &str| -> Vec<&str> {
+            openers(&apps, Path::new(path))
+                .iter()
+                .map(|o| o.app.id.as_str())
+                .collect()
+        };
+        // Ties by name; the longer ending first; case does not matter.
+        assert_eq!(names("/a/Photos.ZIP"), ["archives", "unzip"]);
+        assert_eq!(names("/a/b.tar.gz"), ["archives", "gunzip"]);
+        assert_eq!(names("/a/b.gz"), ["archives", "gunzip"]);
+        // Only whole endings, after a dot, with a name before.
+        assert!(names("/a/notazip").is_empty());
+        assert!(names("/a/.zip").is_empty());
+        assert!(names("/a/b.txt").is_empty());
+        // The path goes in the parameter that is not optional.
+        let request =
+            openers(&apps, Path::new("/home/a b.zip"))[0].request(Path::new("/home/a b.zip"));
+        assert_eq!(request.action.as_deref(), Some("open"));
+        assert_eq!(
+            request.values,
+            [("file".to_string(), "/home/a b.zip".to_string())].into()
+        );
+        assert_eq!(
+            apps[0].arguments("open", &request.values).unwrap(),
+            ["--", "/home/a b.zip"]
+        );
+    }
+
+    #[test]
+    fn opening_files_is_declared_properly() {
+        let parse = |action: &str| {
+            App::parse(
+                "x",
+                &format!("name = \"X\"\nexec = \"x\"\nwindow = true\n[actions.open]\n{action}"),
+            )
+        };
+        let base = "description = \"Opens\"\nargs = [\"{a}\", \"{b}\"]\n";
+        // Two parameters it needs: which takes the file?
+        assert!(
+            parse(&format!(
+                "{base}parameters = {{ a = \"A\", b = \"B\" }}\nfiles = [\"zip\"]"
+            ))
+            .is_err()
+        );
+        assert!(
+            parse(&format!(
+                "{base}parameters = {{ a = \"A\", b = \"B\" }}\noptional = [\"b\"]\nfiles = [\"zip\"]"
+            ))
+            .is_ok()
+        );
+        for bad in ["\".zip\"", "\"ZIP\"", "\"tar..gz\"", "\"\"", "\"z p\""] {
+            assert!(
+                parse(&format!(
+                    "{base}parameters = {{ a = \"A\", b = \"B\" }}\noptional = [\"b\"]\nfiles = [{bad}]"
+                ))
+                .is_err(),
+                "{bad}"
+            );
+        }
+        // Tools answer; they open no files.
+        let tool = App::parse(
+            "x",
+            "name = \"X\"\nexec = \"x\"\n[tools.t]\ndescription = \"T\"\nargs = [\"{a}\"]\n\
+             parameters = { a = \"A\" }\nfiles = [\"zip\"]\n",
+        );
+        assert!(tool.is_err());
     }
 }
