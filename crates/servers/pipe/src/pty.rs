@@ -397,11 +397,13 @@ impl Ptys {
         if keep {
             return;
         }
+        let mut drained = false;
         while terminal.pty.has_output() || terminal.terminals == 0 {
             let Some(read) = terminal.waiting_output.pop_front() else {
                 break;
             };
             let n = terminal.pty.read_output(&mut buffer.data_mut()[..read.max]);
+            drained |= n > 0;
             let _ = buffer.reply_to(read.reply, [proto::OK, n as u64, 0, 0], None, n);
         }
         while terminal.pty.has_input() || terminal.controllers == 0 {
@@ -419,8 +421,10 @@ impl Ptys {
                 terminal.pty.unread_input(&taken, end);
             }
         }
-        // Reading made room for more writes.
-        if !terminal.waiting_writes.is_empty() && terminal.pty.output_room() > 0 {
+        // Reading made room for more writes. Only if it did: room for a
+        // byte may still be too little for the next (a newline takes two),
+        // and trying again then would never end.
+        if drained && !terminal.waiting_writes.is_empty() {
             self.pump(buffer, id, false);
         }
     }
