@@ -175,6 +175,10 @@ fn grip(rect: Rect, at: Point) -> Option<Edges> {
 fn dragged(rect: Rect, edges: Edges, by: gfx::Vec2, units: Size) -> Size {
     let least = ui::SMALLEST_WINDOW;
     let one = |size: f64, edge: i8, by: f64, least: f64, before: f64, after: f64| {
+        // An edge that is not dragged leaves its side as it is.
+        if edge == 0 {
+            return size;
+        }
         let most = if edge < 0 { before } else { after };
         (size + edge as f64 * by)
             .round()
@@ -1882,6 +1886,12 @@ mod tests {
         assert_eq!(
             dragged(rect, corner, by(-80.0, -44.0), units),
             Size::new(800.0, 524.0)
+        );
+        // A window taller than the room below it keeps its height.
+        let low = Rect::new(280.0, 400.0, 1000.0, 880.0);
+        assert_eq!(
+            dragged(low, right, by(-100.0, 0.0), units),
+            Size::new(620.0, 480.0)
         );
         // Not past the screen's edge or under the bar.
         assert_eq!(
