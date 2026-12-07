@@ -26,9 +26,10 @@ window = true
 description = "Open a file to read or change it, as text or hex"
 args = ["--", "{file}"]
 parameters = { file = "The file, as a full path like /home/user/notes.txt" }
-# Any file: the file browser offers it for every file, after the
-# programs made for the file's kind.
-files = ["*"]
+# Texts first (JSON, scripts, sources are texts too), then any file: the
+# file browser offers it for every file, after the programs made for the
+# file's kind.
+types = ["text/*", "*"]
 
 [app.actions.line]
 description = "Open a text file at a line"

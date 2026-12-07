@@ -46,22 +46,27 @@
 //! show = "place"
 //! ```
 //!
-//! An action can also open *files*: it names the endings of the files'
-//! names it opens (without the dot, in lower case; `tar.gz` is one), and
-//! its one parameter that is not optional takes the file's full path.
-//! The file browser offers it for such files, and opens them with it:
+//! An action can also open *files*: it names the kinds of files it opens
+//! by their MIME types (see [`kinds`]: a file's kind is told from its name
+//! and its first bytes), and its one parameter that is not optional takes
+//! the file's full path. The file browser offers it for such files, and
+//! opens them with it:
 //!
 //! ```toml
 //! [actions.open]
 //! description = "Show what an archive holds"
 //! args = ["--", "{archive}"]
 //! parameters = { archive = "The archive, as a full path" }
-//! files = ["zip", "7z", "tar", "tar.gz", "tgz"]
+//! types = ["application/zip", "application/x-tar", "application/gzip"]
 //! ```
 //!
-//! `files = ["*"]` opens any file: a text editor's. Several programs may
-//! open the same files; [`openers`] lists those that open one, the one
-//! naming the longest ending first and those for any file last.
+//! A type takes the kinds of it too (`application/zip` takes a `.docx`);
+//! `image/*` takes a whole family, `*` any file: a text editor's. An action
+//! may also name endings of file names, `files = ["zip", "tar.gz"]`, for
+//! kinds not known. Several programs may open the same file; [`openers`]
+//! lists those that do, the one naming its very kind (or the longest
+//! ending) first, then the ones for kinds it is a kind of, then the
+//! family's, and those for any file last.
 //!
 //! A tool can name one of the program's actions to `show`: the assistant's
 //! chat then shows the program itself, opened with that action and the
@@ -77,6 +82,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+
+pub mod kinds;
 
 /// Where descriptions are, when `APPS_PATH` does not say.
 pub const APPS_PATH: &str = "/share/apps";
@@ -134,6 +141,11 @@ pub struct Action {
     /// optional.
     #[serde(default)]
     pub files: Vec<String>,
+    /// For an action: the kinds of files it opens, by MIME type
+    /// (`image/png`, `image/*`, `*`; see [`kinds`]), given as its one
+    /// parameter that is not optional.
+    #[serde(default)]
+    pub types: Vec<String>,
 }
 
 /// Whether `name` may name an action or a parameter: lower-case letters,
@@ -150,12 +162,12 @@ fn is_name(name: &str) -> bool {
 fn is_ending(ending: &str) -> bool {
     ending == "*"
         || !ending.is_empty()
-        && ending.split('.').all(|part| {
-            !part.is_empty()
-                && part.chars().all(|c| {
-                    c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '+' | '-' | '_')
-                })
-        })
+            && ending.split('.').all(|part| {
+                !part.is_empty()
+                    && part.chars().all(|c| {
+                        c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '+' | '-' | '_')
+                    })
+            })
 }
 
 /// The pieces of an argument: text, and the names of the values in it.
@@ -219,7 +231,12 @@ impl Action {
                 "{ending:?} is not a file name's ending (lower case, without the first dot: tar.gz)"
             ));
         }
-        if !self.files.is_empty() && self.file_parameter().is_none() {
+        if let Some(pattern) = self.types.iter().find(|t| !kinds::is_pattern(t)) {
+            return Err(format!(
+                "{pattern:?} is not a MIME type (lower case: image/png, image/*, or *)"
+            ));
+        }
+        if self.opens_files() && self.file_parameter().is_none() {
             return Err("opens files, so needs exactly one parameter that is not optional".into());
         }
         Ok(())
@@ -238,22 +255,28 @@ impl Action {
         }
     }
 
-    /// The longest of its endings the file named `name` has, if one: how
-    /// well it fits the file. `*` fits any file, least well.
-    fn fits(&self, name: &str) -> Option<usize> {
+    /// Whether it opens files.
+    pub fn opens_files(&self) -> bool {
+        !self.files.is_empty() || !self.types.is_empty()
+    }
+
+    /// How well it fits the file named `name` of kind `kind`, if it opens
+    /// it: its very kind (or an ending of its name, the longer the
+    /// better) best, a kind it is a kind of next, its family after, and
+    /// `*` least.
+    fn fits(&self, name: &str, kind: &'static kinds::Kind) -> Option<u32> {
         let name = name.to_lowercase();
-        let any = self.files.iter().any(|ending| ending == "*").then_some(0);
-        self.files
-            .iter()
-            .filter(|ending| {
-                *ending != "*" &&
-                name.len() > ending.len() + 1
-                    && name.ends_with(ending.as_str())
-                    && name.as_bytes()[name.len() - ending.len() - 1] == b'.'
-            })
-            .map(String::len)
-            .max()
-            .or(any)
+        let by_type = self.types.iter().filter_map(|t| kinds::fits(t, kind));
+        let by_ending = self.files.iter().filter_map(|ending| {
+            if ending == "*" {
+                return Some(0);
+            }
+            (name.len() > ending.len() + 1
+                && name.ends_with(ending.as_str())
+                && name.as_bytes()[name.len() - ending.len() - 1] == b'.')
+                .then_some(300 + ending.len() as u32)
+        });
+        by_type.chain(by_ending).max()
     }
 
     /// The program's arguments for `values`, which must give every
@@ -332,7 +355,7 @@ impl App {
                 return Err(format!("{name:?} is not a tool name"));
             }
             tool.check().map_err(|why| format!("tool {name}: {why}"))?;
-            if !tool.files.is_empty() {
+            if tool.opens_files() {
                 return Err(format!("tool {name}: only actions open files"));
             }
             if let Some(shown) = &tool.show {
@@ -573,21 +596,27 @@ impl Opener<'_> {
     }
 }
 
-/// The programs that open the file at `path`, by its name's ending: the
-/// one naming the longest ending first (`tar.gz` before `gz`), then by
-/// name. One action per program, its best fitting one.
+/// The programs that open the file at `path`, by its kind (read from
+/// it, see [`kinds::of`]): best fitting first, then by name. One action
+/// per program, its best fitting one.
 pub fn openers<'a>(apps: &'a [App], path: &Path) -> Vec<Opener<'a>> {
+    openers_of(apps, path, kinds::of(path))
+}
+
+/// The programs that open the file at `path`, of kind `kind` (when
+/// known already, so the file is not read again).
+pub fn openers_of<'a>(apps: &'a [App], path: &Path, kind: &'static kinds::Kind) -> Vec<Opener<'a>> {
     let Some(name) = path.file_name().map(|name| name.to_string_lossy()) else {
         return Vec::new();
     };
-    let mut found: Vec<(usize, Opener<'a>)> = apps
+    let mut found: Vec<(u32, Opener<'a>)> = apps
         .iter()
         .filter(|app| app.opens())
         .filter_map(|app| {
             app.actions
                 .iter()
                 .filter_map(|(action, found)| {
-                    let fit = found.fits(&name)?;
+                    let fit = found.fits(&name, kind)?;
                     let parameter = found.file_parameter()?;
                     Some((
                         fit,
@@ -861,8 +890,12 @@ description = "Home"
             };
             let id = entry.file_name().to_string_lossy().into_owned();
             let text = toml::to_string(app).unwrap();
-            if let Err(why) = App::parse(&id, &text) {
-                panic!("recipes/{id}: {why}");
+            let app = App::parse(&id, &text).unwrap_or_else(|why| panic!("recipes/{id}: {why}"));
+            // A type not known would never fit a file.
+            for action in app.actions.values() {
+                for mime in action.types.iter().filter(|t| !t.ends_with('*')) {
+                    assert!(kinds::by_mime(mime).is_some(), "recipes/{id}: {mime} is not known");
+                }
             }
             described += 1;
         }
@@ -1112,6 +1145,57 @@ parameters = { place = "The town" }
         assert_eq!(names("/a/.profile"), ["editor"]);
     }
 
+    fn typed(id: &str, name: &str, types: &[&str]) -> App {
+        App::parse(
+            id,
+            &format!(
+                "name = {name:?}\nexec = {id:?}\nwindow = true\n\
+                 [actions.open]\ndescription = \"Opens one\"\n\
+                 args = [\"--\", \"{{file}}\"]\n\
+                 parameters = {{ file = \"The file\" }}\ntypes = {types:?}\n"
+            ),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn programs_open_files_by_their_kinds() {
+        let apps = vec![
+            typed("images", "Images", &["image/png", "image/jpeg"]),
+            typed("paint", "Paint", &["image/*"]),
+            typed("archives", "Archives", &["application/zip"]),
+            typed("editor", "Editor", &["text/*", "*"]),
+            opener("words", "Words", &["docx"]),
+        ];
+        let names = |name: &str, bytes: &[u8]| -> Vec<&str> {
+            let kind = kinds::detect(name, bytes);
+            openers_of(&apps, Path::new(name), kind)
+                .iter()
+                .map(|o| o.app.id.as_str())
+                .collect()
+        };
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+        // Its very kind first, the family's next, anything last; by the
+        // content, whatever the name says.
+        assert_eq!(names("a.png", png), ["images", "paint", "editor"]);
+        assert_eq!(names("a.dat", png), ["images", "paint", "editor"]);
+        assert_eq!(names("a", png), ["images", "paint", "editor"]);
+        // A kind of a zip: the program for its ending, then for zips.
+        assert_eq!(
+            names("a.docx", b"PK\x03\x04"),
+            ["words", "archives", "editor"]
+        );
+        assert_eq!(names("a.json", b"{}"), ["editor"]);
+        assert_eq!(names("a.png", b"not a picture"), ["editor"]);
+        // A file that is not there is its name's kind.
+        let kind = kinds::of(Path::new("/nowhere/a.png"));
+        assert_eq!(kind.mime, "image/png");
+        assert_eq!(
+            openers(&apps, Path::new("/nowhere/a.png"))[0].app.id,
+            "images"
+        );
+    }
+
     #[test]
     fn opening_files_is_declared_properly() {
         let parse = |action: &str| {
@@ -1143,6 +1227,21 @@ parameters = { place = "The town" }
                 "{bad}"
             );
         }
+        for bad in ["\"image\"", "\"Image/png\"", "\"*/png\"", "\"\""] {
+            assert!(
+                parse(&format!(
+                    "{base}parameters = {{ a = \"A\", b = \"B\" }}\noptional = [\"b\"]\ntypes = [{bad}]"
+                ))
+                .is_err(),
+                "{bad}"
+            );
+        }
+        assert!(
+            parse(&format!(
+                "{base}parameters = {{ a = \"A\", b = \"B\" }}\ntypes = [\"image/*\"]"
+            ))
+            .is_err()
+        );
         // Tools answer; they open no files.
         let tool = App::parse(
             "x",

@@ -26,9 +26,10 @@ window = true
 description = "Show what an archive holds"
 args = ["--", "{archive}"]
 parameters = { archive = "The archive, as a full path like /home/user/photos.zip" }
-# The files it opens this way: the file browser offers it for them.
-files = ["zip", "jar", "7z", "tar", "tar.gz", "tgz", "tar.bz2", "tbz2", "tbz", "tar.xz", "txz",
-         "tar.zst", "tzst", "gz", "bz2", "xz", "zst"]
+# The kinds of files it opens this way, and the kinds of them (a .tar.gz
+# is gzip, a .jar a zip): the file browser offers it for them.
+types = ["application/zip", "application/x-7z-compressed", "application/x-tar", "application/gzip",
+         "application/x-bzip2", "application/x-xz", "application/zstd"]
 
 [app.actions.extract]
 description = "Extract an archive into a folder"

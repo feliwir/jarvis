@@ -19,6 +19,7 @@ use gfx::TextStyle;
 use gfx::palette::*;
 use ui::*;
 
+use appinfo::kinds::{self, Kind};
 use listing::Entry;
 
 #[derive(Clone, Debug)]
@@ -74,6 +75,9 @@ struct Files {
     hidden: bool,
     /// The installed programs, for those that open a file.
     apps: Vec<appinfo::App>,
+    /// The kind of the file last asked about (the selected one): told
+    /// from its first bytes, so read once, not for every row.
+    kind: std::cell::RefCell<Option<(PathBuf, &'static Kind)>>,
     /// What opening a file did, or why it could not.
     notice: Option<String>,
     /// A narrow window shows the places instead of the list.
@@ -110,6 +114,7 @@ impl Files {
             search: None,
             hidden: false,
             apps: appinfo::installed(),
+            kind: Default::default(),
             notice: None,
             places_open: false,
         };
@@ -207,9 +212,35 @@ impl Files {
         }
     }
 
+    /// The kind of the file at `path`, read once while it is the one
+    /// asked about.
+    fn kind_of(&self, path: &Path) -> &'static Kind {
+        let mut known = self.kind.borrow_mut();
+        match &*known {
+            Some((at, kind)) if at == path => kind,
+            _ => {
+                let kind = kinds::of(path);
+                *known = Some((path.to_path_buf(), kind));
+                kind
+            }
+        }
+    }
+
     /// The programs that open the file at `path`, the first the usual one.
     fn openers(&self, path: &Path) -> Vec<appinfo::Opener<'_>> {
-        appinfo::openers(&self.apps, path)
+        appinfo::openers_of(&self.apps, path, self.kind_of(path))
+    }
+
+    /// What `entry` is, for people: a file's kind by its content.
+    fn kind_name(&self, entry: &Entry) -> String {
+        if entry.folder || entry.link {
+            return entry.kind().into();
+        }
+        let kind = self.kind_of(&entry.path);
+        if std::ptr::eq(kind, kinds::DATA) && entry.kind() == "Program" {
+            return "Program".into();
+        }
+        kind.name.into()
     }
 
     /// Opens the selected file in the program `which` of those that open
@@ -805,7 +836,7 @@ impl Files {
         }
         parts.extend([
             text_styled(entry.name.clone(), TextStyle::sans(TITLE).semibold(), TEXT),
-            fact("Kind", entry.kind().into()),
+            fact("Kind", self.kind_name(entry)),
         ]);
         if !entry.folder {
             parts.push(fact(
@@ -1142,6 +1173,23 @@ mod tests {
             zip.display().to_string()
         );
         assert!(app.openers(&root.join("notes.txt")).is_empty());
+        // By content: a PNG named wrongly opens in the program for PNGs,
+        // and says what it is.
+        std::fs::write(root.join("photo.dat"), b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR").unwrap();
+        let images = appinfo::App::parse(
+            "images",
+            "name = \"Images\"\nexec = \"images\"\nwindow = true\n\
+             [actions.open]\ndescription = \"Show a picture\"\n\
+             args = [\"--\", \"{picture}\"]\nparameters = { picture = \"The picture\" }\n\
+             types = [\"image/png\"]\n",
+        )
+        .unwrap();
+        app.apps.push(images);
+        let photo = root.join("photo.dat");
+        assert_eq!(app.openers(&photo)[0].app.name, "Images");
+        let entry = Entry::read(&photo).unwrap();
+        assert_eq!(app.kind_name(&entry), "PNG picture");
+        app.apps.pop();
         let (width, height) = app.size();
         let pixels = render(
             &app,
