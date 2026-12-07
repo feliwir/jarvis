@@ -2332,6 +2332,7 @@ version = "0.0.1"
 dependencies = [
  "candle-core",
  "candle-transformers",
+ "image",
  "tensor",
  "tract-onnx",
 ]

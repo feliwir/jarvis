@@ -14,10 +14,11 @@
 //! Tokenizing text is not done here.
 //!
 //! [`onnx`] runs small vision networks from ONNX files (convolutional
-//! ones: finding faces, telling them apart).
+//! ones); [`faces`] uses two of them to find faces and tell them apart.
 
 use std::fmt;
 
+pub mod faces;
 pub mod onnx;
 
 use tensor::source::WeightSource;

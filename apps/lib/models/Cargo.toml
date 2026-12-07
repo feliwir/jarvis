@@ -12,3 +12,4 @@ tensor = { path = "../tensor" }
 candle-core = { version = "0.11", default-features = false }
 candle-transformers = { version = "0.11", default-features = false }
 tract-onnx = "0.23"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
