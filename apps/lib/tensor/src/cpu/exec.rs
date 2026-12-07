@@ -375,6 +375,17 @@ fn compute(
         Op::Relu(x) => map_rows(cpu, &values[x.0], cols, |_, row| {
             row.iter_mut().for_each(|v| *v = v.max(0.0));
         }),
+        Op::Sigmoid(x) => map_rows(cpu, &values[x.0], cols, |_, row| {
+            row.iter_mut().for_each(|v| *v = 1.0 / (1.0 + (-*v).exp()));
+        }),
+        Op::ChannelAffine { x, scale, shift } => {
+            let (scale, shift) = (scale.values(), shift.values());
+            let rows = shape.rows();
+            map_rows(cpu, &values[x.0], cols, |r, row| {
+                let (a, b) = (scale[r / rows], shift[r / rows]);
+                row.iter_mut().for_each(|v| *v = *v * a + b);
+            })
+        }
         Op::Prelu { x, slope } => {
             let slope = slope.values();
             let rows = shape.rows();

@@ -1,6 +1,6 @@
 [package]
 name = "models"
-description = "Language models built from the tensor library's operations: Llama, Qwen2, Qwen3"
+description = "Models built from the tensor library's operations: Llama, Qwen2, Qwen3, and vision networks from ONNX files"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,3 +11,4 @@ tensor = { path = "../tensor" }
 [dev-dependencies]
 candle-core = { version = "0.11", default-features = false }
 candle-transformers = { version = "0.11", default-features = false }
+tract-onnx = "0.23"

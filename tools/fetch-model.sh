@@ -7,6 +7,11 @@
 # it), and SmolLM2-135M-Instruct (8 bits, about 145 MB), a small one for
 # quick tests. All are pinned to a revision and checked against a SHA-256.
 #
+# For faces: OpenCV's YuNet (finds faces, MIT) and SFace (tells who they
+# are, Apache-2.0), and in disk/pictures/portraits public-domain portraits
+# from Wikimedia Commons (two of one person, one of another) that the
+# face tests use and the image viewer can be tried on.
+#
 # The next `cargo run-x86` copies new files from disk/ onto the data disk
 # (when no other machine has it open).
 set -euo pipefail
@@ -15,15 +20,19 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 models="$root/disk/models"
 mkdir -p "$models"
 
+portraits="$root/disk/pictures/portraits"
+mkdir -p "$portraits"
+
+# fetch URL FILE SHA256 [FOLDER]: into FOLDER (disk/models if not given).
 fetch() {
-    local url=$1 file=$2 sha=$3
-    if [ -f "$models/$file" ] && echo "$sha  $models/$file" | sha256sum --quiet -c -; then
+    local url=$1 file=$2 sha=$3 dir=${4:-$models}
+    if [ -f "$dir/$file" ] && echo "$sha  $dir/$file" | sha256sum --quiet -c -; then
         return
     fi
     echo "fetching $file"
-    curl -sSfL -o "$models/$file.partial" "$url"
-    echo "$sha  $models/$file.partial" | sha256sum --quiet -c -
-    mv "$models/$file.partial" "$models/$file"
+    curl -sSfL -A "jarvis-fetch-model" -o "$dir/$file.partial" "$url"
+    echo "$sha  $dir/$file.partial" | sha256sum --quiet -c -
+    mv "$dir/$file.partial" "$dir/$file"
 }
 
 fetch https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/a06e946bb6b655725eafa393f4a9745d460374c9/Qwen3-4B-Instruct-2507-Q4_K_M.gguf \
@@ -44,3 +53,18 @@ fetch https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/09816a
 fetch https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/resolve/12fd25f77366fa6b3b4b768ec3050bf629380bac/tokenizer.json \
     smollm2-135m-instruct-tokenizer.json \
     9ca9acddb6525a194ec8ac7a87f24fbba7232a9a15ffa1af0c1224fcd888e47c
+fetch https://huggingface.co/opencv/face_detection_yunet/resolve/3cc26e7f1014a5ee5d74a42acee58bafc9d0a310/face_detection_yunet_2023mar.onnx \
+    face_detection_yunet_2023mar.onnx \
+    8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4
+fetch https://huggingface.co/opencv/face_recognition_sface/resolve/3d7082438a6e4551e840c9b2bb60b71e8da4b524/face_recognition_sface_2021dec.onnx \
+    face_recognition_sface_2021dec.onnx \
+    0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79
+fetch https://upload.wikimedia.org/wikipedia/commons/8/8d/President_Barack_Obama.jpg \
+    obama-2012.jpg \
+    744dd848fbb0584229169e01c4944664957c62495fb9e8af514a088ebca43e19 "$portraits"
+fetch https://upload.wikimedia.org/wikipedia/commons/5/5d/Barack_Obama_family_portrait_2011.jpg \
+    obama-family-2011.jpg \
+    eb5a6a6a217c8b7bb398088789843e41ea3df28d91bbeffe8653ec645b83038c "$portraits"
+fetch https://upload.wikimedia.org/wikipedia/commons/6/68/Joe_Biden_presidential_portrait.jpg \
+    biden-2021.jpg \
+    563f24c3a1a7392bb7f96831ba0ee8e7d53755ac9c053e9eeb520530542cc051 "$portraits"

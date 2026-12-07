@@ -666,13 +666,19 @@ mod image_tests {
             -4.0, 0.0, 0.0, 0.0,
         ];
         let slope = upload(&cpu, 1, 2, &[0.5, 0.25]);
+        let (scale, shift) = (
+            upload(&cpu, 1, 2, &[2.0, -1.0]),
+            upload(&cpu, 1, 2, &[1.0, 0.5]),
+        );
         let mut graph = Graph::new();
         let input = graph.input(Shape([2, 4, 4]));
         let relu = graph.relu(input);
         let prelu = graph.prelu(input, &slope);
         let pooled = graph.max_pool2d(input, 2, 2);
         let up = graph.upsample(pooled, 2);
-        for v in [relu, prelu, pooled, up] {
+        let affine = graph.channel_affine(input, &scale, &shift);
+        let sigmoid = graph.sigmoid(input);
+        for v in [relu, prelu, pooled, up, affine, sigmoid] {
             graph.output(v);
         }
         let out = cpu.run(&graph, &[&x]);
@@ -683,5 +689,8 @@ mod image_tests {
         assert_eq!(graph.shape(up), Shape([2, 4, 4]));
         assert_eq!(out[3][..8], [5.0, 5.0, 7.0, 7.0, 5.0, 5.0, 7.0, 7.0]);
         assert_eq!(out[3][28..32], [3.0, 3.0, 3.0, 3.0]);
+        assert_eq!(out[4][..2], [-1.0, 5.0]);
+        assert_eq!(out[4][16..18], [2.5, 2.5]);
+        assert!((out[5][1] - 1.0 / (1.0 + (-2.0f32).exp())).abs() < 1e-6);
     }
 }

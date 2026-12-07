@@ -506,6 +506,8 @@ pub(super) fn run<'a>(gpu: &Gpu, graph: &'a Graph<'a, Gpu>, inputs: &[&[f32]]) -
             }
             Op::Conv2d { .. }
             | Op::Relu(_)
+            | Op::Sigmoid(_)
+            | Op::ChannelAffine { .. }
             | Op::Prelu { .. }
             | Op::MaxPool2d { .. }
             | Op::Upsample { .. } => {

@@ -163,6 +163,15 @@ pub enum Op<'a, B: Backend + ?Sized> {
     },
     /// Each element, or 0 if below.
     Relu(Var),
+    /// `1 / (1 + e^-x)` of each element.
+    Sigmoid(Var),
+    /// Each channel (as for [`Op::Conv2d`]) times its `scale`, plus its
+    /// `shift`, both `[1, channels]`: a batch norm.
+    ChannelAffine {
+        x: Var,
+        scale: &'a B::Weight,
+        shift: &'a B::Weight,
+    },
     /// Each element, or times its channel's `slope` (`[1, channels]`) if
     /// below 0; channels as for [`Op::Conv2d`].
     Prelu {
@@ -215,6 +224,8 @@ impl<B: Backend + ?Sized> Op<'_, B> {
             | Op::WriteCache { x, .. }
             | Op::Conv2d { x, .. }
             | Op::Relu(x)
+            | Op::Sigmoid(x)
+            | Op::ChannelAffine { x, .. }
             | Op::Prelu { x, .. }
             | Op::MaxPool2d { x, .. }
             | Op::Upsample { x, .. } => vec![*x],
@@ -250,6 +261,8 @@ impl<B: Backend + ?Sized> Op<'_, B> {
             Op::WriteCache { .. } => "write_cache",
             Op::Conv2d { .. } => "conv2d",
             Op::Relu(_) => "relu",
+            Op::Sigmoid(_) => "sigmoid",
+            Op::ChannelAffine { .. } => "channel_affine",
             Op::Prelu { .. } => "prelu",
             Op::MaxPool2d { .. } => "max_pool2d",
             Op::Upsample { .. } => "upsample",
@@ -383,6 +396,12 @@ impl<'a, B: Backend + ?Sized> Graph<'a, B> {
                         conv,
                     },
                     Op::Relu(x) => Op::Relu(x),
+                    Op::Sigmoid(x) => Op::Sigmoid(x),
+                    Op::ChannelAffine { x, scale, shift } => Op::ChannelAffine {
+                        x,
+                        scale: weight(scale),
+                        shift: weight(shift),
+                    },
                     Op::Prelu { x, slope } => Op::Prelu {
                         x,
                         slope: weight(slope),
@@ -633,6 +652,22 @@ where
     pub fn relu(&mut self, x: Var) -> Var {
         let shape = self.shape(x);
         self.push(Op::Relu(x), shape)
+    }
+
+    pub fn sigmoid(&mut self, x: Var) -> Var {
+        let shape = self.shape(x);
+        self.push(Op::Sigmoid(x), shape)
+    }
+
+    /// See [`Op::ChannelAffine`].
+    pub fn channel_affine(&mut self, x: Var, scale: &'a B::Weight, shift: &'a B::Weight) -> Var {
+        let shape = self.shape(x);
+        let channels = (1, shape.batch());
+        assert!(
+            scale.dims() == channels && shift.dims() == channels,
+            "channel_affine: {shape:?}"
+        );
+        self.push(Op::ChannelAffine { x, scale, shift }, shape)
     }
 
     /// See [`Op::Prelu`].
