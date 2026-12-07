@@ -1,0 +1,31 @@
+[package]
+version = "0.0.1"
+description = "An image viewer that turns, mirrors and crops pictures"
+
+[source]
+# Jarvis's own: built from this repository.
+path = "apps/bin/images"
+
+[build]
+template = "cargo"
+
+[build.cargo]
+package = "images"
+
+# How it is found and opened (see the appinfo library): installed as
+# /share/apps/images.toml.
+[app]
+name = "Image Viewer"
+description = "Look at pictures and photos the right way up (JPEG, PNG, GIF, WebP, TIFF, BMP and more), go through a folder of them, and turn, mirror or crop them"
+keywords = ["image", "picture", "photo", "viewer", "jpeg", "png", "gif", "rotate", "crop"]
+exec = "images"
+window = true
+
+# What the assistant can open it showing (see the appinfo library).
+[app.actions.open]
+description = "Show a picture"
+args = ["--", "{picture}"]
+parameters = { picture = "The picture, as a full path like /home/user/photo.jpg" }
+# The files it opens this way: the file browser offers it for them.
+files = ["jpg", "jpeg", "jpe", "jfif", "png", "apng", "gif", "webp", "bmp", "dib", "ico", "tif", "tiff",
+         "tga", "pbm", "pgm", "ppm", "pnm", "pam", "qoi", "hdr", "exr", "dds", "ff"]

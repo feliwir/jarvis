@@ -2,4 +2,4 @@
 [package]
 version = "0.0.1"
 description = "The graphical desktop and its programs"
-dependencies = ["desktop", "assistant", "terminal", "files", "calculator", "clock", "processes", "weather", "archives", "editor"]
+dependencies = ["desktop", "assistant", "terminal", "files", "calculator", "clock", "processes", "weather", "archives", "editor", "images"]

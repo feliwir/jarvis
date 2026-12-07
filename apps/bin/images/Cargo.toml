@@ -1,0 +1,21 @@
+[package]
+name = "images"
+description = "Shows pictures, and rotates, flips and crops them, honouring their EXIF orientation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+gfx = { path = "../../lib/gfx" }
+ui = { path = "../../lib/ui" }
+# All in Rust. Not AVIF: decoding it takes dav1d, in C.
+image = { version = "0.25.10", default-features = false, features = ["rayon", "bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "tga", "tiff", "webp"] }
+kamadak-exif = "0.6.2"
+
+[build-dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+clap_mangen = "0.3.4"
+
+[dev-dependencies]
+png = "0.17"
