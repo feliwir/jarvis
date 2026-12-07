@@ -1,0 +1,11 @@
+[package]
+name = "library"
+description = "The user's library of people, photos and faces, in one SQLite database"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rusqlite = { version = "0.43", features = ["bundled"] }
+# Pure Rust: no C or assembly to build for Jarvis.
+blake3 = { version = "1.8", features = ["pure"] }
