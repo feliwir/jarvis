@@ -559,7 +559,15 @@ editing itself is tested on the host.
   threads). With a virtio GPU the screen's driver shows them, at the size
   the screen would like or `resolution=WIDTHxHEIGHT` on the kernel command
   line asks for (`cargo run-x86 -- desktop resolution=1920x1080`), and the
-  host draws the pointer; the size does not follow the host's window. The
+  host draws the pointer; the size does not follow the host's window.
+  Everything is sized in units, and the screen says how many pixels a
+  unit is: `scale=NUMBER` on the kernel command line sets it at start
+  (`cargo run-x86 -- desktop resolution=720x1440 scale=2` is a phone's
+  screen), and the Super key with `=`, `-` or `0` changes it while the
+  desktop runs, in quarters; windows draw again as fine as the screen.
+  On a screen less than 600 units wide or 480 high a window fills the
+  screen instead of floating ([docs/design.md](docs/design.md) has the
+  rules). The
   desktop and its programs draw nothing on a GPU yet, though programs can
   use the host's through Vulkan (`JARVIS_GPU=venus`). Without one the desktop uses the
   firmware's framebuffer at the size it set. The desktop has no

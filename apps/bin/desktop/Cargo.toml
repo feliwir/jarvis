@@ -11,7 +11,7 @@ gfx = { path = "../../lib/gfx", features = ["gpu"] }
 ui = { path = "../../lib/ui" }
 appinfo = { path = "../../lib/appinfo" }
 wayland-server = "0.31"
-wayland-protocols = { version = "0.32", features = ["server"] }
+wayland-protocols = { version = "0.32", features = ["server", "staging"] }
 rustix = { version = "1", features = ["fs", "mm", "event", "net"] }
 
 [target.'cfg(target_os = "redox")'.dependencies]
@@ -24,4 +24,4 @@ wgpu-hal = { version = "30", default-features = false, features = ["vulkan"] }
 [dev-dependencies]
 # The tests' own Wayland client.
 wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }

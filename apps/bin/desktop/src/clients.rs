@@ -3,15 +3,26 @@
 //!
 //! Offered: `wl_compositor`, `wl_subcompositor` (see `subsurfaces`),
 //! `wl_shm` (ARGB8888 and XRGB8888), `wl_seat` (pointer and keyboard),
-//! `wl_output` and `xdg_wm_base` (toplevel windows; popups are refused
-//! for now). A surface's contents are copied
-//! out of its buffer at commit and the buffer released at once, so
-//! clients may reuse it straight away.
+//! `wl_output`, `xdg_wm_base` (toplevel windows; popups are refused
+//! for now), and `wp_fractional_scale_manager_v1` with `wp_viewporter`.
+//! A surface's contents are copied out of its buffer at commit and the
+//! buffer released at once, so clients may reuse it straight away.
+//!
+//! Everything a client is told and tells is in units, as Wayland has it
+//! (its "surface coordinates"); only buffers are in pixels. A client
+//! that takes the screen's scale (`wp_fractional_scale_v1`, or the whole
+//! number `wl_output` gives) draws a buffer that many times finer and
+//! says what size it is shown at (`wp_viewport`, `set_buffer_scale`);
+//! one that does not is shown a unit for each pixel, stretched.
 
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Mutex;
 
-use gfx::{Image, Point, Rect};
+use gfx::{Image, Point, Rect, Size};
+use wayland_protocols::wp::fractional_scale::v1::server::{
+    wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+};
+use wayland_protocols::wp::viewporter::server::{wp_viewport, wp_viewporter};
 use wayland_protocols::xdg::shell::server::{
     xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
@@ -47,7 +58,71 @@ pub fn create_globals(handle: &DisplayHandle, screen: &Screen) {
         3,
         (screen.width, screen.height),
     );
-    handle.create_global::<Desktop, xdg_wm_base::XdgWmBase, ()>(2, ());
+    // 4: windows are told how much room there is (`configure_bounds`).
+    handle.create_global::<Desktop, xdg_wm_base::XdgWmBase, ()>(4, ());
+    handle
+        .create_global::<Desktop, wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, ()>(
+            1,
+            (),
+        );
+    handle.create_global::<Desktop, wp_viewporter::WpViewporter, ()>(1, ());
+}
+
+/// How a surface's buffer is shown: what the client said of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shown {
+    /// The size in units (`wp_viewport.set_destination`), if it said.
+    destination: Option<Size>,
+    /// Else: this many pixels of the buffer a unit
+    /// (`wl_surface.set_buffer_scale`).
+    buffer_scale: f64,
+}
+
+impl Default for Shown {
+    fn default() -> Self {
+        Self {
+            destination: None,
+            buffer_scale: 1.0,
+        }
+    }
+}
+
+impl Shown {
+    /// The size in units of a surface whose buffer is `pixels` large.
+    pub fn size(&self, pixels: Size) -> Size {
+        self.destination
+            .unwrap_or(Size::new(pixels.width, pixels.height) / self.buffer_scale)
+    }
+
+    /// `rect`, a part of a buffer `pixels` large, in the surface's units.
+    pub fn units(&self, rect: Rect, pixels: Size) -> Rect {
+        let size = self.size(pixels);
+        if pixels.is_zero_area() {
+            return Rect::ZERO;
+        }
+        let (x, y) = (size.width / pixels.width, size.height / pixels.height);
+        Rect::new(rect.x0 * x, rect.y0 * y, rect.x1 * x, rect.y1 * y)
+    }
+
+    /// `rect`, in the surface's units, in the pixels of its buffer.
+    fn pixels(&self, rect: Rect, pixels: Size) -> Rect {
+        let size = self.size(pixels);
+        if size.is_zero_area() {
+            return Rect::ZERO;
+        }
+        let (x, y) = (pixels.width / size.width, pixels.height / size.height);
+        Rect::new(rect.x0 * x, rect.y0 * y, rect.x1 * x, rect.y1 * y).expand()
+    }
+}
+
+/// The box `x, y, width, height` as a rectangle.
+fn boxed(x: i32, y: i32, width: i32, height: i32) -> Rect {
+    Rect::new(
+        x as f64,
+        y as f64,
+        x as f64 + width as f64,
+        y as f64 + height as f64,
+    )
 }
 
 // ---- surfaces ----
@@ -57,8 +132,12 @@ pub fn create_globals(handle: &DisplayHandle, screen: &Screen) {
 pub struct Pending {
     buffer: Option<Option<wl_buffer::WlBuffer>>,
     callbacks: Vec<wl_callback::WlCallback>,
-    /// What changed in the surface, in its own coordinates.
+    /// What changed, in the buffer's pixels (`damage_buffer`).
     damage: Option<Rect>,
+    /// What changed, in the surface's units (`damage`).
+    damage_units: Option<Rect>,
+    /// How its buffer is shown; this stays from commit to commit.
+    shown: Shown,
 }
 
 pub struct SurfaceData(Mutex<Pending>);
@@ -125,26 +204,26 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for Desktop {
         let mut pending = data.0.lock().unwrap();
         match request {
             wl_surface::Request::Attach { buffer, .. } => pending.buffer = Some(buffer),
-            // Surface and buffer coordinates are the same: no scaling.
-            wl_surface::Request::Damage {
-                x,
-                y,
-                width,
-                height,
-            }
-            | wl_surface::Request::DamageBuffer {
+            wl_surface::Request::DamageBuffer {
                 x,
                 y,
                 width,
                 height,
             } => {
-                let rect = Rect::new(
-                    x as f64,
-                    y as f64,
-                    x as f64 + width as f64,
-                    y as f64 + height as f64,
-                );
+                let rect = boxed(x, y, width, height);
                 pending.damage = Some(pending.damage.map_or(rect, |d| d.union(rect)));
+            }
+            wl_surface::Request::Damage {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                let rect = boxed(x, y, width, height);
+                pending.damage_units = Some(pending.damage_units.map_or(rect, |d| d.union(rect)));
+            }
+            wl_surface::Request::SetBufferScale { scale } => {
+                pending.shown.buffer_scale = scale.max(1) as f64;
             }
             wl_surface::Request::Frame { callback } => {
                 pending.callbacks.push(data_init.init(callback, ()));
@@ -156,10 +235,21 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for Desktop {
                     .entry(surface.id())
                     .or_default()
                     .extend(callbacks);
-                let damage = pending.damage.take();
+                let shown = pending.shown;
                 let buffer = pending.buffer.take();
+                // All that changed, in the buffer's pixels.
+                let mut damage = pending.damage.take();
+                if let Some(units) = pending.damage_units.take()
+                    && let Some(pixels) = buffer
+                        .as_ref()
+                        .and_then(|b| b.as_ref())
+                        .and_then(buffer_size)
+                {
+                    let rect = shown.pixels(units, pixels);
+                    damage = Some(damage.map_or(rect, |d| d.union(rect)));
+                }
                 drop(pending);
-                if desktop.commit_subsurface(surface, buffer.clone(), damage) {
+                if desktop.commit_subsurface(surface, buffer.clone(), damage, shown) {
                     return;
                 }
                 if let Some(buffer) = buffer {
@@ -177,9 +267,11 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for Desktop {
                     if let Some(buffer) = &buffer {
                         buffer.release();
                     }
+                    let pixels = image.as_ref().map_or(Size::ZERO, Image::size);
                     if let Some(window) = desktop.window_mut(&surface.id()) {
                         window.mapped = image.is_some();
                         window.image = image;
+                        window.shown = shown;
                     }
                     let after = desktop
                         .window_mut(&surface.id())
@@ -188,7 +280,11 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for Desktop {
                     match (before, after, damage) {
                         // Same place and size: only what the client changed.
                         (Some(before), Some(after), Some(damage)) if before == after => {
-                            let changed = damage
+                            // A pixel more: a stretched picture's pixels
+                            // reach into their neighbours.
+                            let changed = shown
+                                .units(damage, pixels)
+                                .inflate(1.0, 1.0)
                                 .intersect(Rect::from_origin_size(Point::ORIGIN, after.size()));
                             if !changed.is_zero_area() {
                                 desktop.damage(changed + after.origin().to_vec2());
@@ -280,6 +376,12 @@ pub struct BufferData {
     height: u32,
     stride: usize,
     opaque: bool,
+}
+
+/// A buffer's size in pixels.
+fn buffer_size(buffer: &wl_buffer::WlBuffer) -> Option<Size> {
+    let data = buffer.data::<BufferData>()?;
+    Some(Size::new(data.width as f64, data.height as f64))
 }
 
 /// A buffer's pixels as a picture, if they are where it says. With the
@@ -502,7 +604,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Desktop {
 
 impl GlobalDispatch<wl_output::WlOutput, (u32, u32)> for Desktop {
     fn bind(
-        _: &mut Self,
+        desktop: &mut Self,
         _: &DisplayHandle,
         _: &Client,
         resource: New<wl_output::WlOutput>,
@@ -527,10 +629,22 @@ impl GlobalDispatch<wl_output::WlOutput, (u32, u32)> for Desktop {
             60_000,
         );
         if output.version() >= 2 {
-            output.scale(1);
+            output.scale(whole_scale(desktop.screen.scale));
             output.done();
         }
+        desktop.outputs.push(output);
     }
+}
+
+/// The scale for clients that take only whole ones: the next above, so
+/// what they draw is made smaller, not larger, to fit.
+pub fn whole_scale(scale: f64) -> i32 {
+    scale.ceil().max(1.0) as i32
+}
+
+/// A scale as `wp_fractional_scale_v1` sends it: in 120ths.
+pub fn scale_in_120ths(scale: f64) -> u32 {
+    (scale * 120.0).round().max(1.0) as u32
 }
 
 impl Dispatch<wl_output::WlOutput, ()> for Desktop {
@@ -543,6 +657,123 @@ impl Dispatch<wl_output::WlOutput, ()> for Desktop {
         _: &DisplayHandle,
         _: &mut DataInit<'_, Self>,
     ) {
+    }
+
+    fn destroyed(desktop: &mut Self, _: ClientId, output: &wl_output::WlOutput, _: &()) {
+        desktop.outputs.retain(|one| one != output);
+    }
+}
+
+// ---- scale ----
+
+impl GlobalDispatch<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, ()> for Desktop {
+    fn bind(
+        _: &mut Self,
+        _: &DisplayHandle,
+        _: &Client,
+        resource: New<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
+        _: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, ()> for Desktop {
+    fn request(
+        desktop: &mut Self,
+        _: &Client,
+        _: &wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+        request: wp_fractional_scale_manager_v1::Request,
+        _: &(),
+        _: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        // One screen: every surface is told its scale, now and whenever
+        // it changes (`Desktop::set_scale`).
+        if let wp_fractional_scale_manager_v1::Request::GetFractionalScale { id, .. } = request {
+            let told = data_init.init(id, ());
+            told.preferred_scale(scale_in_120ths(desktop.screen.scale));
+            desktop.scales.push(told);
+        }
+    }
+}
+
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for Desktop {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        _: wp_fractional_scale_v1::Request,
+        _: &(),
+        _: &DisplayHandle,
+        _: &mut DataInit<'_, Self>,
+    ) {
+    }
+
+    fn destroyed(
+        desktop: &mut Self,
+        _: ClientId,
+        told: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        _: &(),
+    ) {
+        desktop.scales.retain(|one| one != told);
+    }
+}
+
+impl GlobalDispatch<wp_viewporter::WpViewporter, ()> for Desktop {
+    fn bind(
+        _: &mut Self,
+        _: &DisplayHandle,
+        _: &Client,
+        resource: New<wp_viewporter::WpViewporter>,
+        _: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<wp_viewporter::WpViewporter, ()> for Desktop {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &wp_viewporter::WpViewporter,
+        request: wp_viewporter::Request,
+        _: &(),
+        _: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let wp_viewporter::Request::GetViewport { id, surface } = request {
+            data_init.init(id, surface);
+        }
+    }
+}
+
+impl Dispatch<wp_viewport::WpViewport, wl_surface::WlSurface> for Desktop {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &wp_viewport::WpViewport,
+        request: wp_viewport::Request,
+        surface: &wl_surface::WlSurface,
+        _: &DisplayHandle,
+        _: &mut DataInit<'_, Self>,
+    ) {
+        let Some(data) = surface.data::<SurfaceData>() else {
+            return;
+        };
+        let mut pending = data.0.lock().unwrap();
+        match request {
+            // -1, -1 unsets it. A source rectangle is not taken: the
+            // whole buffer is shown. It holds from the next commit.
+            wp_viewport::Request::SetDestination { width, height } => {
+                pending.shown.destination =
+                    (width > 0 && height > 0).then(|| Size::new(width as f64, height as f64));
+            }
+            wp_viewport::Request::Destroy => pending.shown.destination = None,
+            _ => {}
+        }
     }
 }
 
@@ -620,12 +851,13 @@ impl Dispatch<xdg_surface::XdgSurface, wl_surface::WlSurface> for Desktop {
                     title: String::new(),
                     position: gfx::Point::ORIGIN,
                     image: None,
+                    shown: Shown::default(),
+                    filled: false,
                     mapped: false,
                 });
-                // Any size the client likes; then it draws.
-                toplevel.configure(0, 0, Vec::new());
-                let serial = desktop.next_serial();
-                xdg.configure(serial);
+                // Any size the client likes, or the screen's on a small
+                // one; then it draws.
+                desktop.configure(&surface.id());
                 desktop.focus(surface);
             }
             xdg_surface::Request::GetPopup { .. } => {
@@ -669,5 +901,47 @@ impl Dispatch<xdg_toplevel::XdgToplevel, wl_surface::WlSurface> for Desktop {
         surface: &wl_surface::WlSurface,
     ) {
         desktop.remove_surface(&surface.id());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_buffer_is_shown_at_a_size_in_units() {
+        let pixels = Size::new(1080.0, 720.0);
+        // Nothing said: a unit a pixel.
+        assert_eq!(Shown::default().size(pixels), pixels);
+        // A whole scale; and a size said outright, which wins.
+        let twice = Shown {
+            destination: None,
+            buffer_scale: 2.0,
+        };
+        assert_eq!(twice.size(pixels), Size::new(540.0, 360.0));
+        let said = Shown {
+            destination: Some(Size::new(720.0, 480.0)),
+            buffer_scale: 2.0,
+        };
+        assert_eq!(said.size(pixels), Size::new(720.0, 480.0));
+        // What changed, from pixels to units and back.
+        let changed = Rect::new(150.0, 30.0, 300.0, 60.0);
+        assert_eq!(
+            said.units(changed, pixels),
+            Rect::new(100.0, 20.0, 200.0, 40.0)
+        );
+        assert_eq!(
+            said.pixels(Rect::new(100.0, 20.0, 200.0, 40.0), pixels),
+            changed
+        );
+    }
+
+    #[test]
+    fn scales_go_out_whole_and_in_120ths() {
+        assert_eq!(whole_scale(1.0), 1);
+        assert_eq!(whole_scale(1.25), 2);
+        assert_eq!(whole_scale(2.0), 2);
+        assert_eq!(scale_in_120ths(1.5), 180);
+        assert_eq!(scale_in_120ths(1.75), 210);
     }
 }

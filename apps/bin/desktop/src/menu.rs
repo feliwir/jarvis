@@ -49,6 +49,9 @@ pub struct Menu {
     selected: usize,
     /// The first of `found` shown.
     first: usize,
+    /// How wide the screen is, in units, if the desktop said: the panel
+    /// is no wider.
+    pub screen_width: f64,
 }
 
 impl Menu {
@@ -89,14 +92,20 @@ impl Menu {
         self.found.len().clamp(1, fit)
     }
 
-    /// The panel, below the bar's left end, on a screen `height` tall.
+    /// The panel, below the bar's left end, on a screen `height` tall:
+    /// no wider than the screen.
     pub fn rect(&self, height: f64) -> Rect {
         let top = crate::BAR + SPACE_1;
         let rows = self.rows(height) as f64;
         Rect::new(
             SPACE_2,
             top,
-            SPACE_2 + WIDTH,
+            SPACE_2
+                + if self.screen_width > 0.0 {
+                    WIDTH.min(self.screen_width - 2.0 * SPACE_2)
+                } else {
+                    WIDTH
+                },
             top + PAD + FIELD + PAD + rows * ROW + PAD,
         )
     }

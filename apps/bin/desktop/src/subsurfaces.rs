@@ -18,7 +18,7 @@ use wayland_server::protocol::{wl_buffer, wl_subcompositor, wl_subsurface, wl_su
 use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
 
 use crate::Desktop;
-use crate::clients::read_buffer;
+use crate::clients::{Shown, read_buffer};
 
 /// A surface with the subsurface role.
 pub struct Sub {
@@ -29,12 +29,23 @@ pub struct Sub {
     /// From `set_position`, for the parent's next commit.
     next_position: Option<Point>,
     pub image: Option<Image>,
+    /// How its picture is shown, as it last said.
+    pub shown: Shown,
     /// Commits wait for the parent's (on its own account; an ancestor
     /// can make it so too, see [`Subsurfaces::synchronized`]).
     sync: bool,
     /// What it committed while synchronized: a new picture (`None`
     /// inside: none, so not shown), for its parent's next commit.
     cached: Option<Option<Option<Image>>>,
+}
+
+impl Sub {
+    /// Its size in units, if it has a picture.
+    pub fn size(&self) -> Option<Size> {
+        self.image
+            .as_ref()
+            .map(|image| self.shown.size(image.size()))
+    }
 }
 
 /// The order of a surface and its subsurfaces, back to front, the
@@ -117,26 +128,27 @@ impl Subsurfaces {
     }
 }
 
-/// Draws `id` (whose own picture is `own`) with its subsurfaces, its top
-/// left corner at `origin`.
+/// Draws `id` (whose own picture is `own`, shown at that size in units)
+/// with its subsurfaces, its top left corner at `origin`.
 pub fn draw(
     canvas: &mut Canvas,
     subs: &Subsurfaces,
     id: &ObjectId,
-    own: Option<&Image>,
+    own: Option<(&Image, Size)>,
     origin: Point,
 ) {
-    let Some(stack) = subs.stacks.get(id) else {
-        if let Some(image) = own {
-            canvas.image(image, origin);
+    let own = |canvas: &mut Canvas| {
+        if let Some((image, size)) = own {
+            canvas.image_in(image, Rect::from_origin_size(origin, size));
         }
+    };
+    let Some(stack) = subs.stacks.get(id) else {
+        own(canvas);
         return;
     };
     for entry in &stack.current {
         if entry == id {
-            if let Some(image) = own {
-                canvas.image(image, origin);
-            }
+            own(canvas);
         } else if let Some(sub) = subs.get(entry)
             && let Some(image) = &sub.image
         {
@@ -144,7 +156,7 @@ pub fn draw(
                 canvas,
                 subs,
                 entry,
-                Some(image),
+                Some((image, sub.shown.size(image.size()))),
                 origin + sub.position.to_vec2(),
             );
         }
@@ -171,11 +183,11 @@ pub fn surface_at(
                 return Some(surface.clone());
             }
         } else if let Some(sub) = subs.get(entry)
-            && let Some(image) = &sub.image
+            && let Some(size) = sub.size()
             && let Some(found) = surface_at(
                 subs,
                 &sub.surface,
-                image.size(),
+                size,
                 origin + sub.position.to_vec2(),
                 at,
             )
@@ -202,8 +214,8 @@ impl Desktop {
     fn shown_rect(&self, id: &ObjectId) -> Option<Rect> {
         let origin = self.origin(id)?;
         let size = match self.windows.iter().find(|w| &w.surface.id() == id) {
-            Some(window) => window.image.as_ref()?.size(),
-            None => self.subsurfaces.get(id)?.image.as_ref()?.size(),
+            Some(window) => window.size()?,
+            None => self.subsurfaces.get(id)?.size()?,
         };
         Some(Rect::from_origin_size(origin, size))
     }
@@ -233,10 +245,18 @@ impl Desktop {
         surface: &wl_surface::WlSurface,
         buffer: Option<Option<wl_buffer::WlBuffer>>,
         damage: Option<Rect>,
+        shown: Shown,
     ) -> bool {
         let id = surface.id();
-        if self.subsurfaces.get(&id).is_none() {
+        let Some(sub) = self.subsurfaces.get_mut(&id) else {
             return false;
+        };
+        // Where it was, before it is shown another way.
+        let was = sub.shown;
+        let resized = was != shown;
+        if resized {
+            self.damage_tree(&id);
+            self.subsurfaces.get_mut(&id).unwrap().shown = shown;
         }
         if self.subsurfaces.synchronized(&id) {
             if let Some(buffer) = buffer {
@@ -276,12 +296,20 @@ impl Desktop {
             self.subsurfaces.get_mut(&id).unwrap().image = image;
         }
         let after = self.tree_bounds(&id);
+        let pixels = self
+            .subsurfaces
+            .get(&id)
+            .and_then(|sub| sub.image.as_ref())
+            .map_or(Size::ZERO, Image::size);
         match (before, after, damage) {
             // Same place and size: only what the client changed.
             (Some(before), Some(after), Some(damage))
-                if before == after && self.subsurfaces.children(&id).is_empty() =>
+                if before == after && !resized && self.subsurfaces.children(&id).is_empty() =>
             {
-                let changed = damage.intersect(Rect::from_origin_size(Point::ORIGIN, after.size()));
+                let changed = shown
+                    .units(damage, pixels)
+                    .inflate(1.0, 1.0)
+                    .intersect(Rect::from_origin_size(Point::ORIGIN, after.size()));
                 if !changed.is_zero_area() {
                     self.damage(changed + after.origin().to_vec2());
                 }
@@ -393,6 +421,7 @@ impl Dispatch<wl_subcompositor::WlSubcompositor, ()> for Desktop {
             position: Point::ORIGIN,
             next_position: None,
             image: None,
+            shown: Shown::default(),
             sync: true,
             cached: None,
         });

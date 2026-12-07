@@ -9,6 +9,15 @@
 //! (keyboard); a click focuses and raises a window, and a window's
 //! `move` request (its title bar) drags it.
 //!
+//! Everything here is placed and drawn in units; the screen says how
+//! many pixels a unit is (`Screen::scale`), and only drawing and the
+//! pointer's picture turn units into pixels. The scale can change while
+//! the desktop runs (`Desktop::set_scale`; the logo key with `=`, `-` or
+//! `0`, until there is a setting for it): windows are told, and draw
+//! again as fine as the screen. On a screen less than 600 units wide, or
+//! less than 480 high, a window fills the screen below the bar instead
+//! of floating.
+//!
 //! The top bar's Jarvis button, or the logo (Super) key tapped alone,
 //! opens the programs menu (`menu`): the installed programs, found by
 //! typing, opened with Enter or a click.
@@ -42,9 +51,10 @@ use std::time::{Duration, Instant};
 
 use gfx::palette::*;
 use gfx::{Canvas, Color, Fonts, Image, Point, Rect, Size, TextStyle};
+use wayland_protocols::wp::fractional_scale::v1::server::wp_fractional_scale_v1;
 use wayland_protocols::xdg::shell::server::{xdg_surface, xdg_toplevel};
 use wayland_server::backend::ObjectId;
-use wayland_server::protocol::{wl_callback, wl_keyboard, wl_pointer, wl_surface};
+use wayland_server::protocol::{wl_callback, wl_keyboard, wl_output, wl_pointer, wl_surface};
 use wayland_server::{Display, ListeningSocket, Resource};
 
 use screen::Screen;
@@ -54,6 +64,14 @@ const BAR: f64 = 32.0;
 /// The logo (Super) keys, Linux's `KEY_LEFTMETA` and `KEY_RIGHTMETA`.
 const KEY_LEFTMETA: u32 = 125;
 const KEY_RIGHTMETA: u32 = 126;
+/// With the logo key held: a finer scale, a coarser one, and 1.
+const KEY_0: u32 = 11;
+const KEY_MINUS: u32 = 12;
+const KEY_EQUAL: u32 = 13;
+/// How much the logo key with `=` or `-` changes the scale.
+const SCALE_STEP: f64 = 0.25;
+/// Room kept between a floating window and the screen's edge.
+const EDGE: f64 = 16.0;
 /// How long to wait for something to happen when nothing is animating.
 const IDLE: Duration = Duration::from_millis(500);
 /// The shortest time between frames.
@@ -68,14 +86,25 @@ pub struct Window {
     /// Top left corner on the screen.
     pub position: Point,
     pub image: Option<Image>,
+    /// How its picture is shown, as its client said: its size in units.
+    pub shown: clients::Shown,
+    /// It fills the screen below the bar (a small screen) and is not
+    /// moved.
+    pub filled: bool,
     /// Shown: it has committed a buffer.
     pub mapped: bool,
 }
 
 impl Window {
-    fn rect(&self) -> Rect {
-        let size = self.image.as_ref().map_or(Size::ZERO, Image::size);
-        Rect::from_origin_size(self.position, size)
+    /// Its size in units, if it has a picture.
+    pub fn size(&self) -> Option<Size> {
+        self.image
+            .as_ref()
+            .map(|image| self.shown.size(image.size()))
+    }
+
+    pub fn rect(&self) -> Rect {
+        Rect::from_origin_size(self.position, self.size().unwrap_or(Size::ZERO))
     }
 }
 
@@ -108,6 +137,10 @@ pub struct Desktop {
     pub callbacks: HashMap<ObjectId, Vec<wl_callback::WlCallback>>,
     pub pointers: Vec<wl_pointer::WlPointer>,
     pub keyboards: Vec<wl_keyboard::WlKeyboard>,
+    /// Where clients are told the scale: whole, and as it is.
+    pub outputs: Vec<wl_output::WlOutput>,
+    pub scales: Vec<wp_fractional_scale_v1::WpFractionalScaleV1>,
+    /// In units, as everything on the screen.
     pub pointer: Point,
     /// The surface under the pointer, as clients were told.
     pointer_focus: Option<wl_surface::WlSurface>,
@@ -147,6 +180,132 @@ pub struct Desktop {
 pub const SHADOW_ROOM: f64 = 64.0;
 
 impl Desktop {
+    /// The screen's size in units.
+    pub fn units(&self) -> Size {
+        Size::new(
+            self.screen.width as f64 / self.screen.scale,
+            self.screen.height as f64 / self.screen.scale,
+        )
+    }
+
+    /// Whether windows fill the screen instead of floating: it is too
+    /// narrow or too low for more than one thing at a time.
+    fn fills(&self) -> bool {
+        let units = self.units();
+        ui::WidthClass::of(units.width) == ui::WidthClass::Compact
+            || ui::HeightClass::of(units.height) == ui::HeightClass::Short
+    }
+
+    /// `at`, moved to the nearest whole pixel: a window there is drawn
+    /// pixel for pixel at any scale.
+    fn snap(&self, at: Point) -> Point {
+        let scale = self.screen.scale;
+        Point::new(
+            (at.x * scale).round() / scale,
+            (at.y * scale).round() / scale,
+        )
+    }
+
+    /// Where a new floating window goes: about the middle, each a step
+    /// from the last.
+    fn next_place(&mut self) -> Point {
+        let Size { width, height } = self.units();
+        let at = Point::new(
+            (width / 2.0 - 360.0 + self.cascade).max(EDGE),
+            (BAR + (height - BAR) / 2.0 - 240.0 + self.cascade).max(BAR + EDGE),
+        );
+        self.cascade = (self.cascade + 32.0) % 192.0;
+        self.snap(at)
+    }
+
+    /// Tells `surface`'s window what size to be: the screen below the
+    /// bar where windows fill it, its own choice where they float.
+    pub fn configure(&mut self, surface: &ObjectId) {
+        let fills = self.fills();
+        let units = self.units();
+        let place = (!fills).then(|| self.next_place());
+        let serial = self.next_serial();
+        let Some(window) = self.windows.iter_mut().find(|w| &w.surface.id() == surface) else {
+            return;
+        };
+        if fills {
+            window.filled = true;
+            window.position = Point::new(0.0, BAR);
+            // Maximized, as xdg-shell numbers its states.
+            let states = 1u32.to_ne_bytes().to_vec();
+            window.toplevel.configure(
+                units.width.floor() as i32,
+                (units.height - BAR).floor() as i32,
+                states,
+            );
+        } else {
+            window.filled = false;
+            if let Some(place) = place {
+                window.position = place;
+            }
+            // Its own choice, within what the screen has room for.
+            if window.toplevel.version() >= 4 {
+                window.toplevel.configure_bounds(
+                    (units.width - 2.0 * EDGE).floor() as i32,
+                    (units.height - BAR - 2.0 * EDGE).floor() as i32,
+                );
+            }
+            window.toplevel.configure(0, 0, Vec::new());
+        }
+        window.xdg.configure(serial);
+    }
+
+    /// Changes how many pixels a unit is, to the nearest scale the screen
+    /// can have. Clients are told and draw again for it; what filled the
+    /// screen still does, and a screen that became too small for floating
+    /// windows, or large enough, changes its windows over.
+    pub fn set_scale(&mut self, wanted: f64) {
+        let scale = screen::fit_scale(self.screen.width, self.screen.height, wanted);
+        let old = self.screen.scale;
+        if scale == old {
+            return;
+        }
+        let filled = self.fills();
+        self.screen.scale = scale;
+        eprintln!("desktop: scale {scale}");
+        for told in &self.scales {
+            told.preferred_scale(clients::scale_in_120ths(scale));
+        }
+        for output in &self.outputs {
+            if output.version() >= 2 {
+                output.scale(clients::whole_scale(scale));
+                output.done();
+            }
+        }
+        // The pointer stays where it is on the glass.
+        self.pointer = Point::new(self.pointer.x * old / scale, self.pointer.y * old / scale);
+        let (cursor, width, height, hotspot) = cursor_picture(scale);
+        self.screen.set_cursor(cursor, width, height, hotspot);
+        self.background = None;
+        self.drag = None;
+        let units = self.units();
+        self.menu.screen_width = units.width;
+        let fills = self.fills();
+        let surfaces: Vec<ObjectId> = self.windows.iter().map(|w| w.surface.id()).collect();
+        for surface in surfaces {
+            if fills || filled {
+                // To the screen's new size, or back to its own.
+                self.configure(&surface);
+            } else if let Some(at) = self.window_mut(&surface).map(|w| w.position) {
+                // Still within reach, and on a whole pixel.
+                let at = self.snap(Point::new(
+                    at.x.min(units.width - 4.0 * EDGE).max(0.0),
+                    at.y.min(units.height - 4.0 * EDGE).max(BAR),
+                ));
+                if let Some(window) = self.window_mut(&surface) {
+                    window.position = at;
+                }
+            }
+        }
+        self.damage_all();
+        self.pointer_moved(self.pointer);
+    }
+
     /// Marks `rect` to be drawn again.
     pub fn damage(&mut self, rect: Rect) {
         self.damage = Some(match self.damage {
@@ -157,8 +316,7 @@ impl Desktop {
 
     /// Marks the whole screen to be drawn again.
     pub fn damage_all(&mut self) {
-        let (width, height) = (self.screen.width as f64, self.screen.height as f64);
-        self.damage(Rect::new(0.0, 0.0, width, height));
+        self.damage(Rect::from_origin_size(Point::ORIGIN, self.units()));
     }
 
     pub fn dirty(&self) -> bool {
@@ -167,7 +325,7 @@ impl Desktop {
 
     /// Marks the top bar to be drawn again.
     pub fn damage_bar(&mut self) {
-        self.damage(Rect::new(0.0, 0.0, self.screen.width as f64, BAR));
+        self.damage(Rect::new(0.0, 0.0, self.units().width, BAR));
     }
 
     /// Marks `surface`'s window, with its shadow, to be drawn again.
@@ -196,16 +354,10 @@ impl Desktop {
         self.started.elapsed().as_millis() as u32
     }
 
-    /// A window was created: place it.
+    /// A window was created. It is placed when it is told its size
+    /// (`configure`), and shown, and so damaged, once it commits a
+    /// buffer.
     pub fn add_window(&mut self, window: Window) {
-        let mut window = window;
-        let (width, height) = (self.screen.width as f64, self.screen.height as f64);
-        window.position = Point::new(
-            (width / 2.0 - 360.0 + self.cascade).max(16.0),
-            (BAR + (height - BAR) / 2.0 - 240.0 + self.cascade).max(BAR + 16.0),
-        );
-        self.cascade = (self.cascade + 32.0) % 192.0;
-        // Shown, and so damaged, once it commits a buffer.
         self.windows.push(window);
     }
 
@@ -254,8 +406,8 @@ impl Desktop {
             .enumerate()
             .rev()
             .find_map(|(index, w)| {
-                let image = w.image.as_ref().filter(|_| w.mapped)?;
-                subsurfaces::surface_at(&self.subsurfaces, &w.surface, image.size(), w.position, at)
+                let size = w.size().filter(|_| w.mapped)?;
+                subsurfaces::surface_at(&self.subsurfaces, &w.surface, size, w.position, at)
                     .map(|surface| (index, surface))
             })
     }
@@ -295,7 +447,7 @@ impl Desktop {
     }
 
     fn height(&self) -> f64 {
-        self.screen.height as f64
+        self.units().height
     }
 
     /// Opens the programs menu. It takes the keyboard: the focused window
@@ -359,16 +511,24 @@ impl Desktop {
 
     /// The pointer moved to `at`.
     pub fn pointer_moved(&mut self, at: Point) {
-        let (width, height) = (self.screen.width as f64, self.screen.height as f64);
-        self.pointer = Point::new(at.x.clamp(0.0, width - 1.0), at.y.clamp(0.0, height - 1.0));
+        let Size { width, height } = self.units();
+        // On the screen's last pixel at most.
+        let pixel = 1.0 / self.screen.scale;
+        self.pointer = Point::new(
+            at.x.clamp(0.0, width - pixel),
+            at.y.clamp(0.0, height - pixel),
+        );
         // Only the pointer moves: no frame to draw.
-        self.screen
-            .move_cursor((self.pointer.x as i32, self.pointer.y as i32));
+        self.screen.move_cursor(self.pointer_pixel());
         if let Some((surface, offset)) = self.drag.clone() {
             let pointer = self.pointer;
             self.damage_window(&surface);
+            let at = self.snap(Point::new(
+                pointer.x - offset.x,
+                (pointer.y - offset.y).max(BAR),
+            ));
             if let Some(window) = self.window_mut(&surface) {
-                window.position = Point::new(pointer.x - offset.x, (pointer.y - offset.y).max(BAR));
+                window.position = at;
             }
             self.damage_window(&surface);
             return;
@@ -416,6 +576,15 @@ impl Desktop {
         }
     }
 
+    /// The pixel the pointer is on.
+    fn pointer_pixel(&self) -> (i32, i32) {
+        let scale = self.screen.scale;
+        (
+            (self.pointer.x * scale) as i32,
+            (self.pointer.y * scale) as i32,
+        )
+    }
+
     /// Where the pointer is in `surface` (a window's, or a subsurface).
     fn local(&self, surface: &wl_surface::WlSurface) -> Point {
         self.origin(&surface.id()).map_or(Point::ORIGIN, |origin| {
@@ -453,8 +622,9 @@ impl Desktop {
             let surface = window.surface.clone();
             self.windows.push(window);
             self.focus(&surface);
-            // Super held: drag the window, whatever is under the pointer.
-            if self.input.modifiers.logo {
+            // Super held: drag the window, whatever is under the pointer
+            // (not one that fills the screen).
+            if self.input.modifiers.logo && !self.windows.last().is_some_and(|w| w.filled) {
                 let local = self.local(&surface);
                 self.drag = Some((surface.id(), local));
                 return;
@@ -520,6 +690,18 @@ impl Desktop {
         } else if pressed {
             self.logo_alone = false;
         }
+        // With the logo key held: the scale. The keys are the desktop's,
+        // going down and coming up.
+        if pressed && self.input.modifiers.logo && matches!(code, KEY_EQUAL | KEY_MINUS | KEY_0) {
+            self.menu_keys.push(code);
+            let scale = self.screen.scale;
+            self.set_scale(match code {
+                KEY_EQUAL => scale + SCALE_STEP,
+                KEY_MINUS => scale - SCALE_STEP,
+                _ => 1.0,
+            });
+            return;
+        }
         if self.menu.open {
             if pressed {
                 self.menu_keys.push(code);
@@ -550,6 +732,13 @@ impl Desktop {
 
     /// A window asked to be moved (its title bar was pressed).
     pub fn start_move(&mut self, surface: &wl_surface::WlSurface) {
+        if self
+            .windows
+            .iter()
+            .any(|w| &w.surface == surface && w.filled)
+        {
+            return;
+        }
         let local = self.local(surface);
         self.drag = Some((surface.id(), local));
     }
@@ -569,11 +758,20 @@ impl Desktop {
     fn draw_damage(&mut self) {
         let (width, height) = (self.screen.width as u16, self.screen.height as u16);
         let screen = Rect::new(0.0, 0.0, width as f64, height as f64);
+        let scale = self.screen.scale;
+        let units = self.units();
         let Some(damage) = self.damage.take() else {
             return;
         };
-        // Whole pixels, on the screen.
-        let region = damage.intersect(screen).expand();
+        // In pixels: whole ones, on the screen.
+        let region = Rect::new(
+            damage.x0 * scale,
+            damage.y0 * scale,
+            damage.x1 * scale,
+            damage.y1 * scale,
+        )
+        .expand()
+        .intersect(screen);
         if region.is_zero_area() {
             return;
         }
@@ -582,37 +780,45 @@ impl Desktop {
         }
         let background = self
             .background
-            .get_or_insert_with(|| draw_background(width, height))
+            .get_or_insert_with(|| draw_background(width, height, scale))
             .clone();
+        let pointer = self.pointer_pixel();
         let canvas = &mut self.canvas;
-        // Everything is drawn; only what falls in the region is rendered.
+        // Everything is drawn, in units; only what falls in the region is
+        // rendered.
+        canvas.set_scale(scale);
         canvas.begin_region(region);
-        canvas.image(&background, Point::ORIGIN);
+        canvas.image_in(&background, Rect::from_origin_size(Point::ORIGIN, units));
         let focused = self.keyboard_focus.clone();
         for window in self.windows.iter().filter(|w| w.mapped) {
             let Some(image) = &window.image else { continue };
             let rect = window.rect();
             let lifted = focused.as_ref() == Some(&window.surface);
-            let blur = if lifted { 48.0 } else { 16.0 };
-            canvas.shadow(
-                rect + gfx::Vec2::new(0.0, blur / 4.0),
-                RADIUS_WINDOW,
-                blur,
-                Color::BLACK.alpha(0.55),
-            );
+            // A window that fills the screen lies on nothing.
+            if !window.filled {
+                let blur = if lifted { 48.0 } else { 16.0 };
+                canvas.shadow(
+                    rect + gfx::Vec2::new(0.0, blur / 4.0),
+                    RADIUS_WINDOW,
+                    blur,
+                    Color::BLACK.alpha(0.55),
+                );
+            }
             subsurfaces::draw(
                 canvas,
                 &self.subsurfaces,
                 &window.surface.id(),
-                Some(image),
+                Some((image, rect.size())),
                 window.position,
             );
-            canvas.stroke_rounded(rect, 0.0, 1.0, if lifted { ZINC[7] } else { BORDER });
+            if !window.filled {
+                canvas.stroke_rounded(rect, 0.0, 1.0, if lifted { ZINC[7] } else { BORDER });
+            }
         }
         self.button = draw_bar(
             canvas,
             &mut self.fonts,
-            width as f64,
+            units.width,
             focused.and_then(|s| {
                 self.windows
                     .iter()
@@ -622,13 +828,9 @@ impl Desktop {
             self.menu.open || self.button_hover,
         );
         if self.menu.open {
-            self.menu.draw(canvas, &mut self.fonts, height as f64);
+            self.menu.draw(canvas, &mut self.fonts, units.height);
         }
-        self.screen.present_region(
-            canvas,
-            region,
-            (self.pointer.x as i32, self.pointer.y as i32),
-        );
+        self.screen.present_region(canvas, region, pointer);
         // The windows' pictures are theirs alone again, to change in place
         // when their clients draw.
         self.canvas.forget();
@@ -708,11 +910,13 @@ fn clock_text() -> String {
 }
 
 /// The desktop's background: near black, with a quiet glow behind where
-/// the windows go.
-fn draw_background(width: u16, height: u16) -> Image {
+/// the windows go. For a screen of `width` by `height` pixels, `scale`
+/// of them a unit.
+fn draw_background(width: u16, height: u16, scale: f64) -> Image {
     let mut canvas = Canvas::new(width, height);
+    canvas.set_scale(scale);
     canvas.begin(width, height);
-    let (w, h) = (width as f64, height as f64);
+    let (w, h) = (width as f64 / scale, height as f64 / scale);
     canvas.fill_rect(Rect::new(0.0, 0.0, w, h), BACKGROUND);
     canvas.shadow(
         Rect::new(w * 0.25, h * 0.3, w * 0.75, h * 0.8),
@@ -725,16 +929,23 @@ fn draw_background(width: u16, height: u16) -> Image {
     Image::from_bgra(width, height, width as usize * 4, &pixels, true)
 }
 
-/// The pointer's picture: the arrow drawn once, its tip at (4, 2) so its
-/// shadow fits. Returns the pixels (premultiplied BGRA), size and tip.
-fn cursor_picture() -> (Vec<u8>, usize, usize, (i32, i32)) {
-    const SIZE: u16 = 24;
-    let mut canvas = Canvas::new(SIZE, SIZE);
-    canvas.begin(SIZE, SIZE);
+/// The pointer's picture for a screen at `scale`: the arrow, 24 units
+/// square with its tip at (4, 2) so its shadow fits. No larger than 64
+/// pixels, the most the screen's driver shows. Returns the pixels
+/// (premultiplied BGRA), size and tip.
+fn cursor_picture(scale: f64) -> (Vec<u8>, usize, usize, (i32, i32)) {
+    const UNITS: f64 = 24.0;
+    const MOST: f64 = 64.0;
+    let scale = scale.min(MOST / UNITS);
+    let size = (UNITS * scale).round() as u16;
+    let mut canvas = Canvas::new(size, size);
+    canvas.set_scale(scale);
+    canvas.begin(size, size);
     draw_pointer(&mut canvas, Point::new(4.0, 2.0));
-    let mut pixels = vec![0; SIZE as usize * SIZE as usize * 4];
-    canvas.finish_bgra(&mut pixels, SIZE as usize * 4);
-    (pixels, SIZE as usize, SIZE as usize, (4, 2))
+    let mut pixels = vec![0; size as usize * size as usize * 4];
+    canvas.finish_bgra(&mut pixels, size as usize * 4);
+    let tip = ((4.0 * scale).round() as i32, (2.0 * scale).round() as i32);
+    (pixels, size as usize, size as usize, tip)
 }
 
 /// An arrow, its tip at `at`.
@@ -843,6 +1054,7 @@ fn main() {
     };
     clients::create_globals(&display.handle(), &screen);
     let (width, height) = (screen.width, screen.height);
+    let scale = screen.scale;
     let mut desktop = Desktop {
         canvas: Canvas::threaded(width as u16, height as u16, render_workers()),
         screen,
@@ -852,7 +1064,9 @@ fn main() {
         callbacks: HashMap::new(),
         pointers: Vec::new(),
         keyboards: Vec::new(),
-        pointer: Point::new(width as f64 / 2.0, height as f64 / 2.0),
+        outputs: Vec::new(),
+        scales: Vec::new(),
+        pointer: Point::new(width as f64 / scale / 2.0, height as f64 / scale / 2.0),
         pointer_focus: None,
         keyboard_focus: None,
         drag: None,
@@ -872,14 +1086,15 @@ fn main() {
         menu_keys: Vec::new(),
         to_open: Vec::new(),
     };
-    let (cursor, cursor_width, cursor_height, hotspot) = cursor_picture();
+    desktop.menu.screen_width = desktop.units().width;
+    let (cursor, cursor_width, cursor_height, hotspot) = cursor_picture(scale);
     desktop
         .screen
         .set_cursor(cursor, cursor_width, cursor_height, hotspot);
     // The first frame: everything.
     desktop.damage_all();
     eprintln!(
-        "desktop: {width}x{height}, listening on {runtime}/{socket_name}, {} input devices",
+        "desktop: {width}x{height} at scale {scale}, listening on {runtime}/{socket_name}, {} input devices",
         desktop.input.devices()
     );
     if let Ok(command) = std::env::var("DESKTOP_START") {

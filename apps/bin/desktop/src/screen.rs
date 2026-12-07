@@ -15,8 +15,14 @@ const FRAMEBUFFER_ADDRESS: u64 = 0x0000_6800_0000_0000;
 const CURSOR_ADDRESS: u64 = 0x0000_6900_0000_0000;
 
 pub struct Screen {
+    /// In pixels.
     pub width: u32,
     pub height: u32,
+    /// Pixels per unit: everything the desktop places and draws, and
+    /// everything its clients are told, is in units. It starts as
+    /// `DESKTOP_SCALE` or `JARVIS_SCALE` says (else 1) and can change
+    /// while the desktop runs (`Desktop::set_scale`).
+    pub scale: f64,
     /// The frame as drawn, without the pointer: BGRA, `width * 4` bytes
     /// per line. With the screen's driver, this is the memory it shows.
     back: &'static mut [u8],
@@ -107,9 +113,15 @@ impl Screen {
     /// memory of their own without one.
     fn new(width: u32, height: u32, back: Option<&'static mut [u8]>, output: Output) -> Self {
         let back = back.unwrap_or_else(|| vec![0; width as usize * height as usize * 4].leak());
+        let wanted = ["DESKTOP_SCALE", "JARVIS_SCALE"]
+            .iter()
+            .find_map(|name| std::env::var(name).ok())
+            .and_then(|scale| scale.parse::<f64>().ok())
+            .unwrap_or(1.0);
         Self {
             width,
             height,
+            scale: fit_scale(width, height, wanted),
             back,
             output,
             cursor: Vec::new(),
@@ -487,6 +499,18 @@ fn straight(pixel: [u8; 4]) -> [u8; 4] {
     ]
 }
 
+/// The scale nearest `wanted` that a screen of this many pixels can
+/// have: a step of a quarter (so the tokens' multiples of 4 units stay
+/// whole pixels), from 1 to 4, and never so large that the screen has
+/// fewer units than the smallest window a program must work in.
+pub fn fit_scale(width: u32, height: u32, wanted: f64) -> f64 {
+    let smallest = ui::SMALLEST_WINDOW;
+    let room = (width as f64 / smallest.width).min((height as f64 - crate::BAR) / smallest.height);
+    let most = ((room.min(4.0) * 4.0).floor() / 4.0).max(1.0);
+    let wanted = if wanted.is_finite() { wanted } else { 1.0 };
+    ((wanted * 4.0).round() / 4.0).clamp(1.0, most)
+}
+
 /// A new, empty memory file.
 #[cfg(not(target_os = "redox"))]
 pub fn memory_file() -> std::io::Result<OwnedFd> {
@@ -515,7 +539,21 @@ pub fn memory_file() -> std::io::Result<OwnedFd> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_size, straight};
+    use super::{fit_scale, parse_size, straight};
+
+    #[test]
+    fn a_scale_fits_the_screen() {
+        // In quarters, from 1.
+        assert_eq!(fit_scale(1920, 1080, 1.3), 1.25);
+        assert_eq!(fit_scale(1920, 1080, 0.2), 1.0);
+        assert_eq!(fit_scale(1920, 1080, f64::NAN), 1.0);
+        // A phone's screen: 360 units wide at 2, and no fewer.
+        assert_eq!(fit_scale(720, 1440, 2.0), 2.0);
+        assert_eq!(fit_scale(720, 1440, 3.0), 2.0);
+        // A small screen stays at 1; a large one stops at 4.
+        assert_eq!(fit_scale(640, 480, 2.0), 1.5);
+        assert_eq!(fit_scale(7680, 4320, 9.0), 4.0);
+    }
 
     #[test]
     fn sizes_parse() {

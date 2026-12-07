@@ -162,7 +162,7 @@ impl Input {
 
 /// Applies what an input device reported.
 pub fn apply(desktop: &mut Desktop, happened: Happened) {
-    let (width, height) = (desktop.screen.width as f64, desktop.screen.height as f64);
+    let gfx::Size { width, height } = desktop.units();
     match happened {
         Happened::MoveTo(x, y) => {
             let x = if x.is_nan() {
@@ -178,7 +178,13 @@ pub fn apply(desktop: &mut Desktop, happened: Happened) {
             desktop.pointer_moved(Point::new(x, y));
         }
         Happened::MoveBy(dx, dy) => {
-            let at = Point::new(desktop.pointer.x + dx, desktop.pointer.y + dy);
+            // A mouse moves the pointer as many pixels as ever, whatever
+            // a unit is.
+            let scale = desktop.screen.scale;
+            let at = Point::new(
+                desktop.pointer.x + dx / scale,
+                desktop.pointer.y + dy / scale,
+            );
             desktop.pointer_moved(at);
         }
         Happened::Button(code, pressed) => desktop.button(code, pressed),

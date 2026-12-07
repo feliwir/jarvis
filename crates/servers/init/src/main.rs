@@ -3391,6 +3391,16 @@ fn start_desktop(
     if let Some(size) = wanted_resolution {
         resolution.push(size);
     }
+    // `scale=NUMBER` on the command line: how many pixels a unit is when
+    // the desktop starts (2 on a phone's screen, say).
+    let mut scale = alloc_path::Long::new("JARVIS_SCALE=");
+    let wanted_scale = table
+        .command_line()
+        .split(' ')
+        .find_map(|word| word.strip_prefix("scale="));
+    if let Some(number) = wanted_scale {
+        scale.push(number);
+    }
     let mut env: [&str; 16] = [""; 16];
     let mut env_count = 0;
     let wanted = [
@@ -3404,6 +3414,7 @@ fn start_desktop(
         (true, &geometry),
         (true, &input),
         (wanted_resolution.is_some(), &resolution),
+        (wanted_scale.is_some(), &scale),
         (screenshot.is_some(), &screenshot_env),
         (screenshot.is_some(), "DESKTOP_SCREENSHOT_AFTER=8"),
         (debug, "DESKTOP_DEBUG=1"),
