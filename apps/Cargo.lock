@@ -878,6 +878,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "editor"
+version = "0.0.1"
+dependencies = [
+ "clap",
+ "clap_mangen",
+ "gfx",
+ "memchr",
+ "png 0.17.16",
+ "ui",
+]
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

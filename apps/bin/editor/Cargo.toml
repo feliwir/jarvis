@@ -1,0 +1,19 @@
+[package]
+name = "editor"
+description = "A text and hex editor for files of any size"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+gfx = { path = "../../lib/gfx" }
+ui = { path = "../../lib/ui" }
+memchr = "2.8.3"
+
+[build-dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+clap_mangen = "0.3.4"
+
+[dev-dependencies]
+png = "0.17"

@@ -1,0 +1,41 @@
+[package]
+version = "0.0.1"
+description = "A text and hex editor for files of any size"
+
+[source]
+# Jarvis's own: built from this repository.
+path = "apps/bin/editor"
+
+[build]
+template = "cargo"
+
+[build.cargo]
+package = "editor"
+
+# How it is found and opened (see the appinfo library): installed as
+# /share/apps/editor.toml.
+[app]
+name = "Text Editor"
+description = "Read and change text and binary files of any size, as text or as hex: files of gigabytes, logs, files of one long line"
+keywords = ["text", "editor", "edit", "notes", "hex", "binary", "log"]
+exec = "editor"
+window = true
+
+# What the assistant can open it showing (see the appinfo library).
+[app.actions.open]
+description = "Open a file to read or change it, as text or hex"
+args = ["--", "{file}"]
+parameters = { file = "The file, as a full path like /home/user/notes.txt" }
+# Any file: the file browser offers it for every file, after the
+# programs made for the file's kind.
+files = ["*"]
+
+[app.actions.line]
+description = "Open a text file at a line"
+args = ["--line={line}", "--", "{file}"]
+parameters = { file = "The file, as a full path", line = "The line's number, from 1" }
+
+[app.actions.hex]
+description = "Open a file as hex, to see or change its bytes"
+args = ["--hex", "--", "{file}"]
+parameters = { file = "The file, as a full path" }
