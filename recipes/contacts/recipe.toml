@@ -1,0 +1,39 @@
+[package]
+version = "0.0.1"
+description = "The people you know: names, addresses, phone numbers, birthdays and the photos they are in"
+
+[source]
+# Jarvis's own: built from this repository.
+path = "apps/bin/contacts"
+
+[build]
+template = "cargo"
+
+[build.cargo]
+package = "contacts"
+
+# How it is found and opened (see the appinfo library): installed as
+# /share/apps/contacts.toml.
+[app]
+name = "Contacts"
+description = "The people you know: their e-mail addresses, phone numbers, addresses, birthdays and notes, and in how many photos they are; vCard import and export"
+keywords = ["contacts", "people", "address book", "person", "phone", "email", "birthday", "vcard"]
+exec = "contacts"
+window = true
+
+# What the assistant can open it showing (see the appinfo library).
+[app.actions.open]
+description = "Show a person's contact card"
+args = ["--", "{name}"]
+parameters = { name = "The person's name, or the start of it" }
+
+# What the assistant can ask it, without a window: it runs `contacts`
+# with these arguments and reads what it prints.
+[app.tools.find]
+description = "Look up a person among the user's contacts by name or nickname (or an exact e-mail address or phone number): their e-mail addresses, phone numbers, addresses, birthday, note, and in how many photos they are. Use it for any question about someone the user knows."
+args = ["--find={name}"]
+parameters = { name = "The name, nickname, or start of a name; or an e-mail address or phone number" }
+
+[app.tools.list]
+description = "All of the user's contacts, by name, with their first e-mail address or phone number"
+args = ["--list"]

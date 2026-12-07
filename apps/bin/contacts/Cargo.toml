@@ -1,0 +1,19 @@
+[package]
+name = "contacts"
+description = "The people you know: names, how to reach them, their photos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+gfx = { path = "../../lib/gfx" }
+library = { path = "../../lib/library" }
+ui = { path = "../../lib/ui" }
+
+[dev-dependencies]
+png = "0.17"
+
+[build-dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+clap_mangen = "0.3.4"

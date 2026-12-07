@@ -799,6 +799,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "contacts"
+version = "0.0.1"
+dependencies = [
+ "clap",
+ "clap_mangen",
+ "gfx",
+ "library",
+ "png 0.17.16",
+ "ui",
+]
+
+[[package]]
 name = "cpufeatures"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
