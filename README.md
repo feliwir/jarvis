@@ -195,6 +195,7 @@ programs on top.
 | `tools/cook/jarvis-meson.ini` | Meson's cross file for Jarvis (with `jarvis-meson-native.ini` for what runs on the build machine) |
 | `tools/test-tls` | The host side of the TLS check: a test-only certificate and a server QEMU starts per connection |
 | `tools/fetch-model.sh` | Downloads the pinned language models into `disk/models`: Qwen3-4B-Instruct-2507 and Qwen2.5-1.5B-Instruct for the assistant, SmolLM2-135M for quick tests |
+| `tools/make-samples.sh` | Makes sample files of common formats (pictures, a PDF, texts, sound, video, archives) in `disk/samples`, for `/mnt/data/samples` |
 
 The libraries without hardware or system-call dependencies (`abi`, `kcore`,
 `ipc`, `tmpfs`, `tty`, `proto`) are tested on the host, and so is the
