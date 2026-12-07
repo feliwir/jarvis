@@ -459,18 +459,50 @@ impl Files {
             })
             .collect();
         let (_, height) = self.embedded_size();
-        column(
-            SPACE_2,
-            vec![
-                text_line(heading, TextStyle::sans(LABEL), TEXT_MUTED).padding_xy(SPACE_2, 0.0),
-                scroll(column(1.0, rows).el()).el().grow(1.0),
-            ],
-        )
-        .el()
-        .padding(SPACE_3)
-        .height(height as f64)
-        .background(SURFACE)
-        .el()
+        let mut parts = vec![
+            text_line(heading, TextStyle::sans(LABEL), TEXT_MUTED).padding_xy(SPACE_2, 0.0),
+            scroll(column(1.0, rows).el()).el().grow(1.0),
+        ];
+        // The selected file, opened from the chat in the programs that
+        // open it.
+        if let Some(entry) = self.selected.and_then(|index| shown.get(index))
+            && !entry.folder
+        {
+            let mut actions: Vec<Element<Message>> = self
+                .openers(&entry.path)
+                .iter()
+                .enumerate()
+                .map(|(which, opener)| {
+                    button(
+                        format!("Open in {}", opener.app.name),
+                        Some(Message::OpenWith(which)),
+                    )
+                    .kind(if which == 0 {
+                        ButtonKind::Primary
+                    } else {
+                        ButtonKind::Regular
+                    })
+                    .el()
+                })
+                .collect();
+            if let Some(notice) = &self.notice {
+                actions
+                    .push(text_line(notice.clone(), TextStyle::sans(LABEL), TEXT_MUTED).grow(1.0));
+            } else if actions.is_empty() {
+                actions.push(text_line(
+                    format!("No program opens {}.", entry.name),
+                    TextStyle::sans(LABEL),
+                    TEXT_MUTED,
+                ));
+            }
+            parts.push(row(SPACE_2, actions).cross(Cross::Center).el());
+        }
+        column(SPACE_2, parts)
+            .el()
+            .padding(SPACE_3)
+            .height(height as f64)
+            .background(SURFACE)
+            .el()
     }
 
     fn toolbar(&self) -> Element<Message> {
@@ -945,6 +977,30 @@ mod tests {
                 .write_image_data(&pixels)
                 .unwrap();
         }
+        // In the chat: the selected file's programs under the list.
+        ui::set_embedded(true);
+        let (width, height) = app.embedded_size();
+        let small = render(
+            &app,
+            Size::new(width as f64, height as f64),
+            &mut Fonts::new(),
+            &mut State::default(),
+        );
+        ui::set_embedded(false);
+        if let Ok(dir) = std::env::var("UI_PNG_DIR") {
+            let file = std::fs::File::create(format!("{dir}/files-open-with-compact.png")).unwrap();
+            let mut encoder = png::Encoder::new(file, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&small)
+                .unwrap();
+        }
+        // The accent-filled button is there.
+        let accent = small.chunks(4).filter(|p| p[2] > 200 && p[0] < 100).count();
+        assert!(accent > 500, "{accent} accent pixels");
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
