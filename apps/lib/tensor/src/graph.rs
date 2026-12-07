@@ -214,6 +214,110 @@ impl<'a, B: Backend + ?Sized> Default for Graph<'a, B> {
     }
 }
 
+impl<'a, B: Backend + ?Sized> Graph<'a, B> {
+    /// The same graph for backend `C`, each weight and cache taken by
+    /// `weight` and `cache` (for a backend that hands graphs on to another,
+    /// as [`crate::auto::Auto`] does).
+    pub fn map<C: Backend + ?Sized>(
+        &self,
+        weight: impl Fn(&'a B::Weight) -> &'a C::Weight,
+        cache: impl Fn(&'a B::Cache) -> &'a C::Cache,
+    ) -> Graph<'a, C> {
+        let nodes = self
+            .nodes
+            .iter()
+            .map(|node| {
+                let op = match node.op {
+                    Op::Input => Op::Input,
+                    Op::MatMul { x, weight: w } => Op::MatMul {
+                        x,
+                        weight: weight(w),
+                    },
+                    Op::Weight(w) => Op::Weight(weight(w)),
+                    Op::Rows { x, start, count } => Op::Rows { x, start, count },
+                    Op::GetRows { table, ids } => Op::GetRows {
+                        table: weight(table),
+                        ids,
+                    },
+                    Op::Add(a, b) => Op::Add(a, b),
+                    Op::Mul(a, b) => Op::Mul(a, b),
+                    Op::Scale(x, factor) => Op::Scale(x, factor),
+                    Op::RmsNorm { x, eps } => Op::RmsNorm { x, eps },
+                    Op::LayerNorm { x, eps } => Op::LayerNorm { x, eps },
+                    Op::Silu(x) => Op::Silu(x),
+                    Op::Gelu(x) => Op::Gelu(x),
+                    Op::Rope {
+                        x,
+                        position,
+                        theta,
+                        neox,
+                    } => Op::Rope {
+                        x,
+                        position,
+                        theta,
+                        neox,
+                    },
+                    Op::Softmax {
+                        x,
+                        causal,
+                        causal_offset,
+                    } => Op::Softmax {
+                        x,
+                        causal,
+                        causal_offset,
+                    },
+                    Op::BatchMatMul {
+                        a,
+                        bt,
+                        transposed_b,
+                    } => Op::BatchMatMul {
+                        a,
+                        bt,
+                        transposed_b,
+                    },
+                    Op::Attention {
+                        q,
+                        keys,
+                        values,
+                        rows,
+                        causal,
+                        causal_offset,
+                        scale,
+                    } => Op::Attention {
+                        q,
+                        keys: cache(keys),
+                        values: cache(values),
+                        rows,
+                        causal,
+                        causal_offset,
+                        scale,
+                    },
+                    Op::Reshape(x, shape) => Op::Reshape(x, shape),
+                    Op::SwapBatchRows(x) => Op::SwapBatchRows(x),
+                    Op::ReadCache { cache: c, rows } => Op::ReadCache {
+                        cache: cache(c),
+                        rows,
+                    },
+                    Op::WriteCache { cache: c, x, row } => Op::WriteCache {
+                        cache: cache(c),
+                        x,
+                        row,
+                    },
+                };
+                Node {
+                    op,
+                    shape: node.shape,
+                }
+            })
+            .collect();
+        Graph {
+            nodes,
+            inputs: self.inputs.clone(),
+            outputs: self.outputs.clone(),
+        }
+    }
+}
+
 impl<'a, B: Backend + ?Sized> Graph<'a, B>
 where
     B::Weight: WeightInfo,

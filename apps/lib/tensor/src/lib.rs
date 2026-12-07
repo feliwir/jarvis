@@ -12,8 +12,10 @@
 //! - [`Graph`]: building a computation.
 //! - [`Backend`]: running it. [`cpu::Cpu`] picks its kernels by the
 //!   processor's SIMD level at run time; [`gpu::Gpu`] (the `gpu` feature)
-//!   runs graphs on a GPU through Vulkan.
+//!   runs graphs on a GPU through Vulkan. [`auto::Auto`] is whichever of
+//!   them is best on this machine.
 
+pub mod auto;
 pub mod cpu;
 pub mod dtype;
 #[cfg(feature = "gpu")]
