@@ -114,13 +114,24 @@ jobs:
         run: |
           sudo apt-get install --yes --no-install-recommends \
             qemu-system-modules-opengl qemu-system-gui libvirglrenderer1 \
-            mesa-vulkan-drivers libegl1 libegl-mesa0 libgl1 libglx-mesa0 \
-            libgl1-mesa-dri xvfb xauth
+            virgl-server mesa-vulkan-drivers libegl1 libegl-mesa0 libgl1 \
+            libglx-mesa0 libgl1-mesa-dri xvfb xauth
           # QEMU opens libEGL.so.1 (libegl1) only when it runs, so no
-          # package of its depends on it.
-          # lavapipe shares memory with the guest through udmabuf.
-          sudo modprobe udmabuf || true
-          if [ -e /dev/udmabuf ]; then sudo chmod 666 /dev/udmabuf; fi
+          # package of its depends on it. virglrenderer runs Venus in
+          # virgl_render_server (virgl-server, only recommended): without
+          # it every Vulkan program in the guest fails to start.
+          # The desktop's screen is guest memory QEMU shares with the host
+          # through udmabuf. Some kernels have it built in; Azure's, which
+          # the runners have, as a module in its extra modules, if at all.
+          if [ ! -e /dev/udmabuf ] && ! sudo modprobe udmabuf; then
+            sudo apt-get install --yes --no-install-recommends \
+              "linux-modules-extra-$(uname -r)" && sudo modprobe udmabuf || true
+          fi
+          if [ ! -e /dev/udmabuf ]; then
+            echo "::error::no udmabuf in kernel $(uname -r): the desktop's checks on the GPU would fail"
+            exit 1
+          fi
+          sudo chmod 666 /dev/udmabuf
       - name: Install what C builds need
         # cook's templates build C programs (curl, zlib, mandoc) with
         # clang, CMake and perl; C++ with compiler-rt's builtins; Mesa
