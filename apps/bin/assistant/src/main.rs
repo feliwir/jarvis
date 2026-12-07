@@ -445,7 +445,9 @@ fn card(card: &Card, host: &Host) -> Element<Message> {
     // The header spans the program's picture, not the answer.
     let width = host
         .image(guest)
-        .map_or(ui::wayland::EMBEDDED_SIZE.0 as f64, |image| image.size().width)
+        .map_or(ui::wayland::EMBEDDED_SIZE.0 as f64, |image| {
+            image.size().width
+        })
         + 2.0;
     let picture = ui::host::embed(
         host.image(guest),
@@ -456,11 +458,7 @@ fn card(card: &Card, host: &Host) -> Element<Message> {
         move |input| Message::Guest(guest, input),
     );
     // Framed, so it reads as the program, apart from the answer.
-    let picture = picture
-        .padding(1.0)
-        .background(SURFACE)
-        .border(BORDER)
-        .el();
+    let picture = picture.padding(1.0).background(SURFACE).border(BORDER).el();
     column(SPACE_1, vec![header.el(), picture])
         .el()
         .width(width)

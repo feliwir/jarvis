@@ -37,7 +37,13 @@ const PLAIN: &[(&str, &str, &[&str])] = &[
 ];
 
 /// A shader to compile: kernel, format, source, defines, output.
-type Job = (String, Option<&'static str>, &'static str, Vec<String>, PathBuf);
+type Job = (
+    String,
+    Option<&'static str>,
+    &'static str,
+    Vec<String>,
+    PathBuf,
+);
 
 fn main() {
     println!("cargo::rerun-if-changed=shaders");

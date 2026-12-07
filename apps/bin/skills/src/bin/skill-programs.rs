@@ -593,9 +593,15 @@ mod tests {
         assert_eq!(tools.len(), 1);
         let tool = &tools[0];
         assert_eq!(tool.name, "say_it_aloud");
-        assert!(tool.description.starts_with("Says it (from the Say program)"));
+        assert!(
+            tool.description
+                .starts_with("Says it (from the Say program)")
+        );
         assert_eq!(tool.parameters["required"], json!(["text"]));
-        assert_eq!((tool.run)(&json!({"text": "a b; c"})), Ok("-- a b; c".into()));
+        assert_eq!(
+            (tool.run)(&json!({"text": "a b; c"})),
+            Ok("-- a b; c".into())
+        );
         assert!((tool.run)(&json!({})).unwrap_err().contains("needs text"));
     }
 
