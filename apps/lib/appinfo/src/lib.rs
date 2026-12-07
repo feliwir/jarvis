@@ -59,8 +59,9 @@
 //! files = ["zip", "7z", "tar", "tar.gz", "tgz"]
 //! ```
 //!
-//! Several programs may open the same files; [`openers`] lists those that
-//! open one, the one naming the longest ending first.
+//! `files = ["*"]` opens any file: a text editor's. Several programs may
+//! open the same files; [`openers`] lists those that open one, the one
+//! naming the longest ending first and those for any file last.
 //!
 //! A tool can name one of the program's actions to `show`: the assistant's
 //! chat then shows the program itself, opened with that action and the
@@ -145,9 +146,10 @@ fn is_name(name: &str) -> bool {
 }
 
 /// Whether `ending` may name files: `zip`, `tar.gz`; lower-case letters,
-/// digits, `+`, `-` and `_`, in parts between dots.
+/// digits, `+`, `-` and `_`, in parts between dots. `*` is any file.
 fn is_ending(ending: &str) -> bool {
-    !ending.is_empty()
+    ending == "*"
+        || !ending.is_empty()
         && ending.split('.').all(|part| {
             !part.is_empty()
                 && part.chars().all(|c| {
@@ -237,18 +239,21 @@ impl Action {
     }
 
     /// The longest of its endings the file named `name` has, if one: how
-    /// well it fits the file.
+    /// well it fits the file. `*` fits any file, least well.
     fn fits(&self, name: &str) -> Option<usize> {
         let name = name.to_lowercase();
+        let any = self.files.iter().any(|ending| ending == "*").then_some(0);
         self.files
             .iter()
             .filter(|ending| {
+                *ending != "*" &&
                 name.len() > ending.len() + 1
                     && name.ends_with(ending.as_str())
                     && name.as_bytes()[name.len() - ending.len() - 1] == b'.'
             })
             .map(String::len)
             .max()
+            .or(any)
     }
 
     /// The program's arguments for `values`, which must give every
@@ -1092,6 +1097,19 @@ parameters = { place = "The town" }
             apps[0].arguments("open", &request.values).unwrap(),
             ["--", "/home/a b.zip"]
         );
+        // A program for any file comes after those for the file's kind,
+        // and opens files of no kind too.
+        let mut apps = apps;
+        apps.push(opener("editor", "Editor", &["*"]));
+        let names = |path: &str| -> Vec<&str> {
+            openers(&apps, Path::new(path))
+                .iter()
+                .map(|o| o.app.id.as_str())
+                .collect()
+        };
+        assert_eq!(names("/a/b.zip"), ["archives", "unzip", "editor"]);
+        assert_eq!(names("/a/notes"), ["editor"]);
+        assert_eq!(names("/a/.profile"), ["editor"]);
     }
 
     #[test]
