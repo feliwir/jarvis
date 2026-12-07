@@ -565,7 +565,7 @@ editing itself is tested on the host.
   (`cargo run-x86 -- desktop resolution=720x1440 scale=2` is a phone's
   screen), and the Super key with `=`, `-` or `0` changes it while the
   desktop runs, in quarters; windows draw again as fine as the screen.
-  On a screen less than 600 units wide or 480 high a window fills the
+  On a screen less than 840 units wide or 480 high a window fills the
   screen instead of floating ([docs/design.md](docs/design.md) has the
   rules). The
   desktop and its programs draw nothing on a GPU yet, though programs can

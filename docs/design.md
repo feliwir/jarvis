@@ -50,6 +50,11 @@ the KDE HIG and the elementary HIG agree on. Where they disagree, Jarvis has cho
 - The scale can change at any time. A program keeps its size in units, draws into a larger or
   smaller buffer, and lays out again. **Today.**
 - Programs never read the scale to choose a layout. They read the [size class](#size-classes).
+- A screen's scale is a step of 0.25 from 1 to 4, and never so large that the screen has
+  fewer than 360×288 units below the bar. It starts as `scale=` on the kernel command line
+  says, else 1. **Today.**
+- A program that knows nothing of scales is shown a unit for each of its pixels, stretched.
+  **Today.**
 - **Text size** is a second, separate setting that multiplies the type tokens only (0.85 to
   2.0). Layout must hold at 2.0: text wraps, containers grow, nothing is cut. **Gap.**
 
@@ -112,7 +117,7 @@ Use these and no others, so that every program changes shape the same way.
 
 The shell reads the size class of the **screen**.
 
-| | Compact or short screen | Expanded screen |
+| | Compact, medium or short screen | Expanded screen of regular height |
 |---|---|---|
 | Home | The assistant, filling the screen | The assistant, a panel docked at the leading edge, 360 to 440 wide |
 | Programs | Fill the screen below the status bar | Floating windows in the rest of the screen |
@@ -121,8 +126,9 @@ The shell reads the size class of the **screen**.
 | Switching | Swipe along the handle | Click the window; the programs menu |
 | Window controls | None; a program is closed from the switcher | Title bar with Close |
 
-- A medium screen of regular height behaves as compact, and the assistant may open as a
-  panel over the program.
+- On a medium screen the assistant may open as a panel over the program.
+- A floating window is told how much room the screen has and takes no more; when the screen
+  changes under it, it is fitted again and kept on the screen.
 - **The handle** is a bar at the bottom edge, 20 units tall, with a 4-unit pill drawn in it.
   Swipe up: home. Swipe along it: the previous or next program. Tap: home. A swipe in from a
   side edge: back. The top and bottom edges belong to the shell; programs do not put
@@ -134,8 +140,8 @@ The shell reads the size class of the **screen**.
   handle, the on-screen keyboard or a cutout. Controls stay out of them; backgrounds run
   under them.
 
-**Today:** the top bar, floating windows, the programs menu, cards moving to the desktop, and
-fullscreen programs on a compact screen. **Gaps:** the docked panel, the handle and its
+**Today:** the top bar, floating windows fitted to the screen, the programs menu, cards
+moving to the desktop, and programs filling a screen that is not expanded or is short. **Gaps:** the docked panel, the handle and its
 gestures, the switcher, insets, the on-screen keyboard.
 
 ## Colour

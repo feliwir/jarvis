@@ -273,6 +273,14 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for Desktop {
                         window.image = image;
                         window.shown = shown;
                     }
+                    // A window of a new size stays on the screen.
+                    let resized = desktop
+                        .window_mut(&surface.id())
+                        .filter(|w| w.mapped)
+                        .is_some_and(|w| Some(w.rect().size()) != before.map(|r| r.size()));
+                    if resized {
+                        desktop.keep_on_screen(&surface.id());
+                    }
                     let after = desktop
                         .window_mut(&surface.id())
                         .filter(|w| w.mapped)

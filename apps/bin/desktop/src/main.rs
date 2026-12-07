@@ -14,7 +14,7 @@
 //! pointer's picture turn units into pixels. The scale can change while
 //! the desktop runs (`Desktop::set_scale`; the logo key with `=`, `-` or
 //! `0`, until there is a setting for it): windows are told, and draw
-//! again as fine as the screen. On a screen less than 600 units wide, or
+//! again as fine as the screen. On a screen less than 840 units wide, or
 //! less than 480 high, a window fills the screen below the bar instead
 //! of floating.
 //!
@@ -189,10 +189,11 @@ impl Desktop {
     }
 
     /// Whether windows fill the screen instead of floating: it is too
-    /// narrow or too low for more than one thing at a time.
+    /// narrow or too low for windows side by side (not expanded, or
+    /// short, as the design guide has it).
     fn fills(&self) -> bool {
         let units = self.units();
-        ui::WidthClass::of(units.width) == ui::WidthClass::Compact
+        ui::WidthClass::of(units.width) != ui::WidthClass::Expanded
             || ui::HeightClass::of(units.height) == ui::HeightClass::Short
     }
 
@@ -219,11 +220,17 @@ impl Desktop {
     }
 
     /// Tells `surface`'s window what size to be: the screen below the
-    /// bar where windows fill it, its own choice where they float.
+    /// bar where windows fill it, its own choice (as far as there is
+    /// room) where they float. A window that floats for the first time,
+    /// or again, is given a place; one that floated stays where it is.
     pub fn configure(&mut self, surface: &ObjectId) {
         let fills = self.fills();
         let units = self.units();
-        let place = (!fills).then(|| self.next_place());
+        let placed = self
+            .windows
+            .iter()
+            .any(|w| &w.surface.id() == surface && w.mapped && !w.filled);
+        let place = (!fills && !placed).then(|| self.next_place());
         let serial = self.next_serial();
         let Some(window) = self.windows.iter_mut().find(|w| &w.surface.id() == surface) else {
             return;
@@ -255,6 +262,29 @@ impl Desktop {
         window.xdg.configure(serial);
     }
 
+    /// Moves `surface`'s floating window, as little as need be, so that
+    /// all of it is on the screen below the bar; one too large for that
+    /// keeps its top left corner there.
+    pub fn keep_on_screen(&mut self, surface: &ObjectId) {
+        let units = self.units();
+        let Some(window) = self.windows.iter().find(|w| &w.surface.id() == surface) else {
+            return;
+        };
+        if window.filled {
+            return;
+        }
+        let rect = window.rect();
+        let at = self.snap(Point::new(
+            rect.x0.min(units.width - EDGE - rect.width()).max(EDGE),
+            rect.y0
+                .min(units.height - EDGE - rect.height())
+                .max(BAR + EDGE),
+        ));
+        if let Some(window) = self.window_mut(surface) {
+            window.position = at;
+        }
+    }
+
     /// Changes how many pixels a unit is, to the nearest scale the screen
     /// can have. Clients are told and draw again for it; what filled the
     /// screen still does, and a screen that became too small for floating
@@ -265,7 +295,6 @@ impl Desktop {
         if scale == old {
             return;
         }
-        let filled = self.fills();
         self.screen.scale = scale;
         eprintln!("desktop: scale {scale}");
         for told in &self.scales {
@@ -288,10 +317,13 @@ impl Desktop {
         let fills = self.fills();
         let surfaces: Vec<ObjectId> = self.windows.iter().map(|w| w.surface.id()).collect();
         for surface in surfaces {
-            if fills || filled {
-                // To the screen's new size, or back to its own.
-                self.configure(&surface);
-            } else if let Some(at) = self.window_mut(&surface).map(|w| w.position) {
+            // To the screen's new size, or to its own, as far as the
+            // screen now has room.
+            self.configure(&surface);
+            if fills {
+                continue;
+            }
+            if let Some(at) = self.window_mut(&surface).map(|w| w.position) {
                 // Still within reach, and on a whole pixel.
                 let at = self.snap(Point::new(
                     at.x.min(units.width - 4.0 * EDGE).max(0.0),
