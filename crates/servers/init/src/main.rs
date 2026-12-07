@@ -2538,7 +2538,18 @@ fn start_assistant(
         Some(name) => &["jarvisd", "--model", name],
         None => &["jarvisd"],
     };
-    let started = manager.spawn_with(buffer, program, arguments, &[], "/", &files, &special);
+    // Linked dynamically (it loads the Vulkan loader): its dynamic linker
+    // reads it again from its path.
+    let started = manager.spawn_at(
+        buffer,
+        program,
+        "/bin/jarvisd",
+        arguments,
+        &[],
+        "/",
+        &files,
+        &special,
+    );
     program.close();
     // The capability that registers skills; init keeps it.
     let registry = require(
