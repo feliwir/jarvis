@@ -480,7 +480,9 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
             pipes,
             terminal,
             assistant,
-            "/bin/assistant",
+            // The assistant's window, and the photo library's indexer,
+            // which keeps it up to date in the background.
+            "/bin/assistant;/bin/images --index --watch",
             None,
             None,
         );

@@ -12,6 +12,10 @@ ui = { path = "../../lib/ui" }
 # All in Rust. Not AVIF: decoding it takes dav1d, in C.
 image = { version = "0.25.10", default-features = false, features = ["rayon", "bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "tga", "tiff", "webp"] }
 kamadak-exif = "0.6.2"
+# The photo library, and the networks that find and tell apart faces.
+library = { path = "../../lib/library" }
+models = { path = "../../lib/models" }
+tensor = { path = "../../lib/tensor" }
 
 [build-dependencies]
 clap = { version = "4.6.10", features = ["derive"] }

@@ -157,6 +157,17 @@ pub fn details(file: &mut (impl BufRead + Seek)) -> Vec<(String, String)> {
     push("ISO", field(exif::Tag::PhotographicSensitivity));
     push("Focal length", field(exif::Tag::FocalLength));
     push("Flash", field(exif::Tag::Flash));
+    if let Some((latitude, longitude)) = gps(&exif) {
+        push("Place", Some(format!("{latitude:.5}, {longitude:.5}")));
+    }
+    push("Software", field(exif::Tag::Software));
+    push("Orientation", field(exif::Tag::Orientation));
+    out
+}
+
+/// Where it was taken: latitude and longitude in degrees, north and
+/// east positive.
+fn gps(exif: &exif::Exif) -> Option<(f64, f64)> {
     let place = |value: exif::Tag, reference: exif::Tag| -> Option<f64> {
         let field = exif.get_field(value, exif::In::PRIMARY)?;
         let exif::Value::Rational(parts) = &field.value else {
@@ -165,24 +176,46 @@ pub fn details(file: &mut (impl BufRead + Seek)) -> Vec<(String, String)> {
         let degrees = parts.first()?.to_f64()
             + parts.get(1).map_or(0.0, |r| r.to_f64()) / 60.0
             + parts.get(2).map_or(0.0, |r| r.to_f64()) / 3600.0;
-        let side = field_text(&exif, reference).unwrap_or_default();
+        let side = field_text(exif, reference).unwrap_or_default();
         Some(if side.starts_with('S') || side.starts_with('W') {
             -degrees
         } else {
             degrees
         })
     };
-    if let (Some(latitude), Some(longitude)) = (
-        place(exif::Tag::GPSLatitude, exif::Tag::GPSLatitudeRef),
-        place(exif::Tag::GPSLongitude, exif::Tag::GPSLongitudeRef),
-    ) && latitude.is_finite()
+    let latitude = place(exif::Tag::GPSLatitude, exif::Tag::GPSLatitudeRef)?;
+    let longitude = place(exif::Tag::GPSLongitude, exif::Tag::GPSLongitudeRef)?;
+    (latitude.is_finite()
         && longitude.is_finite()
-    {
-        push("Place", Some(format!("{latitude:.5}, {longitude:.5}")));
-    }
-    push("Software", field(exif::Tag::Software));
-    push("Orientation", field(exif::Tag::Orientation));
-    out
+        && latitude.abs() <= 90.0
+        && longitude.abs() <= 180.0)
+        .then_some((latitude, longitude))
+}
+
+/// For the photo library: when the picture was taken
+/// (`YYYY-MM-DD HH:MM:SS`, as the camera's clock said) and where.
+pub fn taken_and_place(file: &mut (impl BufRead + Seek)) -> (Option<String>, Option<(f64, f64)>) {
+    let Ok(exif) = exif::Reader::new().read_from_container(file) else {
+        return (None, None);
+    };
+    let taken = [exif::Tag::DateTimeOriginal, exif::Tag::DateTime]
+        .into_iter()
+        .find_map(|tag| {
+            let field = exif.get_field(tag, exif::In::PRIMARY)?;
+            let exif::Value::Ascii(parts) = &field.value else {
+                return None;
+            };
+            let date = exif::DateTime::from_ascii(parts.first()?).ok()?;
+            (date.year > 0 && (1..=12).contains(&date.month) && (1..=31).contains(&date.day)).then(
+                || {
+                    format!(
+                        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                        date.year, date.month, date.day, date.hour, date.minute, date.second
+                    )
+                },
+            )
+        });
+    (taken, gps(&exif))
 }
 
 fn field_text(exif: &exif::Exif, tag: exif::Tag) -> Option<String> {

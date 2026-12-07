@@ -24,6 +24,11 @@ use clap::Parser;
 /// save the picture changed as a copy beside it, "photo (edited).jpg",
 /// leaving FILE as it is; the mirroring is done first, then the turn,
 /// then the crop. A JPEG only turned or mirrored loses nothing.
+///
+/// --index adds the pictures in the FOLDERs (by default ~/Pictures) to
+/// the photo library, with when and where they were taken and, once face
+/// recognition is switched on in the viewer, the faces in them; with
+/// --watch it looks again every five minutes.
 #[derive(Parser, Debug)]
 #[command(name = "images", version)]
 pub struct Cli {
@@ -40,6 +45,21 @@ pub struct Cli {
     /// saving a copy.
     #[arg(long, value_name = "RATIO", requires = "file")]
     pub crop: Option<String>,
+    /// Index the pictures in these folders (by default ~/Pictures) for
+    /// the photo library.
+    #[arg(long, value_name = "FOLDER", num_args = 0.., conflicts_with_all = ["details", "turn", "mirror", "crop", "file"])]
+    pub index: Option<Vec<String>>,
+    /// With --index: index again every five minutes, for good.
+    #[arg(long, requires = "index")]
+    pub watch: bool,
+    /// Where the face networks are.
+    #[arg(
+        long,
+        value_name = "FOLDER",
+        default_value = "/mnt/data/models",
+        hide = true
+    )]
+    pub models: String,
     /// The picture to show.
     #[arg(value_name = "FILE")]
     pub file: Option<String>,
@@ -59,6 +79,12 @@ mod tests {
         assert_eq!(cli.turn.as_deref(), Some("right"));
         assert_eq!(cli.crop.as_deref(), Some("square"));
         assert!(Cli::try_parse_from(["images", "--details"]).is_err());
+        let cli = Cli::parse_from(["images", "--index", "--watch"]);
+        assert_eq!(cli.index, Some(Vec::new()));
+        assert!(cli.watch);
+        let cli = Cli::parse_from(["images", "--index", "/a", "/b"]);
+        assert_eq!(cli.index, Some(vec!["/a".to_string(), "/b".to_string()]));
+        assert!(Cli::try_parse_from(["images", "--watch"]).is_err());
         assert!(Cli::try_parse_from(["images", "--details", "--turn=left", "/a.jpg"]).is_err());
     }
 }

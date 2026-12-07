@@ -1960,7 +1960,10 @@ dependencies = [
  "gfx",
  "image",
  "kamadak-exif",
+ "library",
+ "models",
  "png 0.17.16",
+ "tensor",
  "ui",
 ]
 

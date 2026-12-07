@@ -694,3 +694,110 @@ fn the_assistant_reads_details_and_gets_edited_copies() {
     );
     fs::remove_dir_all(&folder).unwrap();
 }
+
+/// An EXIF block saying the picture is stored turned (orientation 6) and
+/// was taken on 5 June 2021.
+fn exif_taken() -> Vec<u8> {
+    let mut tiff = vec![b'I', b'I', 42, 0, 8, 0, 0, 0];
+    tiff.extend_from_slice(&2u16.to_le_bytes());
+    tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+    tiff.extend_from_slice(&3u16.to_le_bytes());
+    tiff.extend_from_slice(&1u32.to_le_bytes());
+    tiff.extend_from_slice(&6u16.to_le_bytes());
+    tiff.extend_from_slice(&[0, 0]);
+    // DateTime: ASCII, 20 bytes, after the directory.
+    tiff.extend_from_slice(&0x0132u16.to_le_bytes());
+    tiff.extend_from_slice(&2u16.to_le_bytes());
+    tiff.extend_from_slice(&20u32.to_le_bytes());
+    tiff.extend_from_slice(&38u32.to_le_bytes());
+    tiff.extend_from_slice(&0u32.to_le_bytes());
+    tiff.extend_from_slice(b"2021:06:05 14:30:00\0");
+    tiff
+}
+
+#[test]
+fn the_index_follows_the_folder() {
+    use library::Library;
+    use library::photos::Query;
+
+    let pictures = folder("index");
+    fs::create_dir_all(pictures.join("trip")).unwrap();
+    fs::create_dir_all(pictures.join(".thumbnails")).unwrap();
+    two_halves_jpeg(&pictures.join("trip/beach.jpg"), Some(exif_taken()));
+    two_halves_jpeg(&pictures.join("plain.jpg"), None);
+    two_halves_jpeg(&pictures.join(".thumbnails/small.jpg"), None);
+    fs::write(pictures.join("notes.txt"), "not a picture").unwrap();
+    let mut library = Library::in_memory().unwrap();
+    let folders = vec![pictures.clone()];
+    let mut no_networks = || None;
+
+    let done = index::pass(&mut library, &folders, &mut no_networks).unwrap();
+    assert_eq!((done.seen, done.new), (2, 2), "{done:?}");
+    let beach = library
+        .photo_by_path(&pictures.join("trip/beach.jpg"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(beach.taken.as_deref(), Some("2021-06-05 14:30:00"));
+    assert_eq!(
+        (beach.width, beach.height),
+        (Some(20), Some(40)),
+        "shown turned"
+    );
+    let in_june = library
+        .find_photos(&Query {
+            from: Some("2021-06".into()),
+            to: Some("2021-06".into()),
+            ..Query::default()
+        })
+        .unwrap();
+    assert_eq!(in_june.total, 1);
+
+    let again = index::pass(&mut library, &folders, &mut no_networks).unwrap();
+    assert_eq!((again.seen, again.new, again.changed), (2, 0, 0));
+
+    fs::rename(pictures.join("trip/beach.jpg"), pictures.join("beach.jpg")).unwrap();
+    fs::remove_file(pictures.join("plain.jpg")).unwrap();
+    let moved = index::pass(&mut library, &folders, &mut no_networks).unwrap();
+    assert_eq!((moved.moved, moved.gone, moved.new), (1, 1, 0), "{moved:?}");
+    let beach_now = library
+        .photo_by_path(&pictures.join("beach.jpg"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        beach_now.id, beach.id,
+        "a moved photo keeps what is known of it"
+    );
+
+    // Face recognition is off until switched on: no faces looked for.
+    assert_eq!(moved.looked, 0);
+    let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../disk/models");
+    let portrait = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../disk/pictures/portraits/obama-family-2011.jpg");
+    if models.join(index::DETECTOR).exists() && portrait.exists() {
+        fs::copy(&portrait, pictures.join("family.jpg")).unwrap();
+        library.set_faces_enabled(true).unwrap();
+        let networks: &'static index::Faces =
+            Box::leak(Box::new(index::Faces::open(&models).unwrap()));
+        let mut faces = || Some(networks);
+        let looked = index::pass(&mut library, &folders, &mut faces).unwrap();
+        assert_eq!(looked.looked, 2, "{looked:?}");
+        assert_eq!(looked.faces, 4, "the family photo's four faces");
+        let family = library
+            .photo_by_path(&pictures.join("family.jpg"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(family.faces_by.as_deref(), Some(index::FACES_MODEL));
+        let found = library.faces_in(family.id).unwrap();
+        let (width, height) = (family.width.unwrap() as f32, family.height.unwrap() as f32);
+        assert!(found.iter().all(|f| f.x >= -1.0
+            && f.y >= -1.0
+            && f.x + f.width <= width + 1.0
+            && f.y + f.height <= height + 1.0
+            && f.embedding.len() == 128));
+        let quiet = index::pass(&mut library, &folders, &mut faces).unwrap();
+        assert_eq!(quiet.looked, 0, "looked for once");
+    } else {
+        eprintln!("the face networks or portraits are not in disk: faces skipped");
+    }
+    fs::remove_dir_all(&pictures).unwrap();
+}

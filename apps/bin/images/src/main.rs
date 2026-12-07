@@ -5,6 +5,7 @@ mod cli;
 mod edit;
 mod exif;
 mod headless;
+mod index;
 mod load;
 mod orient;
 mod render;
@@ -487,6 +488,14 @@ impl Widget<Message> for Keys {
 
 fn main() {
     let cli = cli::Cli::parse();
+    if let Some(folders) = cli.index {
+        let folders = folders.iter().map(|f| absolute(Path::new(f))).collect();
+        if let Err(why) = index::run(folders, cli.watch, Path::new(&cli.models)) {
+            eprintln!("images: {why}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Some(file) = &cli.file
         && (cli.details || cli.turn.is_some() || cli.mirror.is_some() || cli.crop.is_some())
     {
