@@ -55,6 +55,116 @@ pub fn set_embedded(on: bool) {
     EMBEDDED.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// How wide a window is, which decides how a view arranges itself: one
+/// pane or two, a sidebar or none. Widths are in units (see [`scale`]),
+/// so a phone's screen and a narrow window on a monitor are alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WidthClass {
+    /// Below 600 units: a phone held upright, a narrow window. One pane.
+    Compact,
+    /// 600 to 839 units: a phone on its side, a tablet upright.
+    Medium,
+    /// 840 units and wider: a desktop window. Room for panes side by side.
+    Expanded,
+}
+
+impl WidthClass {
+    /// The width from which a window is no longer compact.
+    pub const MEDIUM: f64 = 600.0;
+    /// The width from which a window is expanded.
+    pub const EXPANDED: f64 = 840.0;
+
+    pub fn of(width: f64) -> Self {
+        if width < Self::MEDIUM {
+            Self::Compact
+        } else if width < Self::EXPANDED {
+            Self::Medium
+        } else {
+            Self::Expanded
+        }
+    }
+}
+
+/// How high a window is. Height only takes things away: a short window
+/// shows one pane whatever its width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HeightClass {
+    /// Below 480 units: a phone on its side.
+    Short,
+    Regular,
+}
+
+impl HeightClass {
+    /// The height from which a window is no longer short.
+    pub const REGULAR: f64 = 480.0;
+
+    pub fn of(height: f64) -> Self {
+        if height < Self::REGULAR {
+            Self::Short
+        } else {
+            Self::Regular
+        }
+    }
+}
+
+/// The smallest window a program must work in, in units: a phone's
+/// screen less the shell's bars, upright or on its side.
+pub const SMALLEST_WINDOW: Size = Size::new(360.0, 288.0);
+
+/// The window's size in units, as the view is being built for it.
+pub fn window_size() -> Size {
+    use std::sync::atomic::Ordering::Relaxed;
+    Size::new(
+        WINDOW_WIDTH.load(Relaxed) as f64,
+        WINDOW_HEIGHT.load(Relaxed) as f64,
+    )
+}
+
+/// The window's width class. A view reads it to choose its arrangement,
+/// and is built again when the window changes size: never from the kind
+/// of device, never from the scale.
+pub fn width_class() -> WidthClass {
+    WidthClass::of(window_size().width)
+}
+
+/// The window's height class (see [`width_class`]).
+pub fn height_class() -> HeightClass {
+    HeightClass::of(window_size().height)
+}
+
+static WINDOW_WIDTH: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(wayland::DEFAULT_SIZE.0);
+static WINDOW_HEIGHT: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(wayland::DEFAULT_SIZE.1);
+
+/// Says how large the window is, in units: the Wayland backend does this
+/// before it builds a view; tests do, to draw a view at a size.
+pub fn set_window_size(size: Size) {
+    use std::sync::atomic::Ordering::Relaxed;
+    WINDOW_WIDTH.store(size.width.max(0.0) as u32, Relaxed);
+    WINDOW_HEIGHT.store(size.height.max(0.0) as u32, Relaxed);
+}
+
+/// Pixels per unit on the screen the window is on. Everything a view
+/// says is in units, so it has no need of this; it is here for what
+/// passes the scale on (see [`host`]). It can change while a program
+/// runs.
+pub fn scale() -> f64 {
+    SCALE.load(std::sync::atomic::Ordering::Relaxed) as f64 / SCALE_STEPS
+}
+
+/// The scale is kept, as Wayland sends it, in 120ths.
+const SCALE_STEPS: f64 = 120.0;
+static SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(120);
+
+/// Says what the scale is: the Wayland backend does this.
+pub fn set_scale(scale: f64) {
+    SCALE.store(
+        (scale * SCALE_STEPS).round().max(1.0) as u32,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
 /// What a user did, as a widget sees it: positions are in the window.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
@@ -63,7 +173,7 @@ pub enum Event {
     PointerLeave,
     PointerDown(Point),
     PointerUp(Point),
-    /// Wheel or touchpad: how far to scroll, in pixels (positive: down).
+    /// Wheel or touchpad: how far to scroll, in units (positive: down).
     Scroll(Point, f64),
     Key(Key),
     /// Text typed (one or more characters), for the focused widget.
@@ -177,8 +287,8 @@ pub trait App {
         false
     }
 
-    /// The window's size when it opens, in pixels; the desktop may
-    /// change it.
+    /// The window's size when it opens, in units; the desktop may
+    /// change it (on a small screen a window fills it).
     fn size(&self) -> (u32, u32) {
         wayland::DEFAULT_SIZE
     }
@@ -229,6 +339,19 @@ impl<M: 'static> Frame<M> {
 /// Renders `app`'s view at `size` into premultiplied RGBA, without a
 /// window: for tests and screenshots.
 pub fn render<A: App>(app: &A, size: Size, fonts: &mut Fonts, state: &mut State) -> Vec<u8> {
+    render_scaled(app, size, 1.0, fonts, state)
+}
+
+/// Renders `app`'s view at `size` units and `scale` pixels a unit: the
+/// picture is `size` times `scale` large, rounded.
+pub fn render_scaled<A: App>(
+    app: &A,
+    size: Size,
+    scale: f64,
+    fonts: &mut Fonts,
+    state: &mut State,
+) -> Vec<u8> {
+    set_window_size(size);
     let mut messages = Vec::new();
     let mut requests = Vec::new();
     let mut cx = Context {
@@ -239,8 +362,10 @@ pub fn render<A: App>(app: &A, size: Size, fonts: &mut Fonts, state: &mut State)
         requests: &mut requests,
     };
     let mut frame = Frame::new(app.view(), size, &mut cx);
-    let mut canvas = Canvas::new(size.width as u16, size.height as u16);
-    canvas.begin(size.width as u16, size.height as u16);
+    let (width, height) = wayland::pixels((size.width as u32, size.height as u32), scale);
+    let mut canvas = Canvas::new(width as u16, height as u16);
+    canvas.set_scale(scale);
+    canvas.begin(width as u16, height as u16);
     frame.paint(&mut canvas, &mut cx);
     canvas.finish_rgba()
 }

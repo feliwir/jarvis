@@ -442,21 +442,17 @@ fn card(card: &Card, host: &Host) -> Element<Message> {
         ),
     };
     let guest = card.guest;
+    // The program's size in units (its picture has more pixels than that
+    // on a finer screen); until it has one, the usual compact view's.
+    let size = host.size(guest).unwrap_or(Size::new(
+        ui::wayland::EMBEDDED_SIZE.0 as f64,
+        ui::wayland::EMBEDDED_SIZE.1 as f64,
+    ));
     // The header spans the program's picture, not the answer.
-    let width = host
-        .image(guest)
-        .map_or(ui::wayland::EMBEDDED_SIZE.0 as f64, |image| {
-            image.size().width
-        })
-        + 2.0;
-    let picture = ui::host::embed(
-        host.image(guest),
-        Size::new(
-            ui::wayland::EMBEDDED_SIZE.0 as f64,
-            ui::wayland::EMBEDDED_SIZE.1 as f64,
-        ),
-        move |input| Message::Guest(guest, input),
-    );
+    let width = size.width + 2.0;
+    let picture = ui::host::embed(host.image(guest), size, move |input| {
+        Message::Guest(guest, input)
+    });
     // Framed, so it reads as the program, apart from the answer.
     let picture = picture.padding(1.0).background(SURFACE).border(BORDER).el();
     column(SPACE_1, vec![header.el(), picture])

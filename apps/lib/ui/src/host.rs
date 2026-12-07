@@ -13,8 +13,13 @@
 //! server (the desktop's), where it goes on as an ordinary window.
 //!
 //! Offered: `wl_compositor`, `wl_shm` (ARGB8888, XRGB8888), `wl_seat`
-//! (pointer, keyboard), `xdg_wm_base` (toplevels only) and
+//! (pointer, keyboard), `xdg_wm_base` (toplevels only),
+//! `wp_fractional_scale_manager_v1` with `wp_viewporter`, and
 //! `jarvis_embedding_v1`. The program's first toplevel is what is shown.
+//!
+//! The programs are told the window's own scale ([`crate::scale`]), and
+//! again when it changes, so their pictures are as fine as the window
+//! around them; a picture's size in units is [`Host::size`].
 
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::process::{Child, Command};
@@ -25,6 +30,10 @@ use std::time::Instant;
 
 use gfx::palette::{BODY, RADIUS_PANEL, SURFACE, TEXT_MUTED};
 use gfx::{Canvas, Image, Point, Rect, Size, TextStyle};
+use wayland_protocols::wp::fractional_scale::v1::server::{
+    wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+};
+use wayland_protocols::wp::viewporter::server::{wp_viewport, wp_viewporter};
 use wayland_protocols::xdg::shell::server::{
     xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
@@ -80,6 +89,11 @@ struct Guest {
     pointers: Vec<wl_pointer::WlPointer>,
     keyboards: Vec<wl_keyboard::WlKeyboard>,
     image: Option<Image>,
+    /// The picture's size in units: what the program says its buffer is
+    /// shown at, or the buffer's own size.
+    size: Size,
+    /// Where it is told the scale.
+    scales: Vec<wp_fractional_scale_v1::WpFractionalScaleV1>,
     callbacks: Vec<wl_callback::WlCallback>,
     title: String,
     /// The pointer is on it, as it was told.
@@ -95,6 +109,8 @@ pub struct Server {
     started: Instant,
     /// A program's picture or title changed since the last poll.
     changed: bool,
+    /// The scale the programs were last told, in 120ths.
+    scale: u32,
     /// An empty file, as every keyboard's keymap: the toolkit reads raw
     /// key codes and needs none.
     keymap: Option<OwnedFd>,
@@ -157,6 +173,11 @@ impl Host {
         handle.create_global::<Server, wl_shm::WlShm, ()>(1, ());
         handle.create_global::<Server, wl_seat::WlSeat, ()>(5, ());
         handle.create_global::<Server, xdg_wm_base::XdgWmBase, ()>(1, ());
+        handle.create_global::<Server, wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, ()>(
+            1,
+            (),
+        );
+        handle.create_global::<Server, wp_viewporter::WpViewporter, ()>(1, ());
         if embedding {
             handle.create_global::<Server, JarvisEmbeddingV1, ()>(1, ());
         }
@@ -168,6 +189,7 @@ impl Host {
                 serial: 0,
                 started: Instant::now(),
                 changed: false,
+                scale: scale_now(),
                 keymap,
             },
         })
@@ -191,6 +213,8 @@ impl Host {
             pointers: Vec::new(),
             keyboards: Vec::new(),
             image: None,
+            size: Size::ZERO,
+            scales: Vec::new(),
             callbacks: Vec::new(),
             title: String::new(),
             hovered: false,
@@ -252,6 +276,16 @@ impl Host {
             }
         }
         let _ = self.display.dispatch_clients(&mut self.server);
+        // The window's scale changed: the programs draw for the new one.
+        let scale = scale_now();
+        if scale != self.server.scale {
+            self.server.scale = scale;
+            for guest in &self.server.guests {
+                for told in &guest.scales {
+                    told.preferred_scale(scale);
+                }
+            }
+        }
         let time = self.server.now();
         for guest in &mut self.server.guests {
             for callback in guest.callbacks.drain(..) {
@@ -273,6 +307,7 @@ impl Host {
                     guest.embedding = None;
                     guest.pointers.clear();
                     guest.keyboards.clear();
+                    guest.scales.clear();
                     self.server.changed = true;
                 }
             }
@@ -300,6 +335,16 @@ impl Host {
             .iter()
             .find(|guest| guest.id == id)
             .and_then(|guest| guest.image.clone())
+    }
+
+    /// The size of the program's picture in units, once it has one: the
+    /// picture itself has as many pixels as the scale makes of that.
+    pub fn size(&self, id: GuestId) -> Option<Size> {
+        self.server
+            .guests
+            .iter()
+            .find(|guest| guest.id == id && guest.image.is_some())
+            .map(|guest| guest.size)
     }
 
     /// The title it gave its window.
@@ -450,8 +495,9 @@ pub enum GuestInput {
 
 // ---- the widget ----
 
-/// A program's picture (`image`, from [`Host::image`]), `size` large
-/// until it has one; what the user does on it becomes messages through
+/// A program's picture (`image`, from [`Host::image`]) shown `size`
+/// units large ([`Host::size`]; until it has a picture, the size to keep
+/// free for it). What the user does on it becomes messages through
 /// `on_input`, for [`Host::input`].
 pub fn embed<M: 'static>(
     image: Option<Image>,
@@ -459,7 +505,7 @@ pub fn embed<M: 'static>(
     on_input: impl Fn(GuestInput) -> M + 'static,
 ) -> Element<M> {
     Element::new(Embed {
-        size: image.as_ref().map_or(size, Image::size),
+        size,
         image,
         on_input: Box::new(on_input),
         rect: Rect::ZERO,
@@ -496,8 +542,10 @@ impl<M: 'static> Widget<M> for Embed<M> {
     fn paint(&mut self, canvas: &mut Canvas, cx: &mut Context<M>, _path: &Path) {
         match &self.image {
             Some(image) => {
+                // Its picture is `self.size` units large, whatever it has
+                // in pixels; the window may leave it less width.
                 canvas.push_clip(self.rect);
-                canvas.image(image, self.rect.origin());
+                canvas.image_in(image, Rect::from_origin_size(self.rect.origin(), self.size));
                 canvas.pop_clip();
             }
             None => {
@@ -636,7 +684,27 @@ impl Dispatch<wl_region::WlRegion, ()> for Server {
 struct Pending {
     buffer: Option<Option<wl_buffer::WlBuffer>>,
     callbacks: Vec<wl_callback::WlCallback>,
+    /// What changed, in the buffer's pixels and in the surface's units.
     damage: Option<Rect>,
+    damage_units: Option<Rect>,
+    /// The size its buffer is shown at, in units (`wp_viewport`); it
+    /// stays until changed.
+    shown_at: Option<Size>,
+}
+
+/// The scale to tell programs: the window's own, in 120ths.
+fn scale_now() -> u32 {
+    (crate::scale() * 120.0).round().max(1.0) as u32
+}
+
+/// The box `x, y, width, height` as a rectangle.
+fn boxed(x: i32, y: i32, width: i32, height: i32) -> Rect {
+    Rect::new(
+        x as f64,
+        y as f64,
+        x as f64 + width as f64,
+        y as f64 + height as f64,
+    )
 }
 
 impl Dispatch<wl_surface::WlSurface, Mutex<Pending>> for Server {
@@ -652,32 +720,37 @@ impl Dispatch<wl_surface::WlSurface, Mutex<Pending>> for Server {
         let mut pending = pending.lock().unwrap();
         match request {
             wl_surface::Request::Attach { buffer, .. } => pending.buffer = Some(buffer),
-            wl_surface::Request::Damage {
-                x,
-                y,
-                width,
-                height,
-            }
-            | wl_surface::Request::DamageBuffer {
+            wl_surface::Request::DamageBuffer {
                 x,
                 y,
                 width,
                 height,
             } => {
-                let rect = Rect::new(
-                    x as f64,
-                    y as f64,
-                    x as f64 + width as f64,
-                    y as f64 + height as f64,
-                );
+                let rect = boxed(x, y, width, height);
                 pending.damage = Some(pending.damage.map_or(rect, |d| d.union(rect)));
+            }
+            wl_surface::Request::Damage {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                let rect = boxed(x, y, width, height);
+                pending.damage_units = Some(pending.damage_units.map_or(rect, |d| d.union(rect)));
             }
             wl_surface::Request::Frame { callback } => {
                 pending.callbacks.push(data_init.init(callback, ()));
             }
             wl_surface::Request::Commit => {
                 let callbacks = std::mem::take(&mut pending.callbacks);
-                let damage = pending.damage.take();
+                // Damage in units cannot be placed in the buffer without
+                // more care than it is worth here: the whole picture then.
+                let damage = pending
+                    .damage
+                    .take()
+                    .filter(|_| pending.damage_units.is_none());
+                pending.damage_units = None;
+                let shown_at = pending.shown_at;
                 let buffer = pending.buffer.take();
                 let Some(guest) = guest_of(client).and_then(|id| server.guest(id)) else {
                     return;
@@ -695,6 +768,9 @@ impl Dispatch<wl_surface::WlSurface, Mutex<Pending>> for Server {
                     guest.image = buffer.as_ref().and_then(|b| read_buffer(b, kept));
                     if let Some(buffer) = &buffer {
                         buffer.release();
+                    }
+                    if let Some(image) = &guest.image {
+                        guest.size = shown_at.unwrap_or(image.size());
                     }
                     if guest.image.is_some() && guest.status == Status::Starting {
                         guest.status = Status::Shown;
@@ -1076,6 +1152,121 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Server {
         {
             guest.title = title;
             server.changed = true;
+        }
+    }
+}
+
+// ---- scale ----
+
+impl GlobalDispatch<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, ()> for Server {
+    fn bind(
+        _: &mut Self,
+        _: &DisplayHandle,
+        _: &Client,
+        resource: New<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
+        _: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, ()> for Server {
+    fn request(
+        server: &mut Self,
+        client: &Client,
+        _: &wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+        request: wp_fractional_scale_manager_v1::Request,
+        _: &(),
+        _: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let wp_fractional_scale_manager_v1::Request::GetFractionalScale { id, .. } = request {
+            let told = data_init.init(id, ());
+            told.preferred_scale(server.scale);
+            if let Some(guest) = guest_of(client).and_then(|id| server.guest(id)) {
+                guest.scales.push(told);
+            }
+        }
+    }
+}
+
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for Server {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        _: wp_fractional_scale_v1::Request,
+        _: &(),
+        _: &DisplayHandle,
+        _: &mut DataInit<'_, Self>,
+    ) {
+    }
+
+    fn destroyed(
+        server: &mut Self,
+        _: ClientId,
+        told: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        _: &(),
+    ) {
+        for guest in &mut server.guests {
+            guest.scales.retain(|one| one != told);
+        }
+    }
+}
+
+impl GlobalDispatch<wp_viewporter::WpViewporter, ()> for Server {
+    fn bind(
+        _: &mut Self,
+        _: &DisplayHandle,
+        _: &Client,
+        resource: New<wp_viewporter::WpViewporter>,
+        _: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<wp_viewporter::WpViewporter, ()> for Server {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &wp_viewporter::WpViewporter,
+        request: wp_viewporter::Request,
+        _: &(),
+        _: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let wp_viewporter::Request::GetViewport { id, surface } = request {
+            data_init.init(id, surface);
+        }
+    }
+}
+
+impl Dispatch<wp_viewport::WpViewport, wl_surface::WlSurface> for Server {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &wp_viewport::WpViewport,
+        request: wp_viewport::Request,
+        surface: &wl_surface::WlSurface,
+        _: &DisplayHandle,
+        _: &mut DataInit<'_, Self>,
+    ) {
+        let Some(pending) = surface.data::<Mutex<Pending>>() else {
+            return;
+        };
+        let mut pending = pending.lock().unwrap();
+        match request {
+            // -1, -1 unsets it. A source rectangle is not taken: the
+            // whole buffer is shown.
+            wp_viewport::Request::SetDestination { width, height } => {
+                pending.shown_at =
+                    (width > 0 && height > 0).then(|| Size::new(width as f64, height as f64));
+            }
+            wp_viewport::Request::Destroy => pending.shown_at = None,
+            _ => {}
         }
     }
 }

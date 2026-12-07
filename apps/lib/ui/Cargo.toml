@@ -11,7 +11,7 @@ wayland-client = "0.31"
 # Showing other programs inside a window (see `host`).
 wayland-server = "0.31"
 wayland-scanner = "0.31"
-wayland-protocols = { version = "0.32", features = ["client", "server"] }
+wayland-protocols = { version = "0.32", features = ["client", "server", "staging"] }
 rustix = { version = "1", features = ["fs", "mm", "event"] }
 
 [dev-dependencies]

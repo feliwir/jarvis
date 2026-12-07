@@ -7,6 +7,13 @@
 //! paced by the compositor's frame callbacks. The window draws its own
 //! frame (a [`title_bar`](crate::title_bar) in the view).
 //!
+//! Sizes are in units. Where the compositor says how many pixels a unit
+//! is (`wp_fractional_scale_v1`, whole or not, and it may say so again at
+//! any time), the frame is drawn that much finer into a larger buffer and
+//! shown at the window's size in units (`wp_viewporter`); elsewhere a
+//! unit is a pixel. The view is told the window's size
+//! ([`crate::width_class`]) and built again whenever that changes.
+//!
 //! A server that shows the program inside another's window (see
 //! [`crate::host`]) offers `jarvis_embedding_v1`: the program then shows
 //! its compact view ([`crate::embedded`]), and when that server says
@@ -25,13 +32,16 @@ use wayland_client::protocol::{
     wl_shm_pool, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+};
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 use crate::keys::{self, Modifiers};
 use crate::protocols::client::jarvis_embedding_v1::{self, JarvisEmbeddingV1};
 use crate::{App, Context, Event, Frame, Request, State};
 
-/// Size of a window the compositor leaves to the application.
 /// A window's size when the application does not say (`App::size`).
 pub const DEFAULT_SIZE: (u32, u32) = (720, 480);
 /// A compact view's size when the application does not say
@@ -41,6 +51,13 @@ pub const EMBEDDED_SIZE: (u32, u32) = (440, 260);
 const TICK: Duration = Duration::from_millis(100);
 /// Linux's left mouse button.
 const BUTTON_LEFT: u32 = 0x110;
+
+/// The pixels of a picture `size` units large at `scale`: rounded, and
+/// never none.
+pub fn pixels(size: (u32, u32), scale: f64) -> (u32, u32) {
+    let side = |units: u32| ((units as f64 * scale).round() as u32).max(1);
+    (side(size.0), side(size.1))
+}
 
 /// Why a window could not run.
 #[derive(Debug)]
@@ -82,6 +99,13 @@ struct Window<A: App> {
     shm: Option<wl_shm::WlShm>,
     seat: Option<wl_seat::WlSeat>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
+    /// Offered where a unit need not be a pixel.
+    scales: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
+    viewporter: Option<wp_viewporter::WpViewporter>,
+    /// Says what size, in units, the window's buffer is shown at.
+    viewport: Option<wp_viewport::WpViewport>,
+    /// Pixels per unit, as the compositor last said.
+    scale: f64,
     /// Offered when shown inside another program's window.
     embedding: Option<JarvisEmbeddingV1>,
     /// The server that showed it inside a window asked it to move here.
@@ -91,10 +115,16 @@ struct Window<A: App> {
     configured: bool,
     /// Size asked for by the compositor; 0 for ours to choose.
     asked: (u32, u32),
+    /// The size the application would like (`App::size`).
+    preferred: (u32, u32),
+    /// The most room the compositor says a window has; 0 for unknown.
+    bounds: (u32, u32),
+    /// In units.
     size: (u32, u32),
-    /// Buffers for `size`, their memory and mapping.
+    /// Buffers for `size` at `scale`, their memory and mapping.
     buffers: Vec<Buffer>,
     memory: Option<(OwnedFd, *mut u8, usize)>,
+    /// In pixels.
     buffer_size: (u32, u32),
     canvas: Canvas,
     /// The last frame drawn, and the one being drawn (BGRA): compared to
@@ -143,6 +173,7 @@ impl<A: App + 'static> Window<A> {
             // builds on the text the one before left), so the view is
             // built again now, not at the next frame.
             let (width, height) = self.size;
+            crate::set_window_size(Size::new(width as f64, height as f64));
             let mut no_messages = Vec::new();
             let mut cx = Context {
                 fonts: &mut self.fonts,
@@ -184,9 +215,10 @@ impl<A: App + 'static> Window<A> {
         }
     }
 
-    /// Makes buffers for the current size, if they do not fit.
+    /// Makes buffers for the current size and scale, if they do not fit.
     fn ensure_buffers(&mut self, qh: &QueueHandle<Self>) -> Result<(), Error> {
-        if self.buffer_size == self.size && !self.buffers.is_empty() {
+        let wanted = pixels(self.size, self.scale);
+        if self.buffer_size == wanted && !self.buffers.is_empty() {
             return Ok(());
         }
         for buffer in self.buffers.drain(..) {
@@ -198,7 +230,7 @@ impl<A: App + 'static> Window<A> {
                 let _ = rustix::mm::munmap(address.cast(), length);
             }
         }
-        let (width, height) = self.size;
+        let (width, height) = wanted;
         let stride = width as usize * 4;
         let one = stride * height as usize;
         let length = one * 2;
@@ -238,7 +270,7 @@ impl<A: App + 'static> Window<A> {
         }
         pool.destroy();
         self.memory = Some((fd, address.cast(), length));
-        self.buffer_size = self.size;
+        self.buffer_size = wanted;
         Ok(())
     }
 
@@ -251,8 +283,10 @@ impl<A: App + 'static> Window<A> {
         let Some(index) = self.buffers.iter().position(|b| !b.busy) else {
             return Ok(());
         };
-        let (width, height) = self.size;
-        let size = Size::new(width as f64, height as f64);
+        let units = self.size;
+        let size = Size::new(units.0 as f64, units.1 as f64);
+        // The frame, in pixels.
+        let (width, height) = self.buffer_size;
         let mut messages = Vec::new();
         let mut requests = Vec::new();
         let mut cx = Context {
@@ -263,9 +297,11 @@ impl<A: App + 'static> Window<A> {
             requests: &mut requests,
         };
         if self.dirty || self.frame.is_none() {
+            crate::set_window_size(size);
             self.frame = Some(Frame::new(self.app.view(), size, &mut cx));
         }
         let frame = self.frame.as_mut().expect("built above");
+        self.canvas.set_scale(self.scale);
         self.canvas.begin(width as u16, height as u16);
         frame.paint(&mut self.canvas, &mut cx);
         let stride = width as usize * 4;
@@ -302,6 +338,9 @@ impl<A: App + 'static> Window<A> {
         }
         buffer.busy = true;
         let surface = self.surface.as_ref().expect("made at start");
+        if let Some(viewport) = &self.viewport {
+            viewport.set_destination(units.0 as i32, units.1 as i32);
+        }
         surface.attach(Some(&buffer.buffer), 0, 0);
         surface.damage_buffer(x as i32, y as i32, w as i32, h as i32);
         surface.frame(qh, ());
@@ -406,12 +445,18 @@ fn session<A: App + 'static>(
         shm: None,
         seat: None,
         wm_base: None,
+        scales: None,
+        viewporter: None,
+        viewport: None,
+        scale: 1.0,
         embedding: None,
         move_to: None,
         surface: None,
         toplevel: None,
         configured: false,
         asked: (0, 0),
+        preferred: (0, 0),
+        bounds: (0, 0),
         size: (0, 0),
         buffers: Vec::new(),
         memory: None,
@@ -441,11 +486,13 @@ fn session<A: App + 'static>(
         eprintln!("ui: globals bound");
     }
     crate::set_embedded(window.embedding.is_some());
-    window.size = if window.embedding.is_some() {
+    window.preferred = if window.embedding.is_some() {
         window.app.embedded_size()
     } else {
         window.app.size()
     };
+    window.size = window.preferred;
+    crate::set_scale(1.0);
     let compositor = window
         .compositor
         .clone()
@@ -456,6 +503,14 @@ fn session<A: App + 'static>(
         .ok_or(Error::Missing("xdg_wm_base"))?;
     window.shm.as_ref().ok_or(Error::Missing("wl_shm"))?;
     let surface = compositor.create_surface(&qh, ());
+    // Before the window, so its scale is known when it is first drawn.
+    if let Some(scales) = &window.scales {
+        scales.get_fractional_scale(&surface, &qh, ());
+        window.viewport = window
+            .viewporter
+            .as_ref()
+            .map(|viewporter| viewporter.get_viewport(&surface, &qh, ()));
+    }
     let xdg = wm_base.get_xdg_surface(&surface, &qh, ());
     let toplevel = xdg.get_toplevel(&qh, ());
     toplevel.set_title(title.clone());
@@ -572,7 +627,13 @@ impl<A: App + 'static> Dispatch<wl_registry::WlRegistry, ()> for Window<A> {
                 }
                 "wl_shm" => window.shm = Some(registry.bind(name, 1, qh, ())),
                 "wl_seat" => window.seat = Some(registry.bind(name, version.min(7), qh, ())),
-                "xdg_wm_base" => window.wm_base = Some(registry.bind(name, 1, qh, ())),
+                "xdg_wm_base" => {
+                    window.wm_base = Some(registry.bind(name, version.min(4), qh, ()));
+                }
+                "wp_fractional_scale_manager_v1" => {
+                    window.scales = Some(registry.bind(name, 1, qh, ()));
+                }
+                "wp_viewporter" => window.viewporter = Some(registry.bind(name, 1, qh, ())),
                 "jarvis_embedding_v1" => {
                     window.embedding = Some(registry.bind(name, 1, qh, ()));
                 }
@@ -608,10 +669,26 @@ impl<A: App + 'static> Dispatch<xdg_surface::XdgSurface, ()> for Window<A> {
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
             surface.ack_configure(serial);
+            // Left to the application: the size it would like, as far
+            // as there is room, and never less than a program must
+            // work in.
+            let fit = |wanted: u32, room: u32, least: f64| match room {
+                0 => wanted,
+                room => wanted.min(room.max(least as u32)),
+            };
+            let least = crate::SMALLEST_WINDOW;
             let (width, height) = window.asked;
             let size = (
-                if width == 0 { window.size.0 } else { width },
-                if height == 0 { window.size.1 } else { height },
+                if width == 0 {
+                    fit(window.preferred.0, window.bounds.0, least.width)
+                } else {
+                    width
+                },
+                if height == 0 {
+                    fit(window.preferred.1, window.bounds.1, least.height)
+                } else {
+                    height
+                },
             );
             if size != window.size || !window.configured {
                 window.size = size;
@@ -635,8 +712,34 @@ impl<A: App + 'static> Dispatch<xdg_toplevel::XdgToplevel, ()> for Window<A> {
             xdg_toplevel::Event::Configure { width, height, .. } => {
                 window.asked = (width.max(0) as u32, height.max(0) as u32);
             }
+            xdg_toplevel::Event::ConfigureBounds { width, height } => {
+                window.bounds = (width.max(0) as u32, height.max(0) as u32);
+            }
             xdg_toplevel::Event::Close => window.closed = true,
             _ => {}
+        }
+    }
+}
+
+impl<A: App + 'static> Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for Window<A> {
+    fn event(
+        window: &mut Self,
+        _: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // In 120ths. The window keeps its size in units; its frame is
+        // drawn again, finer or coarser, into buffers of the new size.
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            let scale = scale.max(1) as f64 / 120.0;
+            // Without a viewport the buffer's pixels are the window's size.
+            if window.viewport.is_some() && scale != window.scale {
+                window.scale = scale;
+                crate::set_scale(scale);
+                window.dirty = true;
+            }
         }
     }
 }
@@ -802,10 +905,22 @@ delegate_noop!(@<A: App + 'static> Window<A>: ignore wl_compositor::WlCompositor
 delegate_noop!(@<A: App + 'static> Window<A>: ignore wl_surface::WlSurface);
 delegate_noop!(@<A: App + 'static> Window<A>: ignore wl_shm::WlShm);
 delegate_noop!(@<A: App + 'static> Window<A>: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(@<A: App + 'static> Window<A>: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
+delegate_noop!(@<A: App + 'static> Window<A>: ignore wp_viewporter::WpViewporter);
+delegate_noop!(@<A: App + 'static> Window<A>: ignore wp_viewport::WpViewport);
 
 #[cfg(test)]
 mod tests {
-    use super::{changed_area, union};
+    use super::{changed_area, pixels, union};
+
+    #[test]
+    fn a_size_in_units_has_pixels() {
+        assert_eq!(pixels((720, 480), 1.0), (720, 480));
+        assert_eq!(pixels((360, 688), 2.0), (720, 1376));
+        // Rounded at a scale between; and never nothing.
+        assert_eq!(pixels((731, 3), 1.75), (1279, 5));
+        assert_eq!(pixels((0, 0), 1.5), (1, 1));
+    }
 
     #[test]
     fn the_union_boxes_both() {

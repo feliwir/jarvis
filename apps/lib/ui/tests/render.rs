@@ -152,3 +152,17 @@ fn clicking_the_button_sends() {
         Some(&Message::Edit("What runs right now?!".into()))
     );
 }
+
+/// A window's width and height have classes, and a view reads them.
+#[test]
+fn a_window_has_a_size_class() {
+    use ui::{HeightClass, WidthClass};
+    assert_eq!(WidthClass::of(360.0), WidthClass::Compact);
+    assert_eq!(WidthClass::of(599.0), WidthClass::Compact);
+    assert_eq!(WidthClass::of(600.0), WidthClass::Medium);
+    assert_eq!(WidthClass::of(839.0), WidthClass::Medium);
+    assert_eq!(WidthClass::of(840.0), WidthClass::Expanded);
+    assert_eq!(HeightClass::of(479.0), HeightClass::Short);
+    assert_eq!(HeightClass::of(480.0), HeightClass::Regular);
+    assert!(WidthClass::Compact < WidthClass::Expanded);
+}
