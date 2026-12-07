@@ -1,0 +1,20 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// A part of a weight, decoded.
+//
+// 0: elements of the part, 1: columns, 2: words per row, 3: where the
+// part's values go.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Weights { uint w[]; };
+layout(set = 0, binding = 1) writeonly buffer Out { float o[]; };
+#include "decode.glsl"
+
+void main() {
+    uint e = linear_group() * LINEAR_THREADS + gl_LocalInvocationIndex;
+    if (e >= pu(0)) {
+        return;
+    }
+    uint cols = pu(1);
+    o[pu(3) + e] = elem((e / cols) * pu(2), e % cols);
+}

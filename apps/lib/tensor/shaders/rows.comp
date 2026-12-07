@@ -1,0 +1,97 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Whole rows: a workgroup per row, reducing across its threads.
+// OP_RMS_NORM, OP_LAYER_NORM or OP_SOFTMAX.
+//
+// 0: rows, 1: columns, 2: eps (norms) or rows per batch (softmax),
+// 3: causal (softmax), 4: causal offset (softmax).
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) writeonly buffer Out { float o[]; };
+
+shared float reduce[64];
+
+float sum_all(float v) {
+    uint li = gl_LocalInvocationIndex;
+    reduce[li] = v;
+    barrier();
+    for (uint step = 32u; step > 0u; step >>= 1u) {
+        if (li < step) {
+            reduce[li] += reduce[li + step];
+        }
+        barrier();
+    }
+    float total = reduce[0];
+    barrier();
+    return total;
+}
+
+float max_all(float v) {
+    uint li = gl_LocalInvocationIndex;
+    reduce[li] = v;
+    barrier();
+    for (uint step = 32u; step > 0u; step >>= 1u) {
+        if (li < step) {
+            reduce[li] = max(reduce[li], reduce[li + step]);
+        }
+        barrier();
+    }
+    float most = reduce[0];
+    barrier();
+    return most;
+}
+
+void main() {
+    uint row = linear_group();
+    if (row >= pu(0)) {
+        return;
+    }
+    uint li = gl_LocalInvocationIndex;
+    uint cols = pu(1);
+    uint start = row * cols;
+#if defined(OP_RMS_NORM)
+    float sq = 0.0;
+    for (uint c = li; c < cols; c += 64u) {
+        float v = x[start + c];
+        sq += v * v;
+    }
+    float scale = 1.0 / sqrt(sum_all(sq) / float(cols) + pf(2));
+    for (uint c = li; c < cols; c += 64u) {
+        o[start + c] = x[start + c] * scale;
+    }
+#elif defined(OP_LAYER_NORM)
+    float s = 0.0;
+    for (uint c = li; c < cols; c += 64u) {
+        s += x[start + c];
+    }
+    float mean = sum_all(s) / float(cols);
+    float sq = 0.0;
+    for (uint c = li; c < cols; c += 64u) {
+        float v = x[start + c] - mean;
+        sq += v * v;
+    }
+    float scale = 1.0 / sqrt(sum_all(sq) / float(cols) + pf(2));
+    for (uint c = li; c < cols; c += 64u) {
+        o[start + c] = (x[start + c] - mean) * scale;
+    }
+#else
+    uint visible = cols;
+    if (pu(3) != 0u) {
+        visible = min(row % pu(2) + pu(4) + 1u, cols);
+    }
+    float m = -3.0e38;
+    for (uint c = li; c < visible; c += 64u) {
+        m = max(m, x[start + c]);
+    }
+    float most = max_all(m);
+    float s = 0.0;
+    for (uint c = li; c < visible; c += 64u) {
+        s += exp(x[start + c] - most);
+    }
+    float inverse = 1.0 / sum_all(s);
+    for (uint c = li; c < cols; c += 64u) {
+        o[start + c] = c < visible ? exp(x[start + c] - most) * inverse : 0.0;
+    }
+#endif
+}

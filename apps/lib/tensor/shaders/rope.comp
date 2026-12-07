@@ -1,0 +1,35 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Rotary position embedding: a thread per pair of elements.
+//
+// 0: pairs, 1: rows per batch, 2: columns, 3: position of row 0, 4: theta,
+// 5: whether pairs are half a row apart (else neighbours).
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) writeonly buffer Out { float o[]; };
+
+void main() {
+    uint e = linear_group() * LINEAR_THREADS + gl_LocalInvocationIndex;
+    if (e >= pu(0)) {
+        return;
+    }
+    uint cols = pu(2);
+    uint half_ = cols / 2u;
+    uint row = e / half_;
+    uint i = e % half_;
+    float pos = float(pu(3) + row % pu(1));
+    float angle = pos * pow(pf(4), -2.0 * float(i) / float(cols));
+    float s = sin(angle);
+    float c = cos(angle);
+    uint a = row * cols + 2u * i;
+    uint b = a + 1u;
+    if (pu(5) != 0u) {
+        a = row * cols + i;
+        b = a + half_;
+    }
+    float p = x[a];
+    float q = x[b];
+    o[a] = p * c - q * s;
+    o[b] = p * s + q * c;
+}

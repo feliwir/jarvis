@@ -1,0 +1,27 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// a + b or a * b, element by element; b repeats over a's rows or batch
+// where it has one (stride 0).
+//
+// 0: elements, 1: columns, 2: rows per batch, 3: b's batch stride, 4: b's
+// row stride.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer A { float a[]; };
+layout(set = 0, binding = 1) readonly buffer B { float b[]; };
+layout(set = 0, binding = 2) writeonly buffer Out { float o[]; };
+
+void main() {
+    uint e = linear_group() * LINEAR_THREADS + gl_LocalInvocationIndex;
+    if (e >= pu(0)) {
+        return;
+    }
+    uint cols = pu(1);
+    uint row = e / cols;
+    uint bi = (row / pu(2)) * pu(3) + (row % pu(2)) * pu(4) + e % cols;
+#if defined(OP_ADD)
+    o[e] = a[e] + b[bi];
+#else
+    o[e] = a[e] * b[bi];
+#endif
+}

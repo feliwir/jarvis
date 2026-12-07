@@ -58,6 +58,12 @@ jobs:
           (cd apps && cargo fmt --all --check)
           (cd fuzz && cargo fmt --check)
           (cd tools/cook && cargo fmt --check)
+      - name: Install glslang
+        # The tensor library's GPU backend compiles its GLSL shaders to
+        # SPIR-V when it builds.
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends glslang-tools
       - name: Host tests of the portable crates
         run: cargo test
       - name: The kernel under random system calls, on the host
@@ -121,11 +127,11 @@ jobs:
         # and Wayland with meson and ninja, and Python modules the recipe
         # installs into a virtual environment. Wayland's own scanner is
         # built for the runner (with expat); other recipes generate
-        # protocol code with the runner's. Mesa needs a newer meson than
-        # Ubuntu has.
+        # protocol code with the runner's. The tensor library's GPU shaders
+        # compile with glslang. Mesa needs a newer meson than Ubuntu has.
         run: |
           sudo apt-get install --yes --no-install-recommends clang libclang-rt-dev cmake perl \
-              ninja-build python3-venv pkgconf libexpat1-dev libwayland-dev
+              ninja-build python3-venv pkgconf libexpat1-dev libwayland-dev glslang-tools
           pipx install meson==1.12.1
       - name: Let the runner use KVM
         # Without it QEMU emulates the CPU, which works but takes far

@@ -1,6 +1,9 @@
 [package]
 version = "0.0.1"
 description = "Benchmarks the tensor library and its models against candle"
+# The GPU column loads the Vulkan loader, and the driver it loads, at run
+# time (JARVIS_GPU=venus); without them it is left out.
+dependencies = ["vulkan-loader", "mesa"]
 
 [source]
 # Jarvis's own: built from this repository.
@@ -8,6 +11,7 @@ path = "apps/bin/tensor-bench"
 
 [build]
 template = "cargo"
+linking = "dynamic"
 
 [build.cargo]
 package = "tensor-bench"

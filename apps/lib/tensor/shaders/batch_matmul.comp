@@ -1,0 +1,31 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Batched products, a thread per element of the result.
+//
+// 0: elements, 1: m, 2: n, 3: k, 4: batches of a per batch of bt,
+// 5: whether bt is transposed.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer A { float a[]; };
+layout(set = 0, binding = 1) readonly buffer Bt { float bt[]; };
+layout(set = 0, binding = 2) writeonly buffer Out { float o[]; };
+
+void main() {
+    uint e = linear_group() * LINEAR_THREADS + gl_LocalInvocationIndex;
+    if (e >= pu(0)) {
+        return;
+    }
+    uint m = pu(1);
+    uint n = pu(2);
+    uint k = pu(3);
+    uint j = e % n;
+    uint i = (e / n) % m;
+    uint batch = e / (m * n);
+    uint group = batch / pu(4);
+    float sum = 0.0;
+    for (uint l = 0u; l < k; l++) {
+        float other = pu(5) != 0u ? bt[(group * n + j) * k + l] : bt[group * k * n + l * n + j];
+        sum += a[(batch * m + i) * k + l] * other;
+    }
+    o[e] = sum;
+}

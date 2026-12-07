@@ -1,0 +1,41 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// The parts of an attention made one: a thread per element of the
+// result, the parts' sums each scaled by how far its maximum is below
+// theirs.
+//
+// 0: heads, 1: query rows, 2: head width, 3: parts.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Parts { float parts[]; };
+layout(set = 0, binding = 1) writeonly buffer Out { float o[]; };
+
+void main() {
+    uint heads = pu(0);
+    uint t = pu(1);
+    uint dim = pu(2);
+    uint count = pu(3);
+    uint e = linear_group() * LINEAR_THREADS + gl_LocalInvocationIndex;
+    if (e >= heads * t * dim) {
+        return;
+    }
+    uint unit = e / dim;
+    uint d = e % dim;
+    uint h = unit / t;
+    uint i = unit % t;
+    uint stride = dim + 2u;
+    uint first = unit * count;
+    float most = -3.0e38;
+    for (uint p = 0u; p < count; p++) {
+        most = max(most, parts[(first + p) * stride]);
+    }
+    float total = 0.0;
+    float sum = 0.0;
+    for (uint p = 0u; p < count; p++) {
+        uint at = (first + p) * stride;
+        float factor = exp(parts[at] - most);
+        total += parts[at + 1u] * factor;
+        sum += parts[at + 2u + d] * factor;
+    }
+    o[(i * heads + h) * dim + d] = sum / total;
+}

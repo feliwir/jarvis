@@ -1,0 +1,117 @@
+#version 460
+// Weights times many tokens on the GPU's matrix units (cooperative
+// matrices, VK_KHR_cooperative_matrix): 16x16x16 products of f16 values
+// into f32 sums. A workgroup of 4 subgroups of 32 takes 64 tokens and 64
+// rows; each subgroup 32 of each, as 2 x 2 matrices of 16 x 16. The
+// activations are rounded to f16 on the way into shared memory, the
+// weights decoded into it, 32 columns (a unit) at a time.
+//
+// 0: rows, 1: units per row, 2: tokens, 3: columns of y, 4: column of
+// the first row, 5: words per weight row.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer Weights { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 x[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+#include "decode.glsl"
+
+#define TM 64u
+#define TN 64u
+// Columns of a row in shared memory: 32, and 8 more so that rows start in
+// different banks (and on 16 bytes, as matrix loads want).
+#define STRIDE 40u
+shared float16_t xs[TM * STRIDE];
+shared float16_t ws[TN * STRIDE];
+// The sums, for the stores that need bounds (the edges of y).
+#define OUT_STRIDE 68u
+shared float sums[TM * OUT_STRIDE];
+
+#define EMIT(i, v) ws[dst + (i)] = float16_t(v);
+void unit_store(uint rb, uint u, uint dst) {
+    UNIT_LOOP(rb, u)
+}
+
+void main() {
+    uint n = pu(0);
+    uint units = pu(1);
+    uint m = pu(2);
+    uint li = gl_LocalInvocationIndex;
+    uint n0 = gl_WorkGroupID.x * TN;
+    uint m0 = gl_WorkGroupID.y * TM;
+    // This subgroup's 32 tokens and 32 rows.
+    uint sg = gl_SubgroupID;
+    uint tm = (sg / 2u) * 32u;
+    uint tn = (sg % 2u) * 32u;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c[2][2];
+    for (uint i = 0u; i < 2u; i++) {
+        for (uint j = 0u; j < 2u; j++) {
+            c[i][j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        }
+    }
+    for (uint u = 0u; u < units; u++) {
+        if (li < TN) {
+            uint row = n0 + li;
+            if (row < n) {
+                unit_store(row * pu(5), u, li * STRIDE);
+            } else {
+                for (uint i = 0u; i < 32u; i++) {
+                    ws[li * STRIDE + i] = float16_t(0.0);
+                }
+            }
+        }
+        // 64 tokens x 32 columns, as 512 vec4s: 4 per thread.
+        for (uint e = li; e < TM * 8u; e += 128u) {
+            uint t = e / 8u;
+            uint q = e % 8u;
+            uint token = m0 + t;
+            vec4 v = token < m ? x[(token * units + u) * 8u + q] : vec4(0.0);
+            uint at = t * STRIDE + 4u * q;
+            xs[at] = float16_t(v.x);
+            xs[at + 1u] = float16_t(v.y);
+            xs[at + 2u] = float16_t(v.z);
+            xs[at + 3u] = float16_t(v.w);
+        }
+        barrier();
+        for (uint kk = 0u; kk < 32u; kk += 16u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a[2];
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b[2];
+            for (uint i = 0u; i < 2u; i++) {
+                coopMatLoad(a[i], xs, (tm + 16u * i) * STRIDE + kk, STRIDE,
+                            gl_CooperativeMatrixLayoutRowMajor);
+                // B is k x n; ws holds rows of n, so column-major.
+                coopMatLoad(b[i], ws, (tn + 16u * i) * STRIDE + kk, STRIDE,
+                            gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            for (uint i = 0u; i < 2u; i++) {
+                for (uint j = 0u; j < 2u; j++) {
+                    c[i][j] = coopMatMulAdd(a[i], b[j], c[i][j]);
+                }
+            }
+        }
+        barrier();
+    }
+    for (uint i = 0u; i < 2u; i++) {
+        for (uint j = 0u; j < 2u; j++) {
+            coopMatStore(c[i][j], sums, (tm + 16u * i) * OUT_STRIDE + tn + 16u * j, OUT_STRIDE,
+                         gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+    barrier();
+    for (uint e = li; e < TM * TN; e += 128u) {
+        uint t = e / TN;
+        uint r = e % TN;
+        uint token = m0 + t;
+        uint row = n0 + r;
+        if (token < m && row < n) {
+            y[token * pu(3) + pu(4) + row] = sums[t * OUT_STRIDE + r];
+        }
+    }
+}

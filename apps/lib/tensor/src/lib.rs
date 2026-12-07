@@ -11,10 +11,13 @@
 //! - [`source`]: where weights come from ([`source::gguf`] first).
 //! - [`Graph`]: building a computation.
 //! - [`Backend`]: running it. [`cpu::Cpu`] picks its kernels by the
-//!   processor's SIMD level at run time.
+//!   processor's SIMD level at run time; [`gpu::Gpu`] (the `gpu` feature)
+//!   runs graphs on a GPU through Vulkan.
 
 pub mod cpu;
 pub mod dtype;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 pub mod graph;
 pub mod quant;
 pub mod source;

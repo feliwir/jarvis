@@ -8,6 +8,13 @@ license.workspace = true
 [dependencies]
 gguf-rs-lib = "0.3"
 half = "2"
+# The GPU backend (the `gpu` feature): Vulkan, through ash (which loads
+# the Vulkan loader at run time). Its shaders are compiled by build.rs
+# with glslang.
+ash = { version = "0.38", optional = true }
+
+[features]
+gpu = ["dep:ash"]
 
 [dev-dependencies]
 candle-core = { version = "0.11", default-features = false }

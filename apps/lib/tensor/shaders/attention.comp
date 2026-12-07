@@ -1,0 +1,130 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Attention of queries to the cached keys and values. A workgroup per
+// head, query row and part of the rows: the keys in chunks of 64, a key
+// per thread, with a running maximum and sum (online softmax). With one
+// part, the result; else each part's maximum, sum and unscaled sums of
+// values, for attention_merge.comp.
+//
+// 0: heads, 1: query rows, 2: head width, 3: heads per key head,
+// 4: cache capacity, 5: rows seen, 6: causal, 7: causal offset, 8: scale,
+// 9: parts, 10: rows per part.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) readonly buffer Keys { vec4 keys[]; };
+layout(set = 0, binding = 2) readonly buffer Values { float values[]; };
+layout(set = 0, binding = 3) writeonly buffer Out { float o[]; };
+
+#define DIM_MOST 256u
+#define PER_THREAD (DIM_MOST / 64u)
+shared vec4 query[DIM_MOST / 4u];
+shared float weights[64];
+shared float reduce[64];
+
+void main() {
+    uint heads = pu(0);
+    uint t = pu(1);
+    uint dim = pu(2);
+    uint parts = pu(9);
+    uint index = linear_group();
+    if (index >= heads * t * parts) {
+        return;
+    }
+    uint li = gl_LocalInvocationIndex;
+    uint unit = index / parts;
+    uint part = index % parts;
+    uint h = unit / t;
+    uint i = unit % t;
+    uint base = (h / pu(3)) * pu(4) * dim;
+    uint visible = pu(5);
+    if (pu(6) != 0u) {
+        visible = min(i + pu(7) + 1u, visible);
+    }
+    uint first = part * pu(10);
+    uint end = min(first + pu(10), visible);
+    float scale = pf(8);
+    uint quads = dim / 4u;
+    for (uint d = li; d < quads; d += 64u) {
+        uint at = (h * t + i) * dim + 4u * d;
+        query[d] = vec4(q[at], q[at + 1u], q[at + 2u], q[at + 3u]);
+    }
+    barrier();
+    float acc[PER_THREAD];
+    for (uint r = 0u; r < PER_THREAD; r++) {
+        acc[r] = 0.0;
+    }
+    float most = -3.0e38;
+    float total = 0.0;
+    for (uint j0 = first; j0 < end; j0 += 64u) {
+        uint j = j0 + li;
+        float score = -3.0e38;
+        if (j < end) {
+            vec4 dot4 = vec4(0.0);
+            uint key = (base + j * dim) / 4u;
+            for (uint d = 0u; d < quads; d++) {
+                dot4 += query[d] * keys[key + d];
+            }
+            score = (dot4.x + dot4.y + dot4.z + dot4.w) * scale;
+        }
+        reduce[li] = score;
+        barrier();
+        for (uint step = 32u; step > 0u; step >>= 1u) {
+            if (li < step) {
+                reduce[li] = max(reduce[li], reduce[li + step]);
+            }
+            barrier();
+        }
+        float new_most = max(most, reduce[0]);
+        barrier();
+        float e = j < end ? exp(score - new_most) : 0.0;
+        weights[li] = e;
+        reduce[li] = e;
+        barrier();
+        for (uint step = 32u; step > 0u; step >>= 1u) {
+            if (li < step) {
+                reduce[li] += reduce[li + step];
+            }
+            barrier();
+        }
+        float factor = exp(most - new_most);
+        total = total * factor + reduce[0];
+        most = new_most;
+        uint count = min(64u, end - j0);
+        for (uint r = 0u; r < PER_THREAD; r++) {
+            acc[r] *= factor;
+        }
+        for (uint jj = 0u; jj < count; jj++) {
+            float weight = weights[jj];
+            uint value = base + (j0 + jj) * dim;
+            for (uint r = 0u; r < PER_THREAD; r++) {
+                uint d = li + 64u * r;
+                if (d < dim) {
+                    acc[r] += weight * values[value + d];
+                }
+            }
+        }
+        barrier();
+    }
+    if (parts == 1u) {
+        for (uint r = 0u; r < PER_THREAD; r++) {
+            uint d = li + 64u * r;
+            if (d < dim) {
+                o[(i * heads + h) * dim + d] = acc[r] / total;
+            }
+        }
+    } else {
+        // Part index: the maximum, the sum, then the sums of values.
+        uint at = index * (dim + 2u);
+        if (li == 0u) {
+            o[at] = most;
+            o[at + 1u] = total;
+        }
+        for (uint r = 0u; r < PER_THREAD; r++) {
+            uint d = li + 64u * r;
+            if (d < dim) {
+                o[at + 2u + d] = acc[r];
+            }
+        }
+    }
+}

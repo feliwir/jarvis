@@ -1,0 +1,85 @@
+#version 460
+// Weights times many tokens in f32, in tiles through shared memory: a
+// workgroup takes 64 rows and 32 tokens, each thread 4 of each. The
+// fallback for GPUs without cooperative matrices (see mat_coop.comp).
+//
+// 0: rows, 1: units per row, 2: tokens, 3: columns of y, 4: column of
+// the first row, 5: words per weight row.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer Weights { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+#include "decode.glsl"
+
+#define TN 64u
+#define TM 32u
+// Rows of 33: threads reading down a column then hit different banks.
+shared float ws[TN * 33u];
+shared float xs[TM * 33u];
+
+#define EMIT(i, v) ws[dst + (i)] = (v);
+void unit_store(uint rb, uint u, uint dst) {
+    UNIT_LOOP(rb, u)
+}
+
+void main() {
+    uint n = pu(0);
+    uint units = pu(1);
+    uint m = pu(2);
+    uint k = units * 32u;
+    uint li = gl_LocalInvocationIndex;
+    uint n0 = gl_WorkGroupID.x * TN;
+    uint m0 = gl_WorkGroupID.y * TM;
+    uint tr = li % 16u;
+    uint tt = li / 16u;
+    float acc[16];
+    for (uint c = 0u; c < 16u; c++) {
+        acc[c] = 0.0;
+    }
+    for (uint u = 0u; u < units; u++) {
+        if (li < TN) {
+            uint row = n0 + li;
+            if (row < n) {
+                unit_store(row * pu(5), u, li * 33u);
+            } else {
+                for (uint i = 0u; i < 32u; i++) {
+                    ws[li * 33u + i] = 0.0;
+                }
+            }
+        }
+        for (uint e = li; e < TM * 32u; e += 128u) {
+            uint t = e / 32u;
+            uint i = e % 32u;
+            uint token = m0 + t;
+            xs[t * 33u + i] = token < m ? x[token * k + u * 32u + i] : 0.0;
+        }
+        barrier();
+        for (uint i = 0u; i < 32u; i++) {
+            float a[4];
+            float b[4];
+            for (uint j = 0u; j < 4u; j++) {
+                a[j] = xs[(tt * 4u + j) * 33u + i];
+                b[j] = ws[(tr * 4u + j) * 33u + i];
+            }
+            for (uint j = 0u; j < 4u; j++) {
+                for (uint l = 0u; l < 4u; l++) {
+                    acc[j * 4u + l] += a[j] * b[l];
+                }
+            }
+        }
+        barrier();
+    }
+    for (uint j = 0u; j < 4u; j++) {
+        uint token = m0 + tt * 4u + j;
+        for (uint l = 0u; l < 4u; l++) {
+            uint row = n0 + tr * 4u + l;
+            if (token < m && row < n) {
+                y[token * pu(3) + pu(4) + row] = acc[j * 4u + l];
+            }
+        }
+    }
+}

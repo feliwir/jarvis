@@ -1,0 +1,25 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Rows of a weight, by the ids in a value (whole numbers, as f32): those
+// in this part of the weight's rows.
+//
+// 0: elements, 1: columns, 2: words per row, 3: first row of the part,
+// 4: rows in it.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Weights { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer Ids { float ids[]; };
+layout(set = 0, binding = 2) writeonly buffer Out { float o[]; };
+#include "decode.glsl"
+
+void main() {
+    uint e = linear_group() * LINEAR_THREADS + gl_LocalInvocationIndex;
+    if (e >= pu(0)) {
+        return;
+    }
+    uint cols = pu(1);
+    uint id = uint(ids[e / cols]);
+    if (id >= pu(3) && id < pu(3) + pu(4)) {
+        o[e] = elem((id - pu(3)) * pu(2), e % cols);
+    }
+}

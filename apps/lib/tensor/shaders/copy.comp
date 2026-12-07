@@ -1,0 +1,23 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Elements of [b, r, c] from one place to another, each with a start and
+// batch and row strides.
+//
+// 0: elements, 1: rows, 2: columns; 3..6: the source's start, batch and
+// row strides; 6..9: the destination's.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Src { float src[]; };
+layout(set = 0, binding = 1) writeonly buffer Dst { float dst[]; };
+
+void main() {
+    uint e = linear_group() * LINEAR_THREADS + gl_LocalInvocationIndex;
+    if (e >= pu(0)) {
+        return;
+    }
+    uint cols = pu(2);
+    uint c = e % cols;
+    uint r = (e / cols) % pu(1);
+    uint b = e / (cols * pu(1));
+    dst[pu(6) + b * pu(7) + r * pu(8) + c] = src[pu(3) + b * pu(4) + r * pu(5) + c];
+}

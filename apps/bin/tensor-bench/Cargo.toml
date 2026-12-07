@@ -6,7 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-tensor = { path = "../../lib/tensor" }
+tensor = { path = "../../lib/tensor", features = ["gpu"] }
 models = { path = "../../lib/models" }
 candle-core = { version = "0.11", default-features = false }
 candle-transformers = { version = "0.11", default-features = false }

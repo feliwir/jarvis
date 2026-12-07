@@ -4,12 +4,15 @@
 //! layers make, with real weights from a GGUF file: one token at a time
 //! (a matrix times a vector, as when writing) and a batch of 128 (as when
 //! reading a prompt). For each, the tensor library at every SIMD level the
-//! processor has, and candle, at the same number of threads.
+//! processor has, and candle, at the same number of threads; and the
+//! tensor library on the GPU, if there is one.
 //!
 //! `tensor-bench e2e [MODEL.gguf] [THREADS]` runs a whole model, the
-//! `models` crate's and candle's: reading a prompt of 512 tokens at once,
-//! then writing 128, each choosing its likeliest token. It reports tokens
-//! per second, and how many written tokens the two agree on.
+//! `models` crate's (on the processor, and on the GPU if there is one)
+//! and candle's: reading a prompt of 512 tokens at once, then writing 128,
+//! each choosing its likeliest token. It reports tokens per second, and
+//! how many written tokens each agrees on with the tensor library on the
+//! processor.
 //!
 //! Runs on the Linux host (`cargo run --target x86_64-unknown-linux-gnu
 //! --release -p tensor-bench`) and on Jarvis.
@@ -20,6 +23,7 @@ use candle_core::quantized::{QMatMul, gguf_file};
 use candle_core::{Device, Module, Tensor};
 use candle_transformers::models::{quantized_llama, quantized_qwen2, quantized_qwen3};
 use tensor::cpu::{Cpu, Level};
+use tensor::gpu::Gpu;
 use tensor::source::WeightSource;
 use tensor::source::gguf::Gguf;
 use tensor::{Backend, Graph, Shape};
@@ -82,6 +86,7 @@ fn ops(model: &str) {
         .map_or(1, |n| n.get())
         .min(16);
     println!("model: {model}; detected level: {:?}", Level::detect());
+    let gpu = open_gpu();
     println!(
         "{:<24} {:>6} {:>12} {:>6} {:>8} {:>12} {:>12}",
         "weight", "format", "shape", "batch", "threads", "who", "time"
@@ -118,6 +123,26 @@ fn ops(model: &str) {
                 "candle",
                 elapsed.as_secs_f64() * 1e6
             );
+            if let Some(gpu) = &gpu {
+                let weight = gpu.upload(info.dtype, info.rows, info.cols, &bytes);
+                let mut graph = Graph::new();
+                let input = graph.input(Shape([1, batch, info.cols]));
+                let y = graph.matmul(input, &weight);
+                graph.output(y);
+                let elapsed = time(|| {
+                    std::hint::black_box(gpu.run(&graph, &[&x]));
+                });
+                println!(
+                    "{:<24} {:>6} {:>12} {:>6} {:>8} {:>12} {:>9.1} µs",
+                    name,
+                    format!("{:?}", info.dtype),
+                    format!("{}x{}", info.rows, info.cols),
+                    batch,
+                    "-",
+                    "gpu",
+                    elapsed.as_secs_f64() * 1e6
+                );
+            }
             for count in [1, 8, threads] {
                 let row = |who: String, elapsed: Duration| {
                     println!(
@@ -278,17 +303,66 @@ fn e2e(model: &str, threads: usize) {
     };
     ours.report("tensor");
 
+    let on_gpu = open_gpu().map(|gpu| {
+        let model = models::Model::load(&gpu, &mut Gguf::open(model).expect("the model"))
+            .expect("our model on the GPU");
+        let mut state = model.state(&gpu, PROMPT + WRITE);
+        // Once before, so that the shaders are made and the buffers there.
+        let mut warm = model.state(&gpu, 8);
+        model.forward(&gpu, &mut warm, &prompt[..4]);
+        model.forward(&gpu, &mut warm, &prompt[4..5]);
+        let _ = gpu.profile();
+        let run = Run::of(&prompt, |tokens, _| {
+            let logits = model.forward(&gpu, &mut state, tokens);
+            if tokens.len() > 1
+                && let Some(profile) = gpu.profile()
+            {
+                println!("reading the prompt, on the GPU:\n{profile}");
+            }
+            logits
+        });
+        if let Some(profile) = gpu.profile() {
+            println!("writing, on the GPU:\n{profile}");
+        }
+        run.report("gpu");
+        run
+    });
+
     let theirs = {
         let mut model = Theirs::load(model);
         Run::of(&prompt, |tokens, position| model.forward(tokens, position))
     };
     theirs.report("candle");
 
-    let same = ours
-        .written
-        .iter()
-        .zip(&theirs.written)
-        .take_while(|(a, b)| a == b)
-        .count();
-    println!("the same first {same} of {WRITE} tokens written");
+    let same = |other: &Run| {
+        ours.written
+            .iter()
+            .zip(&other.written)
+            .take_while(|(a, b)| a == b)
+            .count()
+    };
+    if let Some(on_gpu) = &on_gpu {
+        println!(
+            "gpu: the same first {} of {WRITE} tokens written as tensor",
+            same(on_gpu)
+        );
+    }
+    println!(
+        "candle: the same first {} of {WRITE} tokens written as tensor",
+        same(&theirs)
+    );
+}
+
+/// The GPU, if there is one; says which, or why not.
+fn open_gpu() -> Option<Gpu> {
+    match Gpu::new() {
+        Ok(gpu) => {
+            println!("gpu: {}", gpu.name());
+            Some(gpu)
+        }
+        Err(why) => {
+            println!("gpu: none ({why})");
+            None
+        }
+    }
 }

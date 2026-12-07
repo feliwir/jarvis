@@ -3024,6 +3024,7 @@ dependencies = [
 name = "tensor"
 version = "0.0.1"
 dependencies = [
+ "ash",
  "candle-core",
  "criterion",
  "gguf-rs-lib",
