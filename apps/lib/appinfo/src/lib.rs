@@ -894,7 +894,10 @@ description = "Home"
             // A type not known would never fit a file.
             for action in app.actions.values() {
                 for mime in action.types.iter().filter(|t| !t.ends_with('*')) {
-                    assert!(kinds::by_mime(mime).is_some(), "recipes/{id}: {mime} is not known");
+                    assert!(
+                        kinds::by_mime(mime).is_some(),
+                        "recipes/{id}: {mime} is not known"
+                    );
                 }
             }
             described += 1;
