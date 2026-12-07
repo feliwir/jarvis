@@ -13,6 +13,8 @@ pub(crate) struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: Mutex<Renderer>,
+    /// A picture of one clear pixel (see [`Canvas::draw`]).
+    blank: OnceLock<Picture>,
     /// The adapter's name, for programs that say what they draw with.
     name: String,
 }
@@ -86,6 +88,7 @@ impl Gpu {
             device,
             queue,
             renderer: Mutex::new(renderer),
+            blank: OnceLock::new(),
             name: info.name,
         })
     }
@@ -262,6 +265,25 @@ impl Canvas {
             _ => Target::new(gpu, width, height),
         };
         let target = self.target.insert(target);
+        // A frame of plain shapes alone (no picture, text or gradient)
+        // makes vello 0.12 drop the atlas its pictures are copied into,
+        // and the next frame with pictures then shows those it had as
+        // nothing: they are not copied again. A clear pixel, drawn where
+        // it changes nothing, keeps such a frame from being one.
+        if self.scene.encoding().resources.patches.is_empty() {
+            let blank = gpu.blank.get_or_init(|| {
+                let picture = Picture::new(gpu, 1, 1);
+                picture.write(0, 0, 1, 1, &[0; 4]);
+                picture
+            });
+            self.scene.fill(
+                vello::peniko::Fill::NonZero,
+                vello::kurbo::Affine::IDENTITY,
+                &vello::peniko::ImageBrush::new(blank.data.clone()),
+                None,
+                &vello::kurbo::Rect::new(0.0, 0.0, 1.0, 1.0),
+            );
+        }
         gpu.renderer()
             .render_to_texture(
                 &gpu.device,
