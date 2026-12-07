@@ -4,7 +4,14 @@
 //! `jarvis-user`.
 #![no_std]
 
+#[cfg(feature = "locks")]
+extern crate alloc;
+
 pub mod file;
+
+/// The advisory locks a file server keeps ([`file::LOCK`]).
+#[cfg(feature = "locks")]
+pub mod locks;
 
 pub mod process;
 

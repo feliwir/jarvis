@@ -12,5 +12,5 @@ bench = false
 
 [dependencies]
 jarvis-user = { path = "../../lib/user", features = ["heap"] }
-jarvis-proto = { path = "../../lib/proto" }
+jarvis-proto = { path = "../../lib/proto", features = ["locks"] }
 jarvis-ext2 = { path = "../../lib/ext2" }

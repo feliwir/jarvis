@@ -211,6 +211,9 @@ dependencies = [
 [[package]]
 name = "jarvis-proto"
 version = "0.0.1"
+dependencies = [
+ "jarvis-proto",
+]
 
 [[package]]
 name = "jarvis-tmpfs"

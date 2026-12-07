@@ -21,6 +21,7 @@ use alloc::vec::Vec;
 use jarvis_proto::file::{
     self as proto, Credentials, DirEntry, Error, Kind, MAY_EXECUTE, MAY_READ, MAY_WRITE, Stat,
 };
+use jarvis_proto::locks::{self, Asked, Locks};
 use jarvis_tmpfs::{Kind as NodeKind, NodeId, OpenFlags, Tmpfs};
 use jarvis_user::server::{Answer, serve};
 use jarvis_user::shared::SharedBuffers;
@@ -54,6 +55,8 @@ struct Server {
     /// view of it if the server gave one, and the mount's id.
     mounts: BTreeMap<NodeId, Mount>,
     shared: SharedBuffers<SHARED_BUFFERS>,
+    /// Advisory locks on files (`proto::LOCK`).
+    locks: Locks,
 }
 
 struct Mount {
@@ -210,6 +213,7 @@ impl Server {
             if let Some(open) = self.open.remove(&request.badge) {
                 self.fs.close(open.node);
                 self.shared.take_back(request.badge);
+                self.locks.closed(request.badge);
             }
             return Answer::Later;
         }
@@ -400,7 +404,7 @@ impl Server {
         if read_only && changing {
             return Err(Error::NotPermitted);
         }
-        let [op, a, b, _] = request.words;
+        let [op, a, b, c] = request.words;
         let open = self.open.get_mut(&request.badge).ok_or(Error::BadRequest)?;
         let node = open.node;
         let data = &buffer.data()[..request.length];
@@ -493,6 +497,15 @@ impl Server {
                 }
                 self.fs.truncate(node, a).map_err(fs_error)?;
                 done([0; 3])
+            }
+            proto::LOCK => {
+                let asked = Asked::from_words(a, b, c)?;
+                self.locks.set(node as u64, request.badge, &asked)?;
+                done([0; 3])
+            }
+            proto::TEST_LOCK => {
+                let asked = Asked::from_words(a, b, c)?;
+                done(locks::answer(self.locks.test(node as u64, &asked)))
             }
             proto::GET_FLAGS => done([open.flags, 0, 0]),
             proto::SET_FLAGS => {
@@ -754,6 +767,7 @@ extern "C" fn _start(_arg: u64, endpoint: u64, console: u64) -> ! {
         next_badge: ROOT_BADGE + 1,
         mounts: BTreeMap::new(),
         shared: SharedBuffers::new(SHARED_BASE, proto::SHARE_SIZE),
+        locks: Locks::new(),
     };
     server.open.insert(
         ROOT_BADGE,

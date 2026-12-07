@@ -36,7 +36,7 @@ use crate::{
         sys_utsname::{UTSLENGTH, utsname},
         sys_wait::WNOHANG,
         time::{CLOCK_REALTIME, itimerspec, timespec},
-        unistd::{SEEK_CUR, SEEK_SET},
+        unistd::{SEEK_CUR, SEEK_END, SEEK_SET},
     },
     iter::NulTerminated,
     ld_so::tcb::OsSpecific,
@@ -226,6 +226,88 @@ unsafe extern "C" {
 static THREAD_MARK: u8 = 0;
 
 pub struct Sys;
+
+/// `fcntl`'s POSIX record locks (`F_GETLK`, `F_SETLK`, `F_SETLKW`): kept
+/// by the file's server (`proto::LOCK`), for this process. A file whose
+/// server keeps no locks (a pipe, a terminal, a memory file) takes any
+/// lock, as before servers kept them.
+fn record_lock(fildes: c_int, entry: &fd::Fd, cmd: c_int, arg: c_ulonglong) -> Result<c_int> {
+    if arg == 0 {
+        return Err(Errno(EFAULT));
+    }
+    if entry.memory.is_some() {
+        return Ok(0);
+    }
+    // SAFETY: the caller passes a `struct flock` for these commands.
+    let lock = unsafe { &mut *(arg as *mut flock) };
+    let kind = match lock.l_type as c_int {
+        F_RDLCK => proto::READ_LOCK,
+        F_WRLCK => proto::WRITE_LOCK,
+        F_UNLCK if cmd != F_GETLK => proto::UNLOCK,
+        _ => return Err(Errno(EINVAL)),
+    };
+    // Where it starts, from the start of the file.
+    let cap = fd::cap(fildes)?;
+    let base = match lock.l_whence as c_int {
+        SEEK_SET => 0,
+        SEEK_CUR => fd::seek(cap, 0, proto::SEEK_CUR)? as i64,
+        SEEK_END => {
+            let here = fd::seek(cap, 0, proto::SEEK_CUR)?;
+            let end = fd::seek(cap, 0, proto::SEEK_END)?;
+            fd::seek(cap, here as i64, proto::SEEK_SET)?;
+            end as i64
+        }
+        _ => return Err(Errno(EINVAL)),
+    };
+    let mut start = base.checked_add(lock.l_start as i64).ok_or(Errno(EOVERFLOW))?;
+    let mut length = lock.l_len as i64;
+    // A negative length counts back from the start.
+    if length < 0 {
+        start = start.checked_add(length).ok_or(Errno(EINVAL))?;
+        length = -length;
+    }
+    if start < 0 {
+        return Err(Errno(EINVAL));
+    }
+    let owner = process::pid() as u64;
+    let args = [kind | owner << 8, start as u64, length as u64];
+    let unsupported = |error: &Errno| error.0 == EINVAL || error.0 == ENOTTY;
+    if cmd == F_GETLK {
+        return match ipc::file_call(cap, proto::TEST_LOCK, args, &[]) {
+            Ok(reply) => {
+                let [_, held, start, length] = reply.words;
+                if held & 0xff == proto::UNLOCK {
+                    lock.l_type = F_UNLCK as _;
+                } else {
+                    lock.l_type = if held & 0xff == proto::WRITE_LOCK { F_WRLCK } else { F_RDLCK } as _;
+                    lock.l_whence = SEEK_SET as _;
+                    lock.l_start = start as _;
+                    lock.l_len = length as _;
+                    lock.l_pid = (held >> 8) as _;
+                }
+                Ok(0)
+            }
+            Err(error) if unsupported(&error) => {
+                lock.l_type = F_UNLCK as _;
+                Ok(0)
+            }
+            Err(error) => Err(error),
+        };
+    }
+    loop {
+        match ipc::file_call(cap, proto::LOCK, args, &[]) {
+            Ok(_) => return Ok(0),
+            Err(error) if unsupported(&error) => return Ok(0),
+            // F_SETLKW waits: the server tells no one when a lock goes,
+            // so it asks again every few milliseconds.
+            Err(Errno(EAGAIN)) if cmd == F_SETLKW => {
+                kernel::sleep_until(tick_at(monotonic_nanos() + 2_000_000));
+            }
+            Err(Errno(EAGAIN)) => return Err(Errno(EAGAIN)),
+            Err(error) => return Err(error),
+        }
+    }
+}
 
 impl Pal for Sys {
     fn faccessat(fd: c_int, path: CStr, _amode: c_int, _flags: c_int) -> Result<()> {
@@ -417,7 +499,7 @@ impl Pal for Sys {
                 ipc::file_call(entry.cap, proto::SET_FLAGS, [flags, 0, 0], &[])?;
                 Ok(0)
             }
-            F_GETLK | F_SETLK | F_SETLKW => Ok(0),
+            F_GETLK | F_SETLK | F_SETLKW => record_lock(fildes, &entry, cmd, arg),
             F_ADD_SEALS => {
                 let file = entry.memory.as_ref().ok_or(Errno(EINVAL))?;
                 memfd::add_seals(file, arg as c_int).map(|()| 0)

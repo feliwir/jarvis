@@ -4,3 +4,11 @@ description = "Protocols between Jarvis userspace programs and the system server
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[features]
+# The lock table for file servers (needs `alloc`).
+locks = []
+
+[dev-dependencies]
+# Its own tests cover the lock table too.
+jarvis-proto = { path = ".", features = ["locks"] }

@@ -101,6 +101,26 @@ pub const CHOWN: u64 = 13;
 /// server does not know it (`NotSupported`) is always ready.
 pub const WATCH: u64 = 14;
 
+/// `[kind | owner << 8, start, length]` → `[]`: takes or gives back an
+/// advisory lock on bytes `start` to `start + length` of the file (to its
+/// end and past it for a length of 0), as `fcntl`'s `F_SETLK`. `kind` is
+/// [`UNLOCK`], [`READ_LOCK`] or [`WRITE_LOCK`]; `owner` is the process
+/// (POSIX locks are a process's). Fails with [`Error::WouldBlock`] if
+/// another owner's lock is in the way: a read lock shares with other read
+/// locks, a write lock with none. An owner's own locks in the range are
+/// replaced. The locks taken through an open file go when it is closed:
+/// a process that ends gives back all of its own.
+pub const LOCK: u64 = 15;
+/// `[kind | owner << 8, start, length]` → `[kind | holder << 8, start,
+/// length]`: the first lock of another owner in the way of the lock
+/// asked about (`fcntl`'s `F_GETLK`), or [`UNLOCK`] if there is none.
+pub const TEST_LOCK: u64 = 16;
+
+/// Kinds for [`LOCK`] and [`TEST_LOCK`].
+pub const UNLOCK: u64 = 0;
+pub const READ_LOCK: u64 = 1;
+pub const WRITE_LOCK: u64 = 2;
+
 /// Events for [`WATCH`]: a read would not wait, a write would not wait,
 /// the other end is gone.
 pub const READABLE: u64 = 1;

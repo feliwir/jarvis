@@ -21,6 +21,7 @@ use jarvis_proto::block;
 use jarvis_proto::file::{
     self as proto, Credentials, DirEntry, Error, Kind, MAY_EXECUTE, MAY_READ, MAY_WRITE, Stat,
 };
+use jarvis_proto::locks::{self, Asked, Locks};
 use jarvis_user::file::File;
 use jarvis_user::server::{Answer, serve};
 use jarvis_user::shared::SharedBuffers;
@@ -211,6 +212,8 @@ struct Server {
     opens: BTreeMap<Inode, u32>,
     next_badge: u64,
     shared: SharedBuffers<CLIENT_BUFFERS>,
+    /// Advisory locks on files (`proto::LOCK`).
+    locks: Locks,
 }
 
 type Outcome = Result<Answer, Error>;
@@ -381,6 +384,7 @@ impl Server {
             if let Some(open) = self.open.remove(&request.badge) {
                 self.close(open.inode);
                 self.shared.take_back(request.badge);
+                self.locks.closed(request.badge);
             }
             return Answer::Later;
         }
@@ -406,7 +410,7 @@ impl Server {
 
     fn request(&mut self, request: &Received, data: &[u8]) -> Result<(Answer, Vec<u8>), Error> {
         let none = Vec::new();
-        let [op, a, b, _] = request.words;
+        let [op, a, b, c] = request.words;
         let open = self.open.get(&request.badge).ok_or(Error::BadRequest)?;
         let (inode, position, flags) = (open.inode, open.position, open.flags);
         let credentials = open.credentials;
@@ -535,6 +539,18 @@ impl Server {
                 }
                 self.fs.truncate(inode, a).map_err(fs_error)?;
                 Ok((done([0; 3]), none))
+            }
+            proto::LOCK => {
+                let asked = Asked::from_words(a, b, c)?;
+                self.locks.set(inode as u64, request.badge, &asked)?;
+                Ok((done([0; 3]), none))
+            }
+            proto::TEST_LOCK => {
+                let asked = Asked::from_words(a, b, c)?;
+                Ok((
+                    done(locks::answer(self.locks.test(inode as u64, &asked))),
+                    none,
+                ))
             }
             proto::GET_FLAGS => Ok((done([flags, 0, 0]), none)),
             proto::SET_FLAGS => {
@@ -791,6 +807,7 @@ extern "C" fn _start(_arg: u64, endpoint: u64, disk: u64) -> ! {
         opens: BTreeMap::new(),
         next_badge: ROOT_BADGE + 1,
         shared: SharedBuffers::new(CLIENT_SHARED, proto::SHARE_SIZE),
+        locks: Locks::new(),
     };
     server.open.insert(
         ROOT_BADGE,
