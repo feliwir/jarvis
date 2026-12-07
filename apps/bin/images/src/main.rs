@@ -8,6 +8,7 @@ mod headless;
 mod index;
 mod load;
 mod orient;
+mod people;
 mod render;
 mod save;
 mod view;
@@ -22,6 +23,7 @@ use gfx::palette::*;
 use ui::*;
 
 use crate::orient::Turn;
+use crate::people::People;
 use crate::view::PictureView;
 use crate::viewer::{ASPECTS, Viewer};
 
@@ -47,12 +49,29 @@ enum Message {
     Info,
     EditPath(String),
     Open,
+    /// The faces' boxes shown or not.
+    Faces,
+    /// Face recognition switched on or off.
+    FacesOn(bool),
+    ForgetFaces,
+    /// A suggestion confirmed, or rejected; a name taken back.
+    Confirm(i64),
+    Reject(i64),
+    NotThem(i64),
+    /// "Who is this?": a face being named, the name typed, and chosen.
+    StartNaming(i64),
+    Naming(String),
+    NameAs(i64, i64),
+    NameNew(i64),
+    CancelNaming,
 }
 
 struct App {
     viewer: Rc<RefCell<Viewer>>,
     /// The path typed when nothing is shown.
     typed: String,
+    /// Who is in the picture.
+    people: People,
 }
 
 /// `path` made absolute, against the working folder.
@@ -69,10 +88,11 @@ fn subtle(text: &str, message: Option<Message>) -> Element<Message> {
 }
 
 impl App {
-    fn new(viewer: Viewer) -> Self {
+    fn new(viewer: Viewer, people: People) -> Self {
         App {
             viewer: Rc::new(RefCell::new(viewer)),
             typed: String::new(),
+            people,
         }
     }
 
@@ -104,6 +124,16 @@ impl App {
         children.push(subtle("+", has.then_some(Message::ZoomBy(1.0))));
         children.push(subtle("Fit", has.then_some(Message::Fit)));
         children.push(subtle("100%", has.then_some(Message::Actual)));
+        let faces = has && self.people.enabled && !self.people.faces.is_empty();
+        children.push(
+            button("Faces", faces.then_some(Message::Faces))
+                .kind(if viewer.show_faces && faces {
+                    ButtonKind::Regular
+                } else {
+                    ButtonKind::Subtle
+                })
+                .el(),
+        );
         children.push(
             button("Details", has.then_some(Message::Info))
                 .kind(if viewer.show_info {
@@ -242,6 +272,7 @@ impl App {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             rows.push(text_styled(name, TextStyle::sans(BODY), TEXT));
+            rows.push(self.people_pane());
             for (key, value) in &picture.details {
                 rows.push(
                     column(
@@ -260,6 +291,137 @@ impl App {
             .width(260.0)
             .background(SURFACE)
             .el()
+    }
+
+    /// Who is in the picture: the names given, the suggestions to
+    /// confirm, the faces to name.
+    fn people_pane(&self) -> Element<Message> {
+        let people = &self.people;
+        let muted = |text: &str| text_styled(text.to_string(), TextStyle::sans(BODY), TEXT_MUTED);
+        let mut rows = vec![text_line("People", TextStyle::sans(TITLE).semibold(), TEXT)];
+        if let Err(why) = &people.library {
+            rows.push(muted(&format!("The photo library cannot be opened: {why}")));
+            return column(SPACE_2, rows).el();
+        }
+        if !people.enabled {
+            rows.push(muted(
+                "Face recognition is off. Switched on, the faces in your pictures are found \
+                 and told apart on this computer alone, so you can name people and find \
+                 their photos.",
+            ));
+            rows.push(
+                button("Switch on", Some(Message::FacesOn(true)))
+                    .kind(ButtonKind::Regular)
+                    .el(),
+            );
+            return column(SPACE_2, rows).el();
+        }
+        if people.faces.is_empty() {
+            rows.push(muted(if people.busy {
+                "Looking for faces…"
+            } else {
+                "No faces found."
+            }));
+        }
+        let small = |text: &str, message: Message| -> Element<Message> {
+            button(text, Some(message)).kind(ButtonKind::Subtle).el()
+        };
+        for (n, face) in people.faces.iter().enumerate() {
+            let naming = people
+                .naming
+                .as_ref()
+                .filter(|naming| naming.face == face.id);
+            if let Some(naming) = naming {
+                let mut choices: Vec<Element<Message>> = people
+                    .completions()
+                    .into_iter()
+                    .map(|contact| {
+                        button(
+                            contact.name.clone(),
+                            Some(Message::NameAs(face.id, contact.id)),
+                        )
+                        .kind(ButtonKind::Regular)
+                        .el()
+                    })
+                    .collect();
+                let typed = naming.typed.trim();
+                if !typed.is_empty() {
+                    choices.push(small(
+                        &format!("New contact “{typed}”"),
+                        Message::NameNew(face.id),
+                    ));
+                }
+                choices.push(small("Cancel", Message::CancelNaming));
+                rows.push(
+                    column(
+                        SPACE_1,
+                        vec![
+                            text_line(
+                                format!("Who is {}?", n + 1),
+                                TextStyle::sans(LABEL),
+                                TEXT_MUTED,
+                            ),
+                            text_input(naming.typed.clone(), "Name", Message::Naming)
+                                .on_submit(Message::NameNew(face.id))
+                                .autofocus()
+                                .el(),
+                            column(SPACE_1, choices).el(),
+                        ],
+                    )
+                    .el(),
+                );
+                continue;
+            }
+            let label = people.label(face).unwrap_or_else(|| "Unknown".into());
+            let mut line = vec![
+                text_line(format!("{}.", n + 1), TextStyle::sans(BODY), TEXT_MUTED),
+                text_line(label, TextStyle::sans(BODY), TEXT).grow(1.0),
+            ];
+            match face.state {
+                library::faces::State::Confirmed => {
+                    line.push(small("Not them", Message::NotThem(face.id)));
+                }
+                library::faces::State::Suggested => {
+                    line.push(small("Yes", Message::Confirm(face.id)));
+                    line.push(small("No", Message::Reject(face.id)));
+                }
+                library::faces::State::Unknown => {
+                    line.push(small("Who is this?", Message::StartNaming(face.id)));
+                }
+            }
+            rows.push(row(SPACE_1, line).cross(Cross::Center).el());
+        }
+        if let Some(notice) = &people.notice {
+            rows.push(text_styled(
+                notice.clone(),
+                TextStyle::sans(LABEL),
+                AMBER[3],
+            ));
+        }
+        rows.push(
+            row(
+                SPACE_1,
+                vec![
+                    small("Switch off", Message::FacesOn(false)),
+                    button(
+                        if people.forgetting {
+                            "Really forget all?"
+                        } else {
+                            "Forget all faces"
+                        },
+                        Some(Message::ForgetFaces),
+                    )
+                    .kind(if people.forgetting {
+                        ButtonKind::Danger
+                    } else {
+                        ButtonKind::Subtle
+                    })
+                    .el(),
+                ],
+            )
+            .el(),
+        );
+        column(SPACE_2, rows).el()
     }
 
     /// Nothing shown: why, and a field for a path.
@@ -370,7 +532,33 @@ impl ui::App for App {
                     viewer.open(&absolute(Path::new(typed)));
                 }
             }
+            Message::Faces => viewer.show_faces = !viewer.show_faces,
+            Message::FacesOn(on) => {
+                self.people.switch(on);
+                viewer.show_faces = on;
+            }
+            Message::ForgetFaces => self.people.forget_all(),
+            Message::Confirm(face) => self.people.confirm(face),
+            Message::Reject(face) => self.people.reject(face),
+            Message::NotThem(face) => self.people.not_them(face),
+            Message::StartNaming(face) => {
+                self.people.naming = Some(people::Naming {
+                    face,
+                    typed: String::new(),
+                });
+                viewer.show_faces = true;
+            }
+            Message::Naming(text) => {
+                if let Some(naming) = &mut self.people.naming {
+                    naming.typed = text;
+                }
+            }
+            Message::NameAs(face, contact) => self.people.name(face, contact),
+            Message::NameNew(face) => self.people.name_new(face),
+            Message::CancelNaming => self.people.naming = None,
         }
+        viewer.face_boxes = self.people.boxes();
+        viewer.typing = self.people.naming.is_some();
     }
 
     fn view(&self) -> Element<Message> {
@@ -399,7 +587,20 @@ impl ui::App for App {
     }
 
     fn tick(&mut self) -> bool {
-        self.viewer.borrow_mut().tick()
+        let mut viewer = self.viewer.borrow_mut();
+        let mut changed = viewer.tick();
+        if let Some(picture) = &viewer.picture
+            && self.people.path.as_deref() != Some(picture.path.as_path())
+        {
+            self.people.show(&picture.path.clone());
+            changed = true;
+        }
+        if self.people.tick() || changed {
+            viewer.face_boxes = self.people.boxes();
+            viewer.typing = self.people.naming.is_some();
+            changed = true;
+        }
+        changed
     }
 }
 
@@ -422,6 +623,7 @@ impl Keys {
             Event::Key(Key::Right | Key::PageDown) if !cropping => Some(Message::Step(true)),
             Event::Key(Key::Enter) if cropping => Some(Message::ApplyCrop),
             Event::Key(Key::Escape) if cropping => Some(Message::CancelCrop),
+            Event::Key(Key::Escape) if viewer.show_faces => Some(Message::Faces),
             Event::Text(text) => match text.as_str() {
                 "+" | "=" => Some(Message::ZoomBy(1.0)),
                 "-" => Some(Message::ZoomBy(-1.0)),
@@ -429,6 +631,7 @@ impl Keys {
                 "1" => Some(Message::Actual),
                 "c" | "C" if !cropping => Some(Message::Crop),
                 "i" | "I" => Some(Message::Info),
+                "f" | "F" if !cropping => Some(Message::Faces),
                 _ => None,
             },
             Event::Chord {
@@ -472,7 +675,10 @@ impl Widget<Message> for Keys {
         let mut child = path.clone();
         child.push(0);
         // A text field (the path, with nothing shown) takes its keys.
-        let typing = self.viewer.borrow().picture.is_none();
+        let typing = {
+            let viewer = self.viewer.borrow();
+            viewer.picture.is_none() || viewer.typing
+        };
         if !typing && let Some(message) = self.message(event) {
             cx.messages.push(message);
             cx.repaint = true;
@@ -525,7 +731,8 @@ fn main() {
     if let Some(file) = &cli.file {
         viewer.open(&absolute(Path::new(file)));
     }
-    if let Err(error) = ui::wayland::run(App::new(viewer)) {
+    let people = People::open(Path::new(&cli.models));
+    if let Err(error) = ui::wayland::run(App::new(viewer, people)) {
         eprintln!("images: {error:?}");
         std::process::exit(1);
     }

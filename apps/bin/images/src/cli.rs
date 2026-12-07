@@ -17,7 +17,8 @@ use clap::Parser;
 /// the wheel zooms where the pointer is, dragging moves, a double click
 /// switches between fitting and a pixel a pixel. Ctrl+R turns right,
 /// Ctrl+Shift+R left; C crops (Enter applies, Escape cancels); I shows
-/// the details; Ctrl+Z and Ctrl+Y undo and redo.
+/// the details, and who is in the picture; F the faces found (once face
+/// recognition is switched on there); Ctrl+Z and Ctrl+Y undo and redo.
 ///
 /// Without a window: --details prints what FILE is (its size, kind, and
 /// when, with what and where it was taken). --turn, --mirror and --crop

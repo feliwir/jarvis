@@ -6,6 +6,8 @@ use std::rc::Rc;
 use gfx::palette::*;
 use ui::*;
 
+use crate::orient::Area;
+use crate::people::FaceBox;
 use crate::viewer::{Crop, Drag, Viewer};
 
 /// The squares behind a picture's transparent parts.
@@ -90,6 +92,67 @@ fn paint_crop(canvas: &mut Canvas, viewer: &Viewer, crop: &Crop, shown: Rect) {
     }
 }
 
+/// Where face `face` (in the picture's pixels the right way up) shows in
+/// the window, as the picture is edited now; none if cropped away.
+pub fn face_rect(viewer: &Viewer, face: &FaceBox) -> Option<Rect> {
+    let picture = viewer.picture.as_ref()?;
+    let (width, height) = (picture.width(), picture.height());
+    let x0 = (face.x.max(0.0) as u32).min(width.saturating_sub(1));
+    let y0 = (face.y.max(0.0) as u32).min(height.saturating_sub(1));
+    let x1 = ((face.x + face.width).ceil().max(0.0) as u32).clamp(x0 + 1, width);
+    let y1 = ((face.y + face.height).ceil().max(0.0) as u32).clamp(y0 + 1, height);
+    let edit = viewer.history.now();
+    let turned = edit.turn.area(
+        Area {
+            x: x0,
+            y: y0,
+            width: x1 - x0,
+            height: y1 - y0,
+        },
+        width,
+        height,
+    );
+    let (turned_width, turned_height) = edit.turn.size(width, height);
+    let crop = edit
+        .crop
+        .unwrap_or(Area::whole(turned_width, turned_height));
+    let left = turned.x.max(crop.x);
+    let top = turned.y.max(crop.y);
+    let right = (turned.x + turned.width).min(crop.x + crop.width);
+    let bottom = (turned.y + turned.height).min(crop.y + crop.height);
+    if left >= right || top >= bottom {
+        return None;
+    }
+    let a = viewer.to_window((left - crop.x) as f64, (top - crop.y) as f64);
+    let b = viewer.to_window((right - crop.x) as f64, (bottom - crop.y) as f64);
+    Some(Rect::new(a.x, a.y, b.x, b.y))
+}
+
+/// The faces' boxes, and who they are below them.
+fn paint_faces(canvas: &mut Canvas, fonts: &mut Fonts, viewer: &Viewer) {
+    for (n, face) in viewer.face_boxes.iter().enumerate() {
+        let Some(rect) = face_rect(viewer, face) else {
+            continue;
+        };
+        let color = match face.state {
+            library::faces::State::Confirmed => GREEN[4],
+            library::faces::State::Suggested => AMBER[4],
+            library::faces::State::Unknown => Color::WHITE,
+        };
+        canvas.stroke_rounded(rect, 4.0, 2.0, Color::rgba(0, 0, 0, 120));
+        let inner = Rect::new(rect.x0 + 1.5, rect.y0 + 1.5, rect.x1 - 1.5, rect.y1 - 1.5);
+        canvas.stroke_rounded(inner, 3.0, 1.5, color);
+        let label = face.label.clone().unwrap_or_else(|| format!("{}", n + 1));
+        let laid = fonts.layout(&label, &TextStyle::sans(LABEL).semibold(), None);
+        let size = laid.size();
+        let (w, h) = (size.width + 12.0, size.height + 4.0);
+        let x = (rect.x0 + rect.x1) / 2.0 - w / 2.0;
+        let pill = Rect::new(x, rect.y1 + 4.0, x + w, rect.y1 + 4.0 + h);
+        canvas.fill_rounded(pill, h / 2.0, Color::rgba(0, 0, 0, 170));
+        canvas.text(&laid, Point::new(x + 6.0, pill.y0 + 2.0), color);
+    }
+}
+
 impl<M: Clone + 'static> Widget<M> for PictureView<M> {
     fn layout(&mut self, cx: &mut Context<M>, path: &Path, max: Size) -> Size {
         let width = if max.width.is_finite() {
@@ -118,7 +181,7 @@ impl<M: Clone + 'static> Widget<M> for PictureView<M> {
         1.0
     }
 
-    fn paint(&mut self, canvas: &mut Canvas, _cx: &mut Context<M>, _path: &Path) {
+    fn paint(&mut self, canvas: &mut Canvas, cx: &mut Context<M>, _path: &Path) {
         let viewer = self.viewer.borrow();
         canvas.fill_rect(self.rect, BACKGROUND);
         canvas.push_clip(self.rect);
@@ -149,6 +212,8 @@ impl<M: Clone + 'static> Widget<M> for PictureView<M> {
             }
             if let Some(crop) = &viewer.crop {
                 paint_crop(canvas, &viewer, crop, shown);
+            } else if viewer.show_faces && picture.frames.is_empty() {
+                paint_faces(canvas, cx.fonts, &viewer);
             }
         }
         canvas.pop_clip();

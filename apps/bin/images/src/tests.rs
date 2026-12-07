@@ -563,6 +563,12 @@ fn crops_hold_their_shape_and_stay_inside() {
     fs::remove_dir_all(&folder).unwrap();
 }
 
+/// People from a library of the test's own, which indexes nothing by
+/// itself.
+fn no_people() -> people::People {
+    people::People::with(library::Library::in_memory().map_err(|e| e.to_string()))
+}
+
 fn draw(app: &App, name: &str) {
     let (width, height) = app.size();
     let mut fonts = Fonts::new();
@@ -615,7 +621,7 @@ fn the_window_is_drawn() {
     let mut viewer = Viewer::new();
     viewer.open(&path);
     wait(&mut viewer);
-    let app = App::new(viewer);
+    let app = App::new(viewer, no_people());
     draw(&app, "images-photo");
     {
         let mut viewer = app.viewer.borrow_mut();
@@ -632,7 +638,7 @@ fn the_window_is_drawn() {
         wait(&mut viewer);
     }
     draw(&app, "images-transparent");
-    let empty = App::new(Viewer::new());
+    let empty = App::new(Viewer::new(), no_people());
     draw(&empty, "images-empty");
     fs::remove_dir_all(&folder).unwrap();
 }
@@ -799,5 +805,137 @@ fn the_index_follows_the_folder() {
     } else {
         eprintln!("the face networks or portraits are not in disk: faces skipped");
     }
+    fs::remove_dir_all(&pictures).unwrap();
+}
+
+#[test]
+fn faces_are_named_and_suggested_in_the_viewer() {
+    let disk = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../disk");
+    let models = disk.join("models");
+    let portraits = disk.join("pictures/portraits");
+    if !models.join(index::DETECTOR).exists() || !portraits.join("obama-2012.jpg").exists() {
+        eprintln!("the face networks or portraits are not in disk: skipped");
+        return;
+    }
+    let pictures = folder("people");
+    for name in ["obama-family-2011.jpg", "obama-2012.jpg", "biden-2021.jpg"] {
+        fs::copy(portraits.join(name), pictures.join(name)).unwrap();
+    }
+    let family = pictures.join("obama-family-2011.jpg");
+    let mut viewer = Viewer::new();
+    viewer.open(&family);
+    wait(&mut viewer);
+    let mut app = App::new(viewer, no_people());
+    app.tick();
+    // Off until switched on: nothing looked for, a word on what it does.
+    assert!(!app.people.enabled);
+    assert_eq!(app.people.path.as_deref(), Some(family.as_path()));
+    app.viewer.borrow_mut().show_info = true;
+    draw(&app, "images-people-off");
+    app.update(Message::FacesOn(true));
+    assert!(app.people.enabled);
+    // What the indexing thread does, done here.
+    let mut networks = None;
+    for name in ["obama-family-2011.jpg", "obama-2012.jpg", "biden-2021.jpg"] {
+        let library = app.people.library.as_mut().unwrap();
+        people::analyse(library, &pictures.join(name), &mut networks, &models).unwrap();
+    }
+    app.people.reload();
+    assert_eq!(app.people.faces.len(), 4);
+    assert!(
+        app.people
+            .faces
+            .windows(2)
+            .all(|pair| pair[0].x <= pair[1].x),
+        "left to right"
+    );
+    // The father is the face most like the portrait of 2012.
+    let barack = {
+        let library = app.people.library.as_ref().unwrap();
+        let portrait = library
+            .photo_by_path(&pictures.join("obama-2012.jpg"))
+            .unwrap()
+            .unwrap();
+        let alone = library.faces_in(portrait.id).unwrap();
+        assert_eq!(alone.len(), 1);
+        app.people
+            .faces
+            .iter()
+            .max_by(|a, b| {
+                library::faces::similarity(&a.embedding, &alone[0].embedding).total_cmp(
+                    &library::faces::similarity(&b.embedding, &alone[0].embedding),
+                )
+            })
+            .unwrap()
+            .id
+    };
+    app.update(Message::StartNaming(barack));
+    assert!(app.viewer.borrow().typing, "the keys go to the name");
+    app.update(Message::Naming("Barack Obama".into()));
+    draw(&app, "images-people-naming");
+    app.update(Message::NameNew(barack));
+    assert!(app.people.naming.is_none());
+    let named = app.people.faces.iter().find(|f| f.id == barack).unwrap();
+    assert_eq!(named.state, library::faces::State::Confirmed);
+    assert_eq!(app.people.label(named).as_deref(), Some("Barack Obama"));
+    assert!(
+        app.viewer
+            .borrow()
+            .face_boxes
+            .iter()
+            .any(|b| b.label.as_deref() == Some("Barack Obama"))
+    );
+    draw(&app, "images-people-named");
+
+    // The portrait of 2012 is his, like the face named: named with it.
+    assert!(
+        app.people
+            .notice
+            .as_deref()
+            .is_some_and(|n| n.contains("1 other photos")),
+        "{:?}",
+        app.people.notice
+    );
+    let portrait = pictures.join("obama-2012.jpg");
+    app.viewer.borrow_mut().open(&portrait);
+    wait(&mut app.viewer.borrow_mut());
+    app.tick();
+    assert_eq!(app.people.faces.len(), 1);
+    let face = app.people.faces[0].clone();
+    assert_eq!(face.state, library::faces::State::Confirmed);
+    // Taken back, it is only suggested, like his face; rejected, no
+    // more; named again from the contacts.
+    app.update(Message::NotThem(face.id));
+    let face = app.people.faces[0].clone();
+    assert_eq!(face.state, library::faces::State::Suggested);
+    assert_eq!(app.people.label(&face).as_deref(), Some("Barack Obama?"));
+    draw(&app, "images-people-suggested");
+    app.update(Message::Reject(face.id));
+    assert_eq!(app.people.faces[0].state, library::faces::State::Unknown);
+    app.update(Message::StartNaming(face.id));
+    app.update(Message::Naming("bar".into()));
+    let completions = app.people.completions();
+    assert_eq!(completions.len(), 1);
+    app.update(Message::NameAs(face.id, completions[0].id));
+    assert_eq!(app.people.faces[0].state, library::faces::State::Confirmed);
+    app.viewer
+        .borrow_mut()
+        .open(&pictures.join("biden-2021.jpg"));
+    wait(&mut app.viewer.borrow_mut());
+    app.tick();
+    assert_eq!(app.people.faces.len(), 1);
+    assert_eq!(app.people.faces[0].state, library::faces::State::Unknown);
+    // Contacts finds him in two photos.
+    {
+        let library = app.people.library.as_ref().unwrap();
+        let found = library.find_contacts("barack").unwrap();
+        assert_eq!(library.face_counts(found[0].id).unwrap(), (2, 0));
+    }
+    // Forgotten, on the second asking.
+    app.update(Message::ForgetFaces);
+    assert!(app.people.enabled);
+    app.update(Message::ForgetFaces);
+    assert!(!app.people.enabled);
+    assert!(app.people.faces.is_empty());
     fs::remove_dir_all(&pictures).unwrap();
 }

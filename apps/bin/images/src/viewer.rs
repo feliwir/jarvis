@@ -123,6 +123,11 @@ pub struct Viewer {
     reload_after_save: bool,
     pub notice: Option<String>,
     pub show_info: bool,
+    /// The faces found, drawn over the picture when `show_faces`.
+    pub face_boxes: Vec<crate::people::FaceBox>,
+    pub show_faces: bool,
+    /// A text field outside the picture has the keys (a face's name).
+    pub typing: bool,
     pub modifiers: Modifiers,
     /// Going elsewhere was asked with unsaved edits: once more goes.
     pub discard: bool,
@@ -162,6 +167,9 @@ impl Viewer {
             reload_after_save: false,
             notice: None,
             show_info: false,
+            face_boxes: Vec::new(),
+            show_faces: false,
+            typing: false,
             modifiers: Modifiers::default(),
             discard: false,
             last_press: None,
