@@ -504,6 +504,16 @@ pub(super) fn run<'a>(gpu: &Gpu, graph: &'a Graph<'a, Gpu>, inputs: &[&[f32]]) -
                 );
                 out
             }
+            Op::Conv2d { .. }
+            | Op::Relu(_)
+            | Op::Prelu { .. }
+            | Op::MaxPool2d { .. }
+            | Op::Upsample { .. } => {
+                panic!(
+                    "{} has no GPU kernel yet: run it on the CPU",
+                    node.op.kind()
+                )
+            }
             Op::Attention {
                 q,
                 keys,

@@ -551,3 +551,137 @@ mod tests {
         assert_eq!(out[3], input);
     }
 }
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+    use crate::graph::Conv;
+
+    fn upload(cpu: &Cpu, rows: usize, cols: usize, values: &[f32]) -> CpuWeight {
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        cpu.upload(DType::F32, rows, cols, &bytes)
+    }
+
+    fn values(len: usize, seed: usize) -> Vec<f32> {
+        (0..len)
+            .map(|i| ((i * 7 + seed * 13) % 23) as f32 / 23.0 - 0.5)
+            .collect()
+    }
+
+    /// A convolution as its definition says, one output at a time.
+    #[allow(clippy::too_many_arguments)]
+    fn reference(
+        x: &[f32],
+        [c, h, w]: [usize; 3],
+        kernels: &[f32],
+        bias: &[f32],
+        outputs: usize,
+        conv: Conv,
+    ) -> Vec<f32> {
+        let (kh, kw) = conv.kernel;
+        let (oh, ow) = conv.output(h, w);
+        let mut out = vec![0f32; outputs * oh * ow];
+        for o in 0..outputs {
+            for oy in 0..oh {
+                for ox in 0..ow {
+                    let mut sum = bias[o];
+                    let inputs: Vec<usize> = if conv.depthwise {
+                        vec![o]
+                    } else {
+                        (0..c).collect()
+                    };
+                    for (n, &i) in inputs.iter().enumerate() {
+                        for ky in 0..kh {
+                            for kx in 0..kw {
+                                let y = (oy * conv.stride + ky) as isize - conv.padding as isize;
+                                let xx = (ox * conv.stride + kx) as isize - conv.padding as isize;
+                                if y < 0 || xx < 0 || y >= h as isize || xx >= w as isize {
+                                    continue;
+                                }
+                                let k = kernels[((o * inputs.len() + n) * kh + ky) * kw + kx];
+                                sum += k * x[(i * h + y as usize) * w + xx as usize];
+                            }
+                        }
+                    }
+                    out[(o * oh + oy) * ow + ox] = sum;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn convolutions_compute_what_they_say() {
+        let (c, h, w) = (3, 9, 7);
+        let x = values(c * h * w, 1);
+        for level in [Level::Scalar, Level::detect()] {
+            let cpu = Cpu::with(level, 3);
+            for (outputs, kernel, stride, padding, depthwise) in [
+                (5, (3, 3), 1, 1, false),
+                (4, (3, 3), 2, 1, false),
+                (6, (1, 1), 1, 0, false),
+                (2, (2, 3), 2, 0, false),
+                (3, (3, 3), 1, 1, true),
+                (3, (3, 3), 2, 1, true),
+            ] {
+                let conv = Conv {
+                    kernel,
+                    stride,
+                    padding,
+                    depthwise,
+                };
+                let k = if depthwise { 1 } else { c } * kernel.0 * kernel.1;
+                let kernels = values(outputs * k, 2);
+                let bias = values(outputs, 3);
+                let (wk, wb) = (
+                    upload(&cpu, outputs, k, &kernels),
+                    upload(&cpu, 1, outputs, &bias),
+                );
+                let mut graph = Graph::new();
+                let input = graph.input(Shape([c, h, w]));
+                let out = graph.conv2d(input, &wk, Some(&wb), conv);
+                graph.output(out);
+                let got = cpu.run(&graph, &[&x]).remove(0);
+                let want = reference(&x, [c, h, w], &kernels, &bias, outputs, conv);
+                assert_eq!(got.len(), want.len(), "{conv:?}");
+                for (g, w) in got.iter().zip(&want) {
+                    assert!((g - w).abs() < 1e-4, "{conv:?}: {g} against {w}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn activations_pools_and_upsampling() {
+        let cpu = Cpu::new();
+        let x = vec![
+            -1.0, 2.0, -3.0, 4.0, //
+            5.0, -6.0, 7.0, -8.0, //
+            0.5, 0.25, -0.5, 9.0, //
+            1.0, 1.0, 1.0, 1.0, //
+            //
+            -2.0, -2.0, -2.0, -2.0, //
+            -1.0, -1.0, -1.0, -1.0, //
+            3.0, 3.0, 3.0, 3.0, //
+            -4.0, 0.0, 0.0, 0.0,
+        ];
+        let slope = upload(&cpu, 1, 2, &[0.5, 0.25]);
+        let mut graph = Graph::new();
+        let input = graph.input(Shape([2, 4, 4]));
+        let relu = graph.relu(input);
+        let prelu = graph.prelu(input, &slope);
+        let pooled = graph.max_pool2d(input, 2, 2);
+        let up = graph.upsample(pooled, 2);
+        for v in [relu, prelu, pooled, up] {
+            graph.output(v);
+        }
+        let out = cpu.run(&graph, &[&x]);
+        assert_eq!(out[0][..4], [0.0, 2.0, 0.0, 4.0]);
+        assert_eq!(out[1][..4], [-0.5, 2.0, -1.5, 4.0]);
+        assert_eq!(out[1][16..20], [-0.5, -0.5, -0.5, -0.5]);
+        assert_eq!(out[2], [5.0, 7.0, 1.0, 9.0, -1.0, -1.0, 3.0, 3.0]);
+        assert_eq!(graph.shape(up), Shape([2, 4, 4]));
+        assert_eq!(out[3][..8], [5.0, 5.0, 7.0, 7.0, 5.0, 5.0, 7.0, 7.0]);
+        assert_eq!(out[3][28..32], [3.0, 3.0, 3.0, 3.0]);
+    }
+}

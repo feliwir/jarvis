@@ -30,6 +30,34 @@ impl Shape {
     }
 }
 
+/// How a convolution moves over its input (see [`Op::Conv2d`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Conv {
+    /// The kernel's height and width.
+    pub kernel: (usize, usize),
+    pub stride: usize,
+    /// Zeros around the input, on each side.
+    pub padding: usize,
+    /// Each channel by its own kernel (as many groups as channels), not
+    /// every channel by every kernel.
+    pub depthwise: bool,
+}
+
+impl Conv {
+    /// The output's height and width for an input of `h` × `w`.
+    pub fn output(self, h: usize, w: usize) -> (usize, usize) {
+        let (kh, kw) = self.kernel;
+        assert!(
+            h + 2 * self.padding >= kh && w + 2 * self.padding >= kw && self.stride > 0,
+            "conv: {h} × {w} with {self:?}"
+        );
+        (
+            (h + 2 * self.padding - kh) / self.stride + 1,
+            (w + 2 * self.padding - kw) / self.stride + 1,
+        )
+    }
+}
+
 /// A value in a graph: the result of one of its operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Var(pub usize);
@@ -123,6 +151,36 @@ pub enum Op<'a, B: Backend + ?Sized> {
     Reshape(Var, Shape),
     /// Batch and rows swapped: `[b, r, c] → [r, b, c]`.
     SwapBatchRows(Var),
+    /// A convolution of `x`, an image as `[channels, height, width]`,
+    /// with the kernels of `weight`, one per output channel, each
+    /// `[channels × kh × kw]` (or `[kh × kw]`, depthwise) as ONNX lays
+    /// them out; plus `bias`, `[1, outputs]`, if given.
+    Conv2d {
+        x: Var,
+        weight: &'a B::Weight,
+        bias: Option<&'a B::Weight>,
+        conv: Conv,
+    },
+    /// Each element, or 0 if below.
+    Relu(Var),
+    /// Each element, or times its channel's `slope` (`[1, channels]`) if
+    /// below 0; channels as for [`Op::Conv2d`].
+    Prelu {
+        x: Var,
+        slope: &'a B::Weight,
+    },
+    /// The largest of each `size` × `size` square, `stride` apart, of
+    /// each channel of an image.
+    MaxPool2d {
+        x: Var,
+        size: usize,
+        stride: usize,
+    },
+    /// An image `factor` times as high and wide, each pixel repeated.
+    Upsample {
+        x: Var,
+        factor: usize,
+    },
     /// The first `rows` rows of each batch of `cache`.
     ReadCache {
         cache: &'a B::Cache,
@@ -154,7 +212,12 @@ impl<B: Backend + ?Sized> Op<'_, B> {
             | Op::Softmax { x, .. }
             | Op::Reshape(x, _)
             | Op::SwapBatchRows(x)
-            | Op::WriteCache { x, .. } => vec![*x],
+            | Op::WriteCache { x, .. }
+            | Op::Conv2d { x, .. }
+            | Op::Relu(x)
+            | Op::Prelu { x, .. }
+            | Op::MaxPool2d { x, .. }
+            | Op::Upsample { x, .. } => vec![*x],
             Op::GetRows { ids, .. } => vec![*ids],
             Op::Attention { q, .. } => vec![*q],
             Op::Add(a, b) | Op::Mul(a, b) => vec![*a, *b],
@@ -185,6 +248,11 @@ impl<B: Backend + ?Sized> Op<'_, B> {
             Op::SwapBatchRows(_) => "swap",
             Op::ReadCache { .. } => "read_cache",
             Op::WriteCache { .. } => "write_cache",
+            Op::Conv2d { .. } => "conv2d",
+            Op::Relu(_) => "relu",
+            Op::Prelu { .. } => "prelu",
+            Op::MaxPool2d { .. } => "max_pool2d",
+            Op::Upsample { .. } => "upsample",
         }
     }
 }
@@ -303,6 +371,24 @@ impl<'a, B: Backend + ?Sized> Graph<'a, B> {
                         x,
                         row,
                     },
+                    Op::Conv2d {
+                        x,
+                        weight: w,
+                        bias,
+                        conv,
+                    } => Op::Conv2d {
+                        x,
+                        weight: weight(w),
+                        bias: bias.map(&weight),
+                        conv,
+                    },
+                    Op::Relu(x) => Op::Relu(x),
+                    Op::Prelu { x, slope } => Op::Prelu {
+                        x,
+                        slope: weight(slope),
+                    },
+                    Op::MaxPool2d { x, size, stride } => Op::MaxPool2d { x, size, stride },
+                    Op::Upsample { x, factor } => Op::Upsample { x, factor },
                 };
                 Node {
                     op,
@@ -510,6 +596,73 @@ where
     pub fn swap_batch_rows(&mut self, x: Var) -> Var {
         let [b, r, c] = self.shape(x).0;
         self.push(Op::SwapBatchRows(x), Shape([r, b, c]))
+    }
+
+    /// See [`Op::Conv2d`].
+    pub fn conv2d(
+        &mut self,
+        x: Var,
+        weight: &'a B::Weight,
+        bias: Option<&'a B::Weight>,
+        conv: Conv,
+    ) -> Var {
+        let [channels, h, w] = self.shape(x).0;
+        let (outputs, k) = weight.dims();
+        let (kh, kw) = conv.kernel;
+        let per_output = if conv.depthwise { 1 } else { channels };
+        assert!(
+            k == per_output * kh * kw && (!conv.depthwise || outputs == channels),
+            "conv2d: {:?} with [{outputs}, {k}] and {conv:?}",
+            self.shape(x)
+        );
+        if let Some(bias) = bias {
+            assert_eq!(bias.dims(), (1, outputs), "conv2d: bias");
+        }
+        let (oh, ow) = conv.output(h, w);
+        self.push(
+            Op::Conv2d {
+                x,
+                weight,
+                bias,
+                conv,
+            },
+            Shape([outputs, oh, ow]),
+        )
+    }
+
+    pub fn relu(&mut self, x: Var) -> Var {
+        let shape = self.shape(x);
+        self.push(Op::Relu(x), shape)
+    }
+
+    /// See [`Op::Prelu`].
+    pub fn prelu(&mut self, x: Var, slope: &'a B::Weight) -> Var {
+        let shape = self.shape(x);
+        assert_eq!(slope.dims(), (1, shape.batch()), "prelu: {shape:?}");
+        self.push(Op::Prelu { x, slope }, shape)
+    }
+
+    /// See [`Op::MaxPool2d`].
+    pub fn max_pool2d(&mut self, x: Var, size: usize, stride: usize) -> Var {
+        let [c, h, w] = self.shape(x).0;
+        let (oh, ow) = Conv {
+            kernel: (size, size),
+            stride,
+            padding: 0,
+            depthwise: true,
+        }
+        .output(h, w);
+        self.push(Op::MaxPool2d { x, size, stride }, Shape([c, oh, ow]))
+    }
+
+    /// See [`Op::Upsample`].
+    pub fn upsample(&mut self, x: Var, factor: usize) -> Var {
+        let [c, h, w] = self.shape(x).0;
+        assert!(factor > 0, "upsample by 0");
+        self.push(
+            Op::Upsample { x, factor },
+            Shape([c, h * factor, w * factor]),
+        )
     }
 
     pub fn read_cache(&mut self, cache: &'a B::Cache, rows: usize) -> Var {

@@ -8,7 +8,7 @@
 //!
 //! - [`DType`] and [`quant`]: number formats, including GGUF's quantized
 //!   blocks, with a scalar reference for each.
-//! - [`source`]: where weights come from ([`source::gguf`] first).
+//! - [`source`]: where weights come from (GGUF and ONNX files).
 //! - [`Graph`]: building a computation.
 //! - [`Backend`]: running it. [`cpu::Cpu`] picks its kernels by the
 //!   processor's SIMD level at run time; [`gpu::Gpu`] (the `gpu` feature)
@@ -25,7 +25,7 @@ pub mod quant;
 pub mod source;
 
 pub use dtype::DType;
-pub use graph::{Graph, Op, Shape, Var};
+pub use graph::{Conv, Graph, Op, Shape, Var};
 
 /// What runs graphs: owns weights and caches, and computes.
 pub trait Backend {

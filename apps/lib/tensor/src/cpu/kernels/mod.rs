@@ -366,7 +366,7 @@ impl<T> Out<T> {
     /// The elements `range`, which no other thread touches during the
     /// same split. Not for an [`Out::uninit`].
     #[allow(clippy::mut_from_ref)]
-    fn part(&self, range: std::ops::Range<usize>) -> &mut [T] {
+    pub(super) fn part(&self, range: std::ops::Range<usize>) -> &mut [T] {
         assert!(range.start <= range.end && range.end <= self.len);
         // SAFETY: in bounds; this thread's alone (see above).
         unsafe { std::slice::from_raw_parts_mut(self.start.add(range.start), range.len()) }

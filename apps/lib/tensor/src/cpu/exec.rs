@@ -8,7 +8,7 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use super::{Cpu, CpuCache, kernels};
-use crate::graph::{Graph, Op, Shape, Var};
+use crate::graph::{Conv, Graph, Op, Shape, Var};
 
 /// Elements from which an operation is split across the threads.
 const SPLIT_FROM: usize = 1 << 14;
@@ -359,10 +359,167 @@ fn compute(
             }
             out
         }
+        Op::Conv2d {
+            x,
+            weight,
+            bias,
+            conv,
+        } => conv2d(
+            cpu,
+            (graph.shape(*x), &values[x.0]),
+            weight,
+            *bias,
+            *conv,
+            shape,
+        ),
+        Op::Relu(x) => map_rows(cpu, &values[x.0], cols, |_, row| {
+            row.iter_mut().for_each(|v| *v = v.max(0.0));
+        }),
+        Op::Prelu { x, slope } => {
+            let slope = slope.values();
+            let rows = shape.rows();
+            map_rows(cpu, &values[x.0], cols, |r, row| {
+                let a = slope[r / rows];
+                row.iter_mut()
+                    .for_each(|v| *v = if *v < 0.0 { *v * a } else { *v });
+            })
+        }
+        Op::MaxPool2d { x, size, stride } => {
+            let [_, h, w] = graph.shape(*x).0;
+            let input = &values[x.0];
+            let oh = shape.rows();
+            make_rows(cpu, shape.batch() * oh, cols, |r, row| {
+                let (c, oy) = (r / oh, r % oh);
+                let plane = &input[c * h * w..(c + 1) * h * w];
+                for (ox, out) in row.iter_mut().enumerate() {
+                    let mut most = f32::NEG_INFINITY;
+                    for y in oy * stride..oy * stride + size {
+                        for &v in &plane[y * w + ox * stride..][..*size] {
+                            most = most.max(v);
+                        }
+                    }
+                    *out = most;
+                }
+            })
+        }
+        Op::Upsample { x, factor } => {
+            let [_, h, w] = graph.shape(*x).0;
+            let input = &values[x.0];
+            let oh = shape.rows();
+            make_rows(cpu, shape.batch() * oh, cols, |r, row| {
+                let (c, oy) = (r / oh, r % oh);
+                let from = &input[(c * h + oy / factor) * w..][..w];
+                for (ox, out) in row.iter_mut().enumerate() {
+                    *out = from[ox / factor];
+                }
+            })
+        }
         Op::Input | Op::Reshape(..) | Op::Weight(..) | Op::WriteCache { .. } => {
             unreachable!("handled in `run`")
         }
     }
+}
+
+/// `rows` rows of `cols` elements, row `r` made by `make(r, row)` (from
+/// zeros); split across the threads if large.
+fn make_rows(
+    cpu: &Cpu,
+    rows: usize,
+    cols: usize,
+    make: impl Fn(usize, &mut [f32]) + Sync,
+) -> Vec<f32> {
+    let mut out = cpu.buffer(rows * cols);
+    out.resize(rows * cols, 0.0);
+    let shared = kernels::Out::new(&mut out);
+    let part = |range: std::ops::Range<usize>| {
+        for r in range {
+            make(r, shared.part(r * cols..(r + 1) * cols));
+        }
+    };
+    if rows * cols >= SPLIT_FROM && rows > 1 {
+        cpu.pool.split(rows, part);
+    } else {
+        part(0..rows);
+    }
+    out
+}
+
+/// See [`Op::Conv2d`]. Depthwise, each channel by its kernel directly;
+/// else the patches under the kernel as rows ("im2col"), multiplied
+/// with the kernels as any linear layer, the result turned back into
+/// channels of pixels.
+fn conv2d(
+    cpu: &Cpu,
+    (input, x): (Shape, &[f32]),
+    weight: &super::CpuWeight,
+    bias: Option<&super::CpuWeight>,
+    conv: Conv,
+    shape: Shape,
+) -> Vec<f32> {
+    let [channels, h, w] = input.0;
+    let [outputs, oh, ow] = shape.0;
+    let (kh, kw) = conv.kernel;
+    let (stride, pad) = (conv.stride, conv.padding);
+    let bias = bias.map(|b| b.values().into_owned());
+    let bias_of = |c: usize| bias.as_ref().map_or(0.0, |b| b[c]);
+    // The input pixel under kernel position (ky, kx) for output (oy, ox),
+    // if not in the padding.
+    let at = |oy: usize, ox: usize, ky: usize, kx: usize| {
+        let y = (oy * stride + ky).checked_sub(pad).filter(|&y| y < h)?;
+        let x = (ox * stride + kx).checked_sub(pad).filter(|&x| x < w)?;
+        Some(y * w + x)
+    };
+    if conv.depthwise {
+        let kernels = weight.values();
+        return make_rows(cpu, outputs * oh, ow, |r, row| {
+            let (c, oy) = (r / oh, r % oh);
+            let plane = &x[c * h * w..(c + 1) * h * w];
+            let kernel = &kernels[c * kh * kw..(c + 1) * kh * kw];
+            for (ox, out) in row.iter_mut().enumerate() {
+                let mut sum = bias_of(c);
+                for ky in 0..kh {
+                    for kx in 0..kw {
+                        if let Some(i) = at(oy, ox, ky, kx) {
+                            sum += plane[i] * kernel[ky * kw + kx];
+                        }
+                    }
+                }
+                *out = sum;
+            }
+        });
+    }
+    let k = channels * kh * kw;
+    let pixels = oh * ow;
+    let patches = make_rows(cpu, pixels, k, |p, row| {
+        let (oy, ox) = (p / ow, p % ow);
+        for c in 0..channels {
+            for ky in 0..kh {
+                for kx in 0..kw {
+                    if let Some(i) = at(oy, ox, ky, kx) {
+                        row[(c * kh + ky) * kw + kx] = x[c * h * w + i];
+                    }
+                }
+            }
+        }
+    });
+    let prepared = kernels::prepare(cpu.kernels, weight.dtype, &patches, k, &cpu.pool);
+    cpu.recycle(patches);
+    let mut product = cpu.buffer(pixels * outputs);
+    let shared = kernels::Out::uninit(&mut product.spare_capacity_mut()[..pixels * outputs]);
+    cpu.pool.split(kernels::matmul_units(weight), |units| {
+        kernels::matmul_part(cpu.kernels, weight, &prepared, units, &shared);
+    });
+    // SAFETY: as for `Op::MatMul`.
+    unsafe { product.set_len(pixels * outputs) };
+    // `[pixels, outputs]` to `[outputs, pixels]`.
+    let out = make_rows(cpu, outputs, pixels, |c, row| {
+        let b = bias_of(c);
+        for (p, out) in row.iter_mut().enumerate() {
+            *out = product[p * outputs + c] + b;
+        }
+    });
+    cpu.recycle(product);
+    out
 }
 
 fn write_cache(cache: &CpuCache, x: &[f32], shape: Shape, row: usize) {

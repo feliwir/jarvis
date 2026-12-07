@@ -2,10 +2,12 @@
 //!
 //! A [`WeightSource`] names tensors and hands out their bytes in their
 //! stored format; a model asks it for what it needs and uploads that to a
-//! backend. GGUF is the first format; others (ONNX, safetensors) are more
-//! implementations of the same trait.
+//! backend. [`gguf`] reads GGUF files (language models), [`onnx`] the
+//! weights of ONNX files (small vision networks); others (safetensors)
+//! would be more implementations of the same trait.
 
 pub mod gguf;
+pub mod onnx;
 
 use std::io;
 
