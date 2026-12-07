@@ -11,6 +11,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use tensor::auto::Auto;
 use tensor::cpu::Cpu;
 use tensor::source::gguf::Gguf;
 use tokenizers::Tokenizer;
@@ -99,8 +100,8 @@ fn threads() -> usize {
 }
 
 pub struct Model {
-    model: Arc<models::Model<Cpu>>,
-    cpu: Arc<Cpu>,
+    model: Arc<models::Model<Auto>>,
+    backend: Arc<Auto>,
     tokenizer: Tokenizer,
     end: Option<u32>,
     /// Whether new tokens go through the model at once (see `process`);
@@ -189,8 +190,8 @@ impl Report {
 
 /// A conversation: its text as tokens, and the model state for them.
 pub struct Conversation {
-    state: models::State<Cpu>,
-    cpu: Arc<Cpu>,
+    state: models::State<Auto>,
+    backend: Arc<Auto>,
     tokens: Vec<u32>,
 }
 
@@ -199,8 +200,8 @@ impl Clone for Conversation {
     /// own.
     fn clone(&self) -> Self {
         Self {
-            state: self.state.copy(&self.cpu),
-            cpu: self.cpu.clone(),
+            state: self.state.copy(&self.backend),
+            backend: self.backend.clone(),
             tokens: self.tokens.clone(),
         }
     }
@@ -225,20 +226,27 @@ impl Conversation {
 impl Model {
     pub fn load(model: &str, tokenizer: &str) -> Result<Self, String> {
         let started = Instant::now();
-        let cpu = Arc::new(Cpu::with(tensor::cpu::Level::detect(), threads()));
+        let backend = Arc::new(Auto::best_or(|| {
+            Cpu::with(tensor::cpu::Level::detect(), threads())
+        }));
         let mut source = Gguf::open(model).map_err(|e| format!("{model}: {e}"))?;
         let weights =
-            models::Model::load(&*cpu, &mut source).map_err(|e| format!("{model}: {e}"))?;
+            models::Model::load(&*backend, &mut source).map_err(|e| format!("{model}: {e}"))?;
         let tokenizer = Tokenizer::from_file(tokenizer).map_err(|e| format!("{tokenizer}: {e}"))?;
         let end = tokenizer.token_to_id(END_OF_TURN);
         Ok(Self {
             model: Arc::new(weights),
-            cpu,
+            backend,
             tokenizer,
             end,
             batch: true,
             load_time: started.elapsed(),
         })
+    }
+
+    /// What it runs on: the GPU's name, or the processor's.
+    pub fn backend(&self) -> String {
+        self.backend.name()
     }
 
     fn encode(&self, text: &str) -> Result<Vec<u32>, String> {
@@ -277,8 +285,8 @@ impl Model {
     /// instructions.
     pub fn start(&self, system: &str) -> Result<Conversation, String> {
         let mut conversation = Conversation {
-            state: self.model.state(&self.cpu, FIRST_CAPACITY),
-            cpu: self.cpu.clone(),
+            state: self.model.state(&self.backend, FIRST_CAPACITY),
+            backend: self.backend.clone(),
             tokens: Vec::new(),
         };
         self.add(&mut conversation, "system", system)?;
@@ -316,11 +324,13 @@ impl Model {
         }
         conversation
             .state
-            .reserve(&self.cpu, conversation.tokens.len());
+            .reserve(&self.backend, conversation.tokens.len());
         let chunk = if self.batch { CHUNK } else { 1 };
         let mut last = Vec::new();
         for part in new.chunks(chunk) {
-            last = self.model.forward(&self.cpu, &mut conversation.state, part);
+            last = self
+                .model
+                .forward(&self.backend, &mut conversation.state, part);
         }
         Ok(last)
     }

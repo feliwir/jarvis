@@ -1,6 +1,10 @@
 [package]
 version = "0.0.1"
 description = "The AI daemon: keeps the model loaded and answers questions with tools"
+# The language model runs on the GPU when there is one (JARVIS_GPU=venus),
+# through the Vulkan loader. The driver (mesa) comes with the desktop;
+# without it, the model stays on the processor.
+dependencies = ["vulkan-loader"]
 
 [source]
 # Jarvis's own: built from this repository.
@@ -8,6 +12,7 @@ path = "apps/bin/jarvisd"
 
 [build]
 template = "cargo"
+linking = "dynamic"
 
 [build.cargo]
 package = "jarvisd"

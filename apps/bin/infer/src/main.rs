@@ -54,7 +54,8 @@ fn run() -> Result<(), String> {
     })?;
     let _ = writeln!(out);
     eprintln!(
-        "infer: loaded in {:.1} s; {} prompt tokens in {:.2} s; {} tokens at {:.1} per second",
+        "infer: on the {}, loaded in {:.1} s; {} prompt tokens in {:.2} s; {} tokens at {:.1} per second",
+        model.backend(),
         model.load_time.as_secs_f64(),
         report.prompt_tokens,
         report.prompt_time.as_secs_f64(),

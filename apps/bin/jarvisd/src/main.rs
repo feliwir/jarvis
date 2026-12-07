@@ -533,7 +533,11 @@ impl Daemon {
             let _ = self.model();
         }
         let state = match &self.model {
-            Some(Ok(model)) => format!(" (loaded in {:.1} s)", model.load_time.as_secs_f64()),
+            Some(Ok(model)) => format!(
+                " (on the {}, loaded in {:.1} s)",
+                model.backend(),
+                model.load_time.as_secs_f64()
+            ),
             Some(Err(_)) => " (failed to load)".to_string(),
             None => " (loading)".to_string(),
         };
