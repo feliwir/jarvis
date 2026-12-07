@@ -41,6 +41,11 @@ enum Message {
     /// Open the selected file in the program of this index among those
     /// that open it.
     OpenWith(usize),
+    /// Nothing is selected any more: in a narrow window, back from a
+    /// file's details to the list.
+    Deselect,
+    /// In a narrow window: show the places, or the list again.
+    Places,
 }
 
 /// A search's results.
@@ -71,6 +76,8 @@ struct Files {
     apps: Vec<appinfo::App>,
     /// What opening a file did, or why it could not.
     notice: Option<String>,
+    /// A narrow window shows the places instead of the list.
+    places_open: bool,
 }
 
 /// Where people usually go.
@@ -104,6 +111,7 @@ impl Files {
             hidden: false,
             apps: appinfo::installed(),
             notice: None,
+            places_open: false,
         };
         files.go(start);
         files.back.clear();
@@ -263,7 +271,16 @@ impl App for Files {
 
     fn update(&mut self, message: Message) {
         match message {
-            Message::Go(path) => self.go(&path),
+            Message::Go(path) => {
+                self.places_open = false;
+                self.go(&path);
+            }
+            Message::Deselect => {
+                self.selected = None;
+                self.preview = None;
+                self.notice = None;
+            }
+            Message::Places => self.places_open = !self.places_open,
             Message::Select(index) => {
                 if self.selected == Some(index) {
                     self.open(index);
@@ -351,22 +368,50 @@ impl App for Files {
         if ui::embedded() {
             return self.compact();
         }
-        let mut panes = vec![self.sidebar(), self.list().grow(1.0)];
-        if self.selected.is_some() {
-            panes.push(self.details());
-        }
-        let body = row(0.0, panes).cross(Cross::Stretch).el().grow(1.0);
+        // How many panes fit side by side: the places, the list and the
+        // selected file's details in a wide window; two of them in a
+        // middling one; one in a narrow or a low one, each over the last
+        // (the places, or the details, or the list).
+        let panes = match (ui::width_class(), ui::height_class()) {
+            (_, HeightClass::Short) | (WidthClass::Compact, _) => 1,
+            (WidthClass::Medium, _) => 2,
+            (WidthClass::Expanded, _) => 3,
+        };
+        let selected = self.selected.is_some();
+        let body = match panes {
+            1 if self.places_open => vec![self.sidebar(None).grow(1.0)],
+            1 if selected => vec![self.details(None).grow(1.0)],
+            1 => vec![self.list(false).grow(1.0)],
+            2 if selected => vec![self.list(false).grow(1.0), self.details(Some(280.0))],
+            2 => vec![self.sidebar(Some(180.0)), self.list(false).grow(1.0)],
+            _ => {
+                let mut all = vec![self.sidebar(Some(180.0)), self.list(true).grow(1.0)];
+                if selected {
+                    all.push(self.details(Some(280.0)));
+                }
+                all
+            }
+        };
+        let body = row(0.0, body).cross(Cross::Stretch).el().grow(1.0);
+        // Escape goes back a step where the details lie over the list.
+        let over = panes == 1 && selected;
         on_keys(
             column(
                 0.0,
-                vec![title_bar(self.title()), self.toolbar(), body, self.status()],
+                vec![
+                    title_bar(self.title()),
+                    self.toolbar(panes == 1),
+                    body,
+                    self.status(),
+                ],
             )
             .el(),
-            |event| match event {
+            move |event| match event {
                 Event::Key(Key::Down) => Some(Message::Move(1)),
                 Event::Key(Key::Up) => Some(Message::Move(-1)),
                 Event::Key(Key::Enter) => Some(Message::OpenSelected),
                 Event::Key(Key::Backspace) => Some(Message::Up),
+                Event::Key(Key::Escape) if over => Some(Message::Deselect),
                 Event::Key(Key::Escape) => Some(Message::EndSearch),
                 Event::Chord {
                     modifiers,
@@ -505,45 +550,61 @@ impl Files {
             .el()
     }
 
-    fn toolbar(&self) -> Element<Message> {
+    /// The ways around and the two fields: in one row, or in two where
+    /// the window is `narrow`, with a way to the places, which have no
+    /// pane of their own there.
+    fn toolbar(&self, narrow: bool) -> Element<Message> {
         let tool = |text: &str, message: Option<Message>| {
             button(text, message).kind(ButtonKind::Subtle).el()
         };
-        row(
+        let mut around = vec![
+            tool("←", (!self.back.is_empty()).then_some(Message::Back)),
+            tool("→", (!self.forward.is_empty()).then_some(Message::Forward)),
+            tool(
+                "↑",
+                (self.folder.parent().is_some() || self.search.is_some()).then_some(Message::Up),
+            ),
+            text_input(self.typed_path.clone(), "Path", Message::EditPath)
+                .on_submit(Message::GoToTyped)
+                .el()
+                .grow(1.0),
+        ];
+        let search = text_input(self.query.clone(), "Search names…", Message::EditQuery)
+            .on_submit(Message::Search)
+            .el();
+        let hidden = tool(
+            if self.hidden {
+                "Hide hidden"
+            } else {
+                "Show hidden"
+            },
+            Some(Message::ToggleHidden),
+        );
+        if !narrow {
+            around.extend([search.width(220.0), hidden]);
+            return row(SPACE_2, around).el().padding_xy(SPACE_3, SPACE_2);
+        }
+        let places = button("Places", Some(Message::Places))
+            .kind(if self.places_open {
+                ButtonKind::Regular
+            } else {
+                ButtonKind::Subtle
+            })
+            .el();
+        column(
             SPACE_2,
             vec![
-                tool("←", (!self.back.is_empty()).then_some(Message::Back)),
-                tool("→", (!self.forward.is_empty()).then_some(Message::Forward)),
-                tool(
-                    "↑",
-                    (self.folder.parent().is_some() || self.search.is_some())
-                        .then_some(Message::Up),
-                ),
-                text_input(self.typed_path.clone(), "Path", Message::EditPath)
-                    .on_submit(Message::GoToTyped)
-                    .el()
-                    .grow(1.0),
-                text_input(self.query.clone(), "Search names…", Message::EditQuery)
-                    .on_submit(Message::Search)
-                    .el()
-                    .width(220.0),
-                button(
-                    if self.hidden {
-                        "Hide hidden"
-                    } else {
-                        "Show hidden"
-                    },
-                    Some(Message::ToggleHidden),
-                )
-                .kind(ButtonKind::Subtle)
-                .el(),
+                row(SPACE_2, around).el(),
+                row(SPACE_2, vec![search.grow(1.0), places, hidden]).el(),
             ],
         )
         .el()
         .padding_xy(SPACE_3, SPACE_2)
     }
 
-    fn sidebar(&self) -> Element<Message> {
+    /// The places: a pane `width` wide beside the list, or (`None`) all
+    /// there is to see, in a narrow window.
+    fn sidebar(&self, width: Option<f64>) -> Element<Message> {
         let mut items = vec![
             text_styled("Places", TextStyle::sans(LABEL).semibold(), TEXT_MUTED)
                 .padding_xy(SPACE_2, SPACE_1),
@@ -569,15 +630,18 @@ impl Files {
         }
         // Down to the bottom, so its background does.
         items.push(spacer());
-        column(2.0, items)
-            .el()
-            .padding(SPACE_2)
-            .width(180.0)
-            .background(SURFACE)
-            .el()
+        let places = column(2.0, items).el().padding(SPACE_2);
+        match width {
+            // A pane lies on the window; alone, it is the window.
+            Some(width) => places.width(width).background(SURFACE).el(),
+            None => places,
+        }
     }
 
-    fn list(&self) -> Element<Message> {
+    /// The folder's entries, or the search's results: with columns for
+    /// size and date where there is room for them (`columns`), else with
+    /// both under each name.
+    fn list(&self, columns: bool) -> Element<Message> {
         let shown = self.shown();
         let header = row(
             SPACE_3,
@@ -626,6 +690,44 @@ impl Files {
                 entry.name.clone()
             };
             let muted = if entry.hidden() { TEXT_MUTED } else { TEXT };
+            if !columns {
+                // Size and date in one line under the name.
+                let size = (!entry.folder).then(|| listing::size_text(entry.size));
+                let facts: Vec<String> = size
+                    .into_iter()
+                    .chain(entry.modified.map(listing::time_text))
+                    .collect();
+                rows.push(
+                    pressable(
+                        row(
+                            SPACE_3,
+                            vec![
+                                icon(entry.folder, entry.mode & 0o111 != 0),
+                                column(
+                                    2.0,
+                                    vec![
+                                        text_styled(name, TextStyle::sans(BODY), muted),
+                                        text_styled(
+                                            facts.join("  ·  "),
+                                            TextStyle::sans(LABEL),
+                                            TEXT_MUTED,
+                                        ),
+                                    ],
+                                )
+                                .el()
+                                .grow(1.0),
+                            ],
+                        )
+                        .cross(Cross::Center)
+                        .el()
+                        .padding_xy(SPACE_2, SPACE_2),
+                        Some(Message::Select(index)),
+                    )
+                    .selected(self.selected == Some(index))
+                    .el(),
+                );
+                continue;
+            }
             rows.push(
                 pressable(
                     row(
@@ -660,19 +762,24 @@ impl Files {
                 .el(),
             );
         }
+        let rows = scroll(column(1.0, rows).el().padding_xy(SPACE_2, 0.0))
+            .el()
+            .grow(1.0);
+        // Without columns there is nothing to head.
         column(
             0.0,
-            vec![
-                header,
-                scroll(column(1.0, rows).el().padding_xy(SPACE_2, 0.0))
-                    .el()
-                    .grow(1.0),
-            ],
+            if columns {
+                vec![header, rows]
+            } else {
+                vec![rows]
+            },
         )
         .el()
     }
 
-    fn details(&self) -> Element<Message> {
+    /// The selected file's details: a pane `width` wide beside the list,
+    /// or (`None`) over it in a narrow window, with a way back.
+    fn details(&self, width: Option<f64>) -> Element<Message> {
         let shown = self.shown();
         let Some(entry) = self.selected.and_then(|index| shown.get(index)) else {
             return spacer();
@@ -687,10 +794,19 @@ impl Files {
             )
             .el()
         };
-        let mut parts = vec![
-            text_line(entry.name.clone(), TextStyle::sans(TITLE).semibold(), TEXT),
+        let mut parts = Vec::new();
+        if width.is_none() {
+            parts.push(
+                button("← Back", Some(Message::Deselect))
+                    .kind(ButtonKind::Subtle)
+                    .el()
+                    .align_x(0.0),
+            );
+        }
+        parts.extend([
+            text_styled(entry.name.clone(), TextStyle::sans(TITLE).semibold(), TEXT),
             fact("Kind", entry.kind().into()),
-        ];
+        ]);
         if !entry.folder {
             parts.push(fact(
                 "Size",
@@ -743,11 +859,12 @@ impl Files {
                     .el(),
             );
         }
-        scroll(column(SPACE_2, parts).el().padding(SPACE_4))
-            .el()
-            .width(280.0)
-            .background(SURFACE)
-            .el()
+        let details = scroll(column(SPACE_2, parts).el().padding(SPACE_4)).el();
+        match width {
+            // A pane lies on the window; alone, it is the window.
+            Some(width) => details.width(width).background(SURFACE).el(),
+            None => details,
+        }
     }
 
     fn status(&self) -> Element<Message> {
@@ -848,8 +965,15 @@ fn main() {
 mod tests {
     use super::*;
 
+    /// Whether a view is drawn as a card, and for what size of window,
+    /// is the process's to say, not a view's: tests that draw take turns.
+    static DRAWING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn browsing_and_drawing() {
+        let _turn = DRAWING
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let root = std::env::temp_dir().join(format!("files-ui-{}", std::process::id()));
         std::fs::create_dir_all(root.join("Documents")).unwrap();
         std::fs::write(
@@ -894,6 +1018,62 @@ mod tests {
                 .unwrap();
         }
 
+        // The same window narrower: the details beside the list without
+        // the places, then over the list, with a way back to it; and the
+        // places where the list was.
+        let mut draw = |app: &Files, name: &str, size: (u32, u32), scale: f64| {
+            let pixels = ui::render_scaled(
+                app,
+                Size::new(size.0 as f64, size.1 as f64),
+                scale,
+                &mut fonts,
+                &mut state,
+            );
+            let (width, height) = ui::wayland::pixels(size, scale);
+            assert_eq!(pixels.len(), (width * height * 4) as usize);
+            if let Ok(dir) = std::env::var("UI_PNG_DIR") {
+                let file = std::fs::File::create(format!("{dir}/files-{name}.png")).unwrap();
+                let mut encoder = png::Encoder::new(file, width, height);
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.set_depth(png::BitDepth::Eight);
+                encoder
+                    .write_header()
+                    .unwrap()
+                    .write_image_data(&pixels)
+                    .unwrap();
+            }
+            pixels
+        };
+        // The places' pane is the only thing drawn on the surface colour
+        // down the left edge: it is there, or not.
+        let surface = [0x18, 0x18, 0x1b];
+        let left_edge = |pixels: &[u8], width: u32, scale: f64| {
+            let row = (300.0 * scale) as usize * width as usize * 4;
+            let at = row + (4.0 * scale) as usize * 4;
+            pixels[at..at + 3] == surface
+        };
+        let wide = draw(&app, "wide", (920, 580), 1.0);
+        assert!(left_edge(&wide, 920, 1.0), "three panes: the places first");
+        let middling = draw(&app, "medium", (700, 580), 1.0);
+        assert!(
+            !left_edge(&middling, 700, 1.0),
+            "two panes: list and details"
+        );
+        let narrow = draw(&app, "narrow-details", (360, 688), 2.0);
+        assert!(!left_edge(&narrow, 720, 2.0), "one pane: the details");
+        app.update(Message::Deselect);
+        assert_eq!(app.selected, None);
+        draw(&app, "narrow-list", (360, 688), 2.0);
+        let middling = draw(&app, "medium-list", (700, 580), 1.0);
+        assert!(left_edge(&middling, 700, 1.0), "two panes: places and list");
+        app.update(Message::Places);
+        draw(&app, "narrow-places", (360, 688), 2.0);
+        app.update(Message::Go(root.clone()));
+        assert!(!app.places_open, "choosing a place shows its list");
+        app.update(Message::Go(root.join("Documents")));
+        app.search_for("PLAN");
+        app.update(Message::Select(0));
+
         // Small, as the assistant's chat shows it: what the search found.
         std::fs::create_dir_all(root.join("Documents/Old reports")).unwrap();
         std::fs::create_dir_all(root.join("Plans")).unwrap();
@@ -936,6 +1116,9 @@ mod tests {
 
     #[test]
     fn files_open_in_the_programs_that_say_they_do() {
+        let _turn = DRAWING
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let root = std::env::temp_dir().join(format!("files-open-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("photos.zip"), "PK").unwrap();
