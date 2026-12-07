@@ -1202,11 +1202,15 @@ impl<M: 'static> Widget<M> for Scroll<M> {
 // ---- window parts ----
 
 /// A title bar for a window that draws its own frame: the title, centred,
-/// and a close button. Pressing the bar moves the window.
+/// and buttons at its end to put the window away, to make it fill the
+/// screen or float again (where the desktop has that, see
+/// [`can_fill`](crate::can_fill)), and to close it. Pressing the bar
+/// elsewhere moves the window.
 pub struct TitleBar<M> {
     title: Element<M>,
     rect: Rect,
-    close_rect: Rect,
+    /// The buttons, from the end inwards.
+    buttons: Vec<(Request, Rect)>,
 }
 
 pub fn title_bar<M: 'static>(title: impl Into<String>) -> Element<M> {
@@ -1214,14 +1218,32 @@ pub fn title_bar<M: 'static>(title: impl Into<String>) -> Element<M> {
     if crate::embedded() {
         return Element::new(Space);
     }
+    let mut buttons = vec![(Request::Close, Rect::ZERO)];
+    if crate::can_fill() {
+        buttons.push((Request::ToggleMaximize, Rect::ZERO));
+    }
+    buttons.push((Request::Minimize, Rect::ZERO));
     Element::new(TitleBar {
         title: text_line(title, TextStyle::sans(BODY).semibold(), TEXT),
         rect: Rect::ZERO,
-        close_rect: Rect::ZERO,
+        buttons,
     })
 }
 
 const TITLE_BAR_HEIGHT: f64 = 36.0;
+
+/// Which of a title bar's buttons the pointer is on, and which is held.
+#[derive(Default)]
+struct TitleButtons {
+    hovered: Option<usize>,
+    pressed: Option<usize>,
+}
+
+impl<M> TitleBar<M> {
+    fn button_at(&self, at: Point) -> Option<usize> {
+        self.buttons.iter().position(|(_, rect)| rect.contains(at))
+    }
+}
 
 impl<M: 'static> Widget<M> for TitleBar<M> {
     fn layout(&mut self, cx: &mut Context<M>, path: &Path, max: Size) -> Size {
@@ -1238,42 +1260,59 @@ impl<M: 'static> Widget<M> for TitleBar<M> {
 
     fn place(&mut self, origin: Point) {
         self.rect = Rect::from_origin_size(origin, self.rect.size());
+        let mut end = self.rect.x1;
+        for (_, rect) in &mut self.buttons {
+            *rect = Rect::new(end - TITLE_BAR_HEIGHT, self.rect.y0, end, self.rect.y1).inset(-6.0);
+            end -= TITLE_BAR_HEIGHT - 6.0;
+        }
+        // Centred, or as near to it as the buttons leave room for.
         let title = self.title.rect().size();
-        self.title.place(Point::new(
-            self.rect.center().x - title.width / 2.0,
-            self.rect.center().y - title.height / 2.0,
-        ));
-        let button = Rect::new(
-            self.rect.x1 - TITLE_BAR_HEIGHT,
-            self.rect.y0,
-            self.rect.x1,
-            self.rect.y1,
-        );
-        self.close_rect = button.inset(-6.0);
+        let x = (self.rect.center().x - title.width / 2.0)
+            .min(end - SPACE_2 - title.width)
+            .max(self.rect.x0 + SPACE_3);
+        self.title
+            .place(Point::new(x, self.rect.center().y - title.height / 2.0));
     }
 
     fn paint(&mut self, canvas: &mut Canvas, cx: &mut Context<M>, path: &Path) {
-        let hovered = cx.state.get::<Pointer>(path).hovered;
-        if hovered {
-            canvas.fill_rounded(self.close_rect, RADIUS_SMALL, SURFACE_HOVER);
-        }
+        let hovered = cx.state.get::<TitleButtons>(path).hovered;
         self.title.paint(canvas, cx, &child_path(path, 0));
-        // The close button's cross.
-        let centre = self.close_rect.center();
-        let arm = 4.5;
-        let colour = if hovered { TEXT } else { TEXT_MUTED };
-        canvas.line(
-            centre + gfx::Vec2::new(-arm, -arm),
-            centre + gfx::Vec2::new(arm, arm),
-            1.5,
-            colour,
-        );
-        canvas.line(
-            centre + gfx::Vec2::new(-arm, arm),
-            centre + gfx::Vec2::new(arm, -arm),
-            1.5,
-            colour,
-        );
+        for (index, (request, rect)) in self.buttons.iter().enumerate() {
+            let lit = hovered == Some(index);
+            if lit {
+                canvas.fill_rounded(*rect, RADIUS_SMALL, SURFACE_HOVER);
+            }
+            let centre = rect.center();
+            let arm = 4.5;
+            let colour = if lit { TEXT } else { TEXT_MUTED };
+            match request {
+                // A cross.
+                Request::Close => {
+                    for side in [-arm, arm] {
+                        canvas.line(
+                            centre + gfx::Vec2::new(-arm, -side),
+                            centre + gfx::Vec2::new(arm, side),
+                            1.5,
+                            colour,
+                        );
+                    }
+                }
+                // A window's outline.
+                Request::ToggleMaximize => canvas.stroke_rounded(
+                    Rect::from_center_size(centre, Size::new(2.0 * arm, 2.0 * arm)),
+                    1.0,
+                    1.5,
+                    colour,
+                ),
+                // A line where the window goes: down.
+                _ => canvas.line(
+                    centre + gfx::Vec2::new(-arm, arm),
+                    centre + gfx::Vec2::new(arm, arm),
+                    1.5,
+                    colour,
+                ),
+            }
+        }
         canvas.fill_rect(
             Rect::new(self.rect.x0, self.rect.y1 - 1.0, self.rect.x1, self.rect.y1),
             BORDER,
@@ -1281,24 +1320,38 @@ impl<M: 'static> Widget<M> for TitleBar<M> {
     }
 
     fn event(&mut self, event: &Event, cx: &mut Context<M>, path: &Path) -> bool {
-        let pointer = cx.state.get::<Pointer>(path);
+        let over = match event {
+            Event::PointerMove(at) | Event::PointerDown(at) | Event::PointerUp(at) => {
+                self.button_at(*at)
+            }
+            _ => None,
+        };
+        let state = cx.state.get::<TitleButtons>(path);
         match event {
             Event::PointerMove(at) => {
-                let over_close = self.close_rect.contains(*at);
-                if over_close != pointer.hovered {
-                    pointer.hovered = over_close;
+                if over != state.hovered {
+                    state.hovered = over;
                     cx.repaint = true;
                 }
                 self.rect.contains(*at)
             }
-            Event::PointerDown(at) if self.close_rect.contains(*at) => {
-                pointer.pressed = true;
+            Event::PointerLeave => {
+                if state.hovered.take().is_some() {
+                    cx.repaint = true;
+                }
+                false
+            }
+            Event::PointerDown(_) if over.is_some() => {
+                state.pressed = over;
                 true
             }
-            Event::PointerUp(at) if pointer.pressed => {
-                pointer.pressed = false;
-                if self.close_rect.contains(*at) {
-                    cx.requests.push(Request::Close);
+            Event::PointerUp(_) if state.pressed.is_some() => {
+                // Let go on the button that was pressed: it is meant.
+                let pressed = state.pressed.take();
+                if let Some((request, _)) =
+                    pressed.filter(|_| pressed == over).map(|i| self.buttons[i])
+                {
+                    cx.requests.push(request);
                 }
                 true
             }

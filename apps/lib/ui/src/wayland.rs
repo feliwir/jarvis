@@ -119,6 +119,8 @@ struct Window<A: App> {
     preferred: (u32, u32),
     /// The most room the compositor says a window has; 0 for unknown.
     bounds: (u32, u32),
+    /// It fills the screen, as the desktop last said.
+    maximized: bool,
     /// In units.
     size: (u32, u32),
     /// Buffers for `size` at `scale`, their memory and mapping.
@@ -208,7 +210,11 @@ impl<A: App + 'static> Window<A> {
                 }
                 Request::ToggleMaximize => {
                     if let Some(toplevel) = &self.toplevel {
-                        toplevel.set_maximized();
+                        if self.maximized {
+                            toplevel.unset_maximized();
+                        } else {
+                            toplevel.set_maximized();
+                        }
                     }
                 }
             }
@@ -457,6 +463,7 @@ fn session<A: App + 'static>(
         asked: (0, 0),
         preferred: (0, 0),
         bounds: (0, 0),
+        maximized: false,
         size: (0, 0),
         buffers: Vec::new(),
         memory: None,
@@ -628,7 +635,7 @@ impl<A: App + 'static> Dispatch<wl_registry::WlRegistry, ()> for Window<A> {
                 "wl_shm" => window.shm = Some(registry.bind(name, 1, qh, ())),
                 "wl_seat" => window.seat = Some(registry.bind(name, version.min(7), qh, ())),
                 "xdg_wm_base" => {
-                    window.wm_base = Some(registry.bind(name, version.min(4), qh, ()));
+                    window.wm_base = Some(registry.bind(name, version.min(5), qh, ()));
                 }
                 "wp_fractional_scale_manager_v1" => {
                     window.scales = Some(registry.bind(name, 1, qh, ()));
@@ -709,8 +716,22 @@ impl<A: App + 'static> Dispatch<xdg_toplevel::XdgToplevel, ()> for Window<A> {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            xdg_toplevel::Event::Configure { width, height, .. } => {
+            xdg_toplevel::Event::Configure {
+                width,
+                height,
+                states,
+            } => {
                 window.asked = (width.max(0) as u32, height.max(0) as u32);
+                // Maximized is 1, as xdg-shell numbers its states.
+                window.maximized = numbers(&states).any(|state| state == 1);
+            }
+            xdg_toplevel::Event::WmCapabilities { capabilities } => {
+                // Maximize is 2. The title bar shows a button for it.
+                let can = numbers(&capabilities).any(|can| can == 2);
+                if can != crate::can_fill() {
+                    crate::set_can_fill(can);
+                    window.dirty = true;
+                }
             }
             xdg_toplevel::Event::ConfigureBounds { width, height } => {
                 window.bounds = (width.max(0) as u32, height.max(0) as u32);
@@ -719,6 +740,15 @@ impl<A: App + 'static> Dispatch<xdg_toplevel::XdgToplevel, ()> for Window<A> {
             _ => {}
         }
     }
+}
+
+/// The numbers in an array as Wayland sends one.
+fn numbers(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|four| u32::from_ne_bytes(*four))
 }
 
 impl<A: App + 'static> Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for Window<A> {

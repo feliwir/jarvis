@@ -121,12 +121,19 @@ The shell reads the size class of the **screen**.
 |---|---|---|
 | Home | The assistant, filling the screen | The assistant, a panel docked at the leading edge, 360 to 440 wide |
 | Programs | Fill the screen below the status bar | Floating windows in the rest of the screen |
-| Top | Status bar: time, state | Top bar: Jarvis, the focused window's title, time |
+| Top | Status bar: time, state | Top bar: Jarvis, the open windows by name, time |
 | Getting home | The handle | The panel is always there |
-| Switching | Swipe along the handle | Click the window; the programs menu |
-| Window controls | None; a program is closed from the switcher | Title bar with Close |
+| Switching | Swipe along the handle | Click the window, or its name in the top bar |
+| Window controls | None; a program is closed from the switcher | Title bar, trailing: Hide, Fill, Close. Edges and corners resize |
 
 - On a medium screen the assistant may open as a panel over the program.
+- A window's name in the top bar shows its state by shape as well as tone: lit for the one
+  in front, quiet for one behind, an outline for one put away. Clicking it brings the window
+  to the front; clicking the one in front puts it away.
+- A floating window is resized from a band 6 units wide just outside its edge, where the
+  pointer becomes a two-headed arrow. It gets no smaller than 360×288 and stays on the screen.
+- Fill makes a window take the screen below the bar; the same button makes it float again,
+  where and as large as it was. Where every window fills the screen, the button is left out.
 - A floating window is told how much room the screen has and takes no more; when the screen
   changes under it, it is fitted again and kept on the screen.
 - **The handle** is a bar at the bottom edge, 20 units tall, with a 4-unit pill drawn in it.
@@ -140,7 +147,7 @@ The shell reads the size class of the **screen**.
   handle, the on-screen keyboard or a cutout. Controls stay out of them; backgrounds run
   under them.
 
-**Today:** the top bar, floating windows fitted to the screen, the programs menu, cards
+**Today:** the top bar with its window names, floating windows fitted to the screen, resized, hidden and filled, the programs menu, cards
 moving to the desktop, and programs filling a screen that is not expanded or is short. **Gaps:** the docked panel, the handle and its
 gestures, the switcher, insets, the on-screen keyboard.
 

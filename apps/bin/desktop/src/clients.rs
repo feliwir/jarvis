@@ -36,7 +36,7 @@ use wayland_server::{
 };
 
 use crate::screen::Screen;
-use crate::{Desktop, Window};
+use crate::{Desktop, Edges, Window};
 
 pub struct ClientState;
 
@@ -59,7 +59,7 @@ pub fn create_globals(handle: &DisplayHandle, screen: &Screen) {
         (screen.width, screen.height),
     );
     // 4: windows are told how much room there is (`configure_bounds`).
-    handle.create_global::<Desktop, xdg_wm_base::XdgWmBase, ()>(4, ());
+    handle.create_global::<Desktop, xdg_wm_base::XdgWmBase, ()>(5, ());
     handle
         .create_global::<Desktop, wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, ()>(
             1,
@@ -255,7 +255,7 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for Desktop {
                 if let Some(buffer) = buffer {
                     let before = desktop
                         .window_mut(&surface.id())
-                        .filter(|w| w.mapped)
+                        .filter(|w| w.visible())
                         .map(|w| w.rect());
                     // The picture the window has, to change only where
                     // the client says it did.
@@ -273,17 +273,18 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for Desktop {
                         window.image = image;
                         window.shown = shown;
                     }
-                    // A window of a new size stays on the screen.
+                    // A window of a new size stays on the screen, or, its
+                    // edges dragged, where its other edges were.
                     let resized = desktop
                         .window_mut(&surface.id())
-                        .filter(|w| w.mapped)
+                        .filter(|w| w.visible())
                         .is_some_and(|w| Some(w.rect().size()) != before.map(|r| r.size()));
                     if resized {
-                        desktop.keep_on_screen(&surface.id());
+                        desktop.resized(&surface.id());
                     }
                     let after = desktop
                         .window_mut(&surface.id())
-                        .filter(|w| w.mapped)
+                        .filter(|w| w.visible())
                         .map(|w| w.rect());
                     match (before, after, damage) {
                         // Same place and size: only what the client changed.
@@ -852,6 +853,7 @@ impl Dispatch<xdg_surface::XdgSurface, wl_surface::WlSurface> for Desktop {
                     xdg.post_error(xdg_wm_base::Error::Role, "the surface is a subsurface");
                     return;
                 }
+                let born = desktop.next_serial();
                 desktop.add_window(Window {
                     surface: surface.clone(),
                     xdg: xdg.clone(),
@@ -862,6 +864,12 @@ impl Dispatch<xdg_surface::XdgSurface, wl_surface::WlSurface> for Desktop {
                     shown: Shown::default(),
                     filled: false,
                     mapped: false,
+                    hidden: false,
+                    maximized: false,
+                    wanted: None,
+                    restore: None,
+                    anchor: None,
+                    born,
                 });
                 // Any size the client likes, or the screen's on a small
                 // one; then it draws.
@@ -897,6 +905,25 @@ impl Dispatch<xdg_toplevel::XdgToplevel, wl_surface::WlSurface> for Desktop {
                 desktop.damage_bar();
             }
             xdg_toplevel::Request::Move { .. } => desktop.start_move(surface),
+            xdg_toplevel::Request::Resize { edges, .. } => {
+                // Bits, as xdg-shell numbers them: top, bottom, left, right.
+                let bits = u32::from(edges);
+                let side = |low: u32, high: u32| match (bits & low != 0, bits & high != 0) {
+                    (true, _) => -1,
+                    (_, true) => 1,
+                    _ => 0,
+                };
+                desktop.start_resize(
+                    surface,
+                    Edges {
+                        x: side(4, 8),
+                        y: side(1, 2),
+                    },
+                );
+            }
+            xdg_toplevel::Request::SetMaximized => desktop.set_maximized(&surface.id(), true),
+            xdg_toplevel::Request::UnsetMaximized => desktop.set_maximized(&surface.id(), false),
+            xdg_toplevel::Request::SetMinimized => desktop.hide(&surface.id()),
             xdg_toplevel::Request::Destroy => desktop.remove_surface(&surface.id()),
             _ => {}
         }

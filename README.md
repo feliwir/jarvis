@@ -567,7 +567,11 @@ editing itself is tested on the host.
   desktop runs, in quarters; windows draw again as fine as the screen.
   On a screen less than 840 units wide or 480 high a window fills the
   screen instead of floating ([docs/design.md](docs/design.md) has the
-  rules). The
+  rules). A floating window is resized by dragging its edge or corner
+  from just outside it; its title bar's buttons put it away, make it
+  fill the screen (and float again), and close it. The top bar names the
+  open windows: a click there brings one to the front or back from
+  where it was put away, and puts away the one in front. The
   desktop and its programs draw nothing on a GPU yet, though programs can
   use the host's through Vulkan (`JARVIS_GPU=venus`). Without one the desktop uses the
   firmware's framebuffer at the size it set. The desktop has no

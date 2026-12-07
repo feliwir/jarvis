@@ -55,6 +55,21 @@ pub fn set_embedded(on: bool) {
     EMBEDDED.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether the window can be made to fill the screen and float again: not
+/// where every window fills the screen anyway (a phone's). A title bar
+/// leaves its button for that out then.
+pub fn can_fill() -> bool {
+    CAN_FILL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static CAN_FILL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Says whether the window can be made to fill the screen: the Wayland
+/// backend does this, as the desktop tells it.
+pub fn set_can_fill(on: bool) {
+    CAN_FILL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// How wide a window is, which decides how a view arranges itself: one
 /// pane or two, a sidebar or none. Widths are in units (see [`scale`]),
 /// so a phone's screen and a narrow window on a monitor are alike.
@@ -265,7 +280,9 @@ pub enum Request {
     /// Start moving the window with the pointer (a title bar was pressed).
     Move,
     Close,
+    /// Put the window away; the desktop's top bar brings it back.
     Minimize,
+    /// Fill the screen, or float again.
     ToggleMaximize,
 }
 

@@ -72,6 +72,12 @@ const KEY_EQUAL: u32 = 13;
 const SCALE_STEP: f64 = 0.25;
 /// Room kept between a floating window and the screen's edge.
 const EDGE: f64 = 16.0;
+/// How far outside a floating window its edge can be taken hold of, and
+/// how far along an edge a corner reaches.
+const GRIP: f64 = 6.0;
+const CORNER: f64 = 16.0;
+/// The widest a window's name is in the top bar.
+const TASK_WIDTH: f64 = 180.0;
 /// How long to wait for something to happen when nothing is animating.
 const IDLE: Duration = Duration::from_millis(500);
 /// The shortest time between frames.
@@ -93,6 +99,105 @@ pub struct Window {
     pub filled: bool,
     /// Shown: it has committed a buffer.
     pub mapped: bool,
+    /// Put away: not drawn until it is picked in the top bar.
+    pub hidden: bool,
+    /// Asked to fill the screen, where windows otherwise float.
+    pub maximized: bool,
+    /// The size its edges were dragged to: what it is told to be while
+    /// it floats.
+    pub wanted: Option<Size>,
+    /// Where it floated before it filled the screen.
+    pub restore: Option<Point>,
+    /// The corner that stays where it is when the window changes size:
+    /// the one opposite the edges last dragged.
+    pub anchor: Option<(Edges, Point)>,
+    /// When it was opened, as a serial: its place in the top bar.
+    pub born: u32,
+}
+
+/// Edges of a window: left (-1) or right (1), top (-1) or bottom (1), or
+/// neither (0).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Edges {
+    pub x: i8,
+    pub y: i8,
+}
+
+impl Edges {
+    pub fn any(self) -> bool {
+        self.x != 0 || self.y != 0
+    }
+}
+
+/// A window's edges being dragged.
+struct Resize {
+    surface: ObjectId,
+    edges: Edges,
+    /// Where the pointer and the window were when it began.
+    from: Point,
+    rect: Rect,
+    /// The size last asked of the window.
+    sent: Size,
+}
+
+/// The edges of a window at `rect` that `at`, a point outside it, takes
+/// hold of.
+fn grip(rect: Rect, at: Point) -> Option<Edges> {
+    if rect.contains(at) || !rect.inflate(GRIP, GRIP).contains(at) {
+        return None;
+    }
+    let side = |at: f64, low: f64, high: f64| {
+        if at < low + CORNER {
+            -1
+        } else if at >= high - CORNER {
+            1
+        } else {
+            0
+        }
+    };
+    // Beside the window: that side, and near a corner the other too.
+    Some(if at.x < rect.x0 || at.x >= rect.x1 {
+        Edges {
+            x: if at.x < rect.x0 { -1 } else { 1 },
+            y: side(at.y, rect.y0, rect.y1),
+        }
+    } else {
+        Edges {
+            x: side(at.x, rect.x0, rect.x1),
+            y: if at.y < rect.y0 { -1 } else { 1 },
+        }
+    })
+}
+
+/// The size of a window that was at `rect` when its `edges` were taken
+/// and the pointer has since moved by `by`: no smaller than a window may
+/// be, and its dragged edges still on a screen of `units`, below the bar.
+fn dragged(rect: Rect, edges: Edges, by: gfx::Vec2, units: Size) -> Size {
+    let least = ui::SMALLEST_WINDOW;
+    let one = |size: f64, edge: i8, by: f64, least: f64, before: f64, after: f64| {
+        let most = if edge < 0 { before } else { after };
+        (size + edge as f64 * by)
+            .round()
+            .clamp(least, most.max(least))
+    };
+    Size::new(
+        one(
+            rect.width(),
+            edges.x,
+            by.x,
+            least.width,
+            rect.x1,
+            units.width - rect.x0,
+        ),
+        one(
+            rect.height(),
+            edges.y,
+            by.y,
+            least.height,
+            rect.y1 - BAR,
+            units.height - rect.y0,
+        ),
+    )
 }
 
 impl Window {
@@ -105,6 +210,11 @@ impl Window {
 
     pub fn rect(&self) -> Rect {
         Rect::from_origin_size(self.position, self.size().unwrap_or(Size::ZERO))
+    }
+
+    /// On the screen: it has a picture and is not put away.
+    pub fn visible(&self) -> bool {
+        self.mapped && !self.hidden
     }
 }
 
@@ -147,6 +257,14 @@ pub struct Desktop {
     keyboard_focus: Option<wl_surface::WlSurface>,
     /// A window being dragged: its surface, and the pointer's offset in it.
     drag: Option<(ObjectId, Point)>,
+    /// A window whose edges are being dragged.
+    resize: Option<Resize>,
+    /// The pointer's picture: an arrow, or the edges it is at.
+    cursor: Edges,
+    /// The windows' names in the top bar, as last drawn, and the one the
+    /// pointer is on.
+    tasks: Vec<(ObjectId, Rect)>,
+    task_hover: Option<usize>,
     pub serial: u32,
     /// What must be drawn again: the box around everything that changed.
     damage: Option<Rect>,
@@ -220,23 +338,37 @@ impl Desktop {
     }
 
     /// Tells `surface`'s window what size to be: the screen below the
-    /// bar where windows fill it, its own choice (as far as there is
-    /// room) where they float. A window that floats for the first time,
-    /// or again, is given a place; one that floated stays where it is.
+    /// bar where windows fill it or it was asked to, else the size its
+    /// edges were dragged to or its own choice (as far as there is room).
+    /// A window that floats for the first time is given a place; one that
+    /// floats again goes back where it was; one that floated stays.
     pub fn configure(&mut self, surface: &ObjectId) {
         let fills = self.fills();
         let units = self.units();
-        let placed = self
-            .windows
-            .iter()
-            .any(|w| &w.surface.id() == surface && w.mapped && !w.filled);
-        let place = (!fills && !placed).then(|| self.next_place());
-        let serial = self.next_serial();
-        let Some(window) = self.windows.iter_mut().find(|w| &w.surface.id() == surface) else {
+        let Some(index) = self.windows.iter().position(|w| &w.surface.id() == surface) else {
             return;
         };
-        if fills {
+        let window = &self.windows[index];
+        let full = fills || window.maximized;
+        let placed = window.mapped && !window.filled;
+        let place = (!full && !placed && window.restore.is_none()).then(|| self.next_place());
+        let resizing = self.resize.as_ref().is_some_and(|r| &r.surface == surface);
+        let serial = self.next_serial();
+        let window = &mut self.windows[index];
+        // What can be asked for, as xdg-shell numbers it: to be put away
+        // (4) and, where windows float, to fill the screen (2).
+        if window.toplevel.version() >= 5 {
+            let can: &[u32] = if fills { &[4] } else { &[2, 4] };
+            window
+                .toplevel
+                .wm_capabilities(can.iter().flat_map(|c| c.to_ne_bytes()).collect());
+        }
+        if full {
+            if placed {
+                window.restore = Some(window.position);
+            }
             window.filled = true;
+            window.anchor = None;
             window.position = Point::new(0.0, BAR);
             // Maximized, as xdg-shell numbers its states.
             let states = 1u32.to_ne_bytes().to_vec();
@@ -247,8 +379,8 @@ impl Desktop {
             );
         } else {
             window.filled = false;
-            if let Some(place) = place {
-                window.position = place;
+            if let Some(at) = window.restore.take().or(place) {
+                window.position = at;
             }
             // Its own choice, within what the screen has room for.
             if window.toplevel.version() >= 4 {
@@ -257,9 +389,221 @@ impl Desktop {
                     (units.height - BAR - 2.0 * EDGE).floor() as i32,
                 );
             }
-            window.toplevel.configure(0, 0, Vec::new());
+            let (width, height) = window.wanted.map_or((0, 0), |size| {
+                (
+                    size.width.min(units.width).floor() as i32,
+                    size.height.min(units.height - BAR).floor() as i32,
+                )
+            });
+            // Resizing, as xdg-shell numbers its states.
+            let states = if resizing {
+                3u32.to_ne_bytes().to_vec()
+            } else {
+                Vec::new()
+            };
+            window.toplevel.configure(width, height, states);
         }
         window.xdg.configure(serial);
+    }
+
+    /// `surface`'s window has a new size. One whose edges were dragged
+    /// keeps the opposite corner where it was; any other is moved, as
+    /// little as need be, to be on the screen.
+    pub fn resized(&mut self, surface: &ObjectId) {
+        let anchored = self
+            .windows
+            .iter()
+            .find(|w| &w.surface.id() == surface && !w.filled)
+            .and_then(|w| Some((w.anchor?, w.position, w.size()?)));
+        let Some(((edges, corner), at, size)) = anchored else {
+            self.keep_on_screen(surface);
+            return;
+        };
+        let at = self.snap(Point::new(
+            if edges.x < 0 {
+                corner.x - size.width
+            } else {
+                at.x
+            },
+            if edges.y < 0 {
+                (corner.y - size.height).max(BAR)
+            } else {
+                at.y
+            },
+        ));
+        if let Some(window) = self.window_mut(surface) {
+            window.position = at;
+        }
+    }
+
+    /// Starts dragging `edges` of `surface`'s window, which comes to the
+    /// front. Not one that fills the screen.
+    pub fn start_resize(&mut self, surface: &wl_surface::WlSurface, edges: Edges) {
+        let id = surface.id();
+        let Some(rect) = self
+            .windows
+            .iter()
+            .find(|w| w.surface == *surface && w.visible() && !w.filled)
+            .map(|w| w.rect())
+        else {
+            return;
+        };
+        if !edges.any() {
+            return;
+        }
+        self.raise(&id);
+        self.focus(surface);
+        if let Some(window) = self.window_mut(&id) {
+            window.anchor = Some((edges, Point::new(rect.x1, rect.y1)));
+        }
+        self.drag = None;
+        self.resize = Some(Resize {
+            surface: id,
+            edges,
+            from: self.pointer,
+            rect,
+            sent: rect.size(),
+        });
+    }
+
+    /// Brings `surface`'s window to the front.
+    fn raise(&mut self, surface: &ObjectId) {
+        if let Some(index) = self.windows.iter().position(|w| &w.surface.id() == surface) {
+            let window = self.windows.remove(index);
+            self.windows.push(window);
+        }
+    }
+
+    /// Makes `surface`'s window fill the screen below the bar, or float
+    /// again where and as large as it was.
+    pub fn set_maximized(&mut self, surface: &ObjectId, on: bool) {
+        let Some(window) = self.window_mut(surface) else {
+            return;
+        };
+        if window.maximized == on {
+            return;
+        }
+        window.maximized = on;
+        self.drag = None;
+        self.resize = None;
+        self.damage_window(surface);
+        self.configure(surface);
+        self.damage_window(surface);
+        self.pointer_moved(self.pointer);
+    }
+
+    /// Puts `surface`'s window away: it is no longer drawn, and the next
+    /// window down takes the keyboard. Its name stays in the top bar.
+    pub fn hide(&mut self, surface: &ObjectId) {
+        self.damage_window(surface);
+        self.damage_tree_of(surface);
+        self.damage_bar();
+        let Some(window) = self.window_mut(surface) else {
+            return;
+        };
+        window.hidden = true;
+        if self.drag.as_ref().is_some_and(|(s, _)| s == surface) {
+            self.drag = None;
+        }
+        if self.resize.as_ref().is_some_and(|r| &r.surface == surface) {
+            self.resize = None;
+        }
+        if self
+            .keyboard_focus
+            .as_ref()
+            .is_some_and(|s| &s.id() == surface)
+        {
+            self.unfocus();
+            self.focus_top();
+        }
+        self.pointer_moved(self.pointer);
+    }
+
+    /// Brings `surface`'s window back, in front, with the keyboard.
+    pub fn show(&mut self, surface: &ObjectId) {
+        let Some(window) = self.window_mut(surface) else {
+            return;
+        };
+        window.hidden = false;
+        let surface = window.surface.clone();
+        self.raise(&surface.id());
+        self.focus(&surface);
+        self.damage_window(&surface.id());
+        self.damage_bar();
+        self.pointer_moved(self.pointer);
+    }
+
+    /// A window's name in the top bar was clicked: one put away comes
+    /// back, the one in front is put away, any other comes to the front.
+    fn pick(&mut self, surface: &ObjectId) {
+        let Some(window) = self.windows.iter().find(|w| &w.surface.id() == surface) else {
+            return;
+        };
+        let surface = window.surface.clone();
+        if window.hidden {
+            self.show(&surface.id());
+        } else if self.keyboard_focus.as_ref() == Some(&surface) {
+            self.hide(&surface.id());
+        } else {
+            self.raise(&surface.id());
+            self.focus(&surface);
+            self.damage_window(&surface.id());
+            self.pointer_moved(self.pointer);
+        }
+    }
+
+    /// Takes the keyboard from the window that has it.
+    fn unfocus(&mut self) {
+        let Some(old) = self.keyboard_focus.take() else {
+            return;
+        };
+        let serial = self.next_serial();
+        self.damage_window(&old.id());
+        self.damage_bar();
+        for keyboard in self.keyboards.iter().filter(|k| same_client(*k, &old)) {
+            keyboard.leave(serial, &old);
+        }
+    }
+
+    /// Gives the keyboard to the window in front, if one is shown.
+    fn focus_top(&mut self) {
+        let top = self
+            .windows
+            .iter()
+            .rev()
+            .find(|w| !w.hidden)
+            .map(|w| w.surface.clone());
+        if let Some(top) = top {
+            self.focus(&top);
+        }
+    }
+
+    /// The floating window whose edges `at` takes hold of: the nearest
+    /// one in front there, unless a window covers the place.
+    fn grip_at(&self, at: Point) -> Option<(wl_surface::WlSurface, Edges)> {
+        if at.y < BAR {
+            return None;
+        }
+        for window in self.windows.iter().rev().filter(|w| w.visible()) {
+            let rect = window.rect();
+            if window.filled || rect.contains(at) {
+                return None;
+            }
+            if let Some(edges) = grip(rect, at) {
+                return Some((window.surface.clone(), edges));
+            }
+        }
+        None
+    }
+
+    /// Shows the pointer as an arrow, or as the `edges` it would drag.
+    fn set_cursor(&mut self, edges: Edges) {
+        if edges == self.cursor {
+            return;
+        }
+        self.cursor = edges;
+        let (cursor, width, height, hotspot) = cursor_picture(self.screen.scale, edges);
+        self.screen.set_cursor(cursor, width, height, hotspot);
     }
 
     /// Moves `surface`'s floating window, as little as need be, so that
@@ -308,10 +652,14 @@ impl Desktop {
         }
         // The pointer stays where it is on the glass.
         self.pointer = Point::new(self.pointer.x * old / scale, self.pointer.y * old / scale);
-        let (cursor, width, height, hotspot) = cursor_picture(scale);
+        let (cursor, width, height, hotspot) = cursor_picture(scale, self.cursor);
         self.screen.set_cursor(cursor, width, height, hotspot);
         self.background = None;
         self.drag = None;
+        self.resize = None;
+        for window in &mut self.windows {
+            window.anchor = None;
+        }
         let units = self.units();
         self.menu.screen_width = units.width;
         let fills = self.fills();
@@ -365,7 +713,7 @@ impl Desktop {
         let area = self
             .windows
             .iter()
-            .find(|w| &w.surface.id() == surface && w.mapped)
+            .find(|w| &w.surface.id() == surface && w.visible())
             .map(|w| w.rect().inflate(SHADOW_ROOM, SHADOW_ROOM));
         if let Some(area) = area {
             self.damage(area);
@@ -391,6 +739,7 @@ impl Desktop {
     /// buffer.
     pub fn add_window(&mut self, window: Window) {
         self.windows.push(window);
+        self.damage_bar();
     }
 
     pub fn window_mut(&mut self, surface: &ObjectId) -> Option<&mut Window> {
@@ -421,12 +770,13 @@ impl Desktop {
         {
             self.keyboard_focus = None;
             // The next window down takes the keyboard.
-            if let Some(top) = self.windows.last().map(|w| w.surface.clone()) {
-                self.focus(&top);
-            }
+            self.focus_top();
         }
         if self.drag.as_ref().is_some_and(|(s, _)| s == surface) {
             self.drag = None;
+        }
+        if self.resize.as_ref().is_some_and(|r| &r.surface == surface) {
+            self.resize = None;
         }
     }
 
@@ -438,7 +788,7 @@ impl Desktop {
             .enumerate()
             .rev()
             .find_map(|(index, w)| {
-                let size = w.size().filter(|_| w.mapped)?;
+                let size = w.size().filter(|_| w.visible())?;
                 subsurfaces::surface_at(&self.subsurfaces, &w.surface, size, w.position, at)
                     .map(|surface| (index, surface))
             })
@@ -565,9 +915,27 @@ impl Desktop {
             self.damage_window(&surface);
             return;
         }
+        if let Some(resize) = &mut self.resize {
+            let by = self.pointer - resize.from;
+            let size = dragged(resize.rect, resize.edges, by, Size::new(width, height));
+            if size != resize.sent {
+                resize.sent = size;
+                let surface = resize.surface.clone();
+                if let Some(window) = self.window_mut(&surface) {
+                    window.wanted = Some(size);
+                }
+                self.configure(&surface);
+            }
+            return;
+        }
         let on_button = self.button.contains(self.pointer);
-        if on_button != self.button_hover {
+        let on_task = self
+            .tasks
+            .iter()
+            .position(|(_, r)| r.contains(self.pointer));
+        if on_button != self.button_hover || on_task != self.task_hover {
             self.button_hover = on_button;
+            self.task_hover = on_task;
             self.damage_bar();
         }
         let pointer = self.pointer;
@@ -577,10 +945,17 @@ impl Desktop {
                 self.damage(self.menu.area(height));
             }
         }
-        // Nothing under the menu or the bar's button has the pointer.
+        // At a floating window's edge the pointer shows which way it goes.
+        let edges = self
+            .grip_at(pointer)
+            .filter(|_| !self.on_menu(pointer))
+            .map(|(_, edges)| edges);
+        self.set_cursor(edges.unwrap_or_default());
+        // Nothing under the menu or the bar's button has the pointer, nor
+        // has a window under another's edge.
         let under = self
             .window_at(self.pointer)
-            .filter(|_| !self.on_menu(pointer) && !on_button)
+            .filter(|_| !self.on_menu(pointer) && !on_button && edges.is_none())
             .map(|(_, surface)| surface);
         let time = self.now();
         if under != self.pointer_focus {
@@ -632,6 +1007,12 @@ impl Desktop {
         if !pressed && self.drag.take().is_some() {
             return;
         }
+        if !pressed && let Some(resize) = self.resize.take() {
+            // No longer resizing, at the size it came to.
+            self.configure(&resize.surface);
+            self.pointer_moved(self.pointer);
+            return;
+        }
         if pressed {
             self.logo_alone = false;
         }
@@ -646,6 +1027,20 @@ impl Desktop {
         if pressed && self.button.contains(self.pointer) {
             self.swallow_release = true;
             self.open_menu();
+            return;
+        }
+        let task = self
+            .tasks
+            .iter()
+            .find(|(_, rect)| rect.contains(self.pointer))
+            .map(|(surface, _)| surface.clone());
+        if pressed && let Some(surface) = task {
+            self.swallow_release = true;
+            self.pick(&surface);
+            return;
+        }
+        if pressed && let Some((surface, edges)) = self.grip_at(self.pointer) {
+            self.start_resize(&surface, edges);
             return;
         }
         if pressed && let Some((index, _)) = self.window_at(self.pointer) {
@@ -772,6 +1167,9 @@ impl Desktop {
             return;
         }
         let local = self.local(surface);
+        if let Some(window) = self.window_mut(&surface.id()) {
+            window.anchor = None;
+        }
         self.drag = Some((surface.id(), local));
     }
 
@@ -822,7 +1220,7 @@ impl Desktop {
         canvas.begin_region(region);
         canvas.image_in(&background, Rect::from_origin_size(Point::ORIGIN, units));
         let focused = self.keyboard_focus.clone();
-        for window in self.windows.iter().filter(|w| w.mapped) {
+        for window in self.windows.iter().filter(|w| w.visible()) {
             let Some(image) = &window.image else { continue };
             let rect = window.rect();
             let lifted = focused.as_ref() == Some(&window.surface);
@@ -847,18 +1245,33 @@ impl Desktop {
                 canvas.stroke_rounded(rect, 0.0, 1.0, if lifted { ZINC[7] } else { BORDER });
             }
         }
-        self.button = draw_bar(
+        // The windows by name, in the order they were opened.
+        let mut open: Vec<&Window> = self.windows.iter().collect();
+        open.sort_by_key(|w| w.born);
+        let tasks: Vec<Task> = open
+            .iter()
+            .enumerate()
+            .map(|(index, w)| Task {
+                title: &w.title,
+                state: if w.hidden {
+                    TaskState::Hidden
+                } else if focused.as_ref() == Some(&w.surface) {
+                    TaskState::Front
+                } else {
+                    TaskState::Shown
+                },
+                hover: self.task_hover == Some(index),
+            })
+            .collect();
+        let (button, places) = draw_bar(
             canvas,
             &mut self.fonts,
             units.width,
-            focused.and_then(|s| {
-                self.windows
-                    .iter()
-                    .find(|w| w.surface == s)
-                    .map(|w| w.title.clone())
-            }),
+            &tasks,
             self.menu.open || self.button_hover,
         );
+        self.button = button;
+        self.tasks = open.iter().map(|w| w.surface.id()).zip(places).collect();
         if self.menu.open {
             self.menu.draw(canvas, &mut self.fonts, units.height);
         }
@@ -883,16 +1296,32 @@ fn same_client(object: &impl Resource, surface: &wl_surface::WlSurface) -> bool 
     object.client().map(|c| c.id()) == surface.client().map(|c| c.id())
 }
 
-/// The top bar: the Jarvis button (which opens the menu; lit when
-/// `lit`) on the left, the focused window's title in the middle, the time
-/// on the right. Returns where the button is.
+/// A window as the top bar shows it.
+struct Task<'a> {
+    title: &'a str,
+    state: TaskState,
+    hover: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TaskState {
+    /// It has the keyboard.
+    Front,
+    Shown,
+    /// Put away.
+    Hidden,
+}
+
+/// The top bar: the Jarvis button (which opens the menu; lit when `lit`)
+/// on the left, the open windows by name after it, the time on the right.
+/// Returns where the button is, and where each window's name is.
 fn draw_bar(
     canvas: &mut Canvas,
     fonts: &mut Fonts,
     width: f64,
-    title: Option<String>,
+    tasks: &[Task],
     lit: bool,
-) -> Rect {
+) -> (Rect, Vec<Rect>) {
     canvas.fill_rect(Rect::new(0.0, 0.0, width, BAR), Color::BLACK);
     canvas.fill_rect(Rect::new(0.0, BAR - 1.0, width, BAR), BORDER);
     let name = fonts.layout("Jarvis", &TextStyle::sans(BODY).semibold(), None);
@@ -911,26 +1340,75 @@ fn draw_bar(
         ),
         TEXT,
     );
-    if let Some(title) = title {
-        let laid = fonts.layout(&title, &TextStyle::sans(BODY), None);
-        let size = laid.size();
+    let clock = fonts.layout(&clock_text(), &TextStyle::sans(BODY).semibold(), None);
+    let size = clock.size();
+    let clock_at = Point::new(width - size.width - SPACE_4, BAR / 2.0 - size.height / 2.0);
+    canvas.text(&clock, clock_at, TEXT);
+    // The windows share the room between the button and the time.
+    let mut places = Vec::with_capacity(tasks.len());
+    let room = clock_at.x - SPACE_3 - (pill.x1 + SPACE_2);
+    let each = ((room + SPACE_1) / tasks.len().max(1) as f64 - SPACE_1).min(TASK_WIDTH);
+    let mut x = pill.x1 + SPACE_2;
+    for task in tasks {
+        let style = TextStyle::sans(BODY);
+        let title = if task.title.is_empty() {
+            "Window"
+        } else {
+            task.title
+        };
+        let laid = fit(fonts, title, &style, (each - 2.0 * SPACE_3).max(0.0));
+        let rect = Rect::new(
+            x,
+            pill.y0,
+            x + (laid.size().width + 2.0 * SPACE_3).min(each).max(0.0),
+            pill.y1,
+        );
+        // In front: lit. Shown: a quiet pill. Put away: only an outline.
+        match (task.state, task.hover) {
+            (TaskState::Front, _) | (_, true) => canvas.fill_rounded(rect, RADIUS_PILL, ZINC[7]),
+            (TaskState::Shown, false) => canvas.fill_rounded(rect, RADIUS_PILL, SURFACE),
+            (TaskState::Hidden, false) => {
+                canvas.stroke_rounded(rect.inset(-0.5), RADIUS_PILL, 1.0, ZINC[7]);
+            }
+        }
+        canvas.push_clip(rect);
         canvas.text(
             &laid,
             Point::new(
-                width / 2.0 - size.width / 2.0,
-                BAR / 2.0 - size.height / 2.0,
+                rect.x0 + SPACE_3,
+                rect.center().y - laid.size().height / 2.0,
             ),
-            TEXT_MUTED,
+            if task.state == TaskState::Front {
+                TEXT
+            } else {
+                TEXT_MUTED
+            },
         );
+        canvas.pop_clip();
+        places.push(rect);
+        x = rect.x1 + SPACE_1;
     }
-    let clock = fonts.layout(&clock_text(), &TextStyle::sans(BODY).semibold(), None);
-    let size = clock.size();
-    canvas.text(
-        &clock,
-        Point::new(width - size.width - SPACE_4, BAR / 2.0 - size.height / 2.0),
-        TEXT,
-    );
-    pill
+    (pill, places)
+}
+
+/// `text` laid out in one line no wider than `width`: all of it, or as
+/// much of its start as fits before an ellipsis.
+fn fit(fonts: &mut Fonts, text: &str, style: &TextStyle, width: f64) -> gfx::Text {
+    let laid = fonts.layout(text, style, None);
+    if laid.size().width <= width {
+        return laid;
+    }
+    let letters: Vec<char> = text.chars().collect();
+    // About as many as fit, then fewer until they do.
+    let mut keep = (letters.len() as f64 * width / laid.size().width) as usize;
+    loop {
+        let cut: String = letters[..keep].iter().collect();
+        let laid = fonts.layout(&format!("{}…", cut.trim_end()), style, None);
+        if laid.size().width <= width || keep == 0 {
+            return laid;
+        }
+        keep -= 1;
+    }
 }
 
 /// The time of day, UTC, as HH:MM.
@@ -962,10 +1440,11 @@ fn draw_background(width: u16, height: u16, scale: f64) -> Image {
 }
 
 /// The pointer's picture for a screen at `scale`: the arrow, 24 units
-/// square with its tip at (4, 2) so its shadow fits. No larger than 64
-/// pixels, the most the screen's driver shows. Returns the pixels
-/// (premultiplied BGRA), size and tip.
-fn cursor_picture(scale: f64) -> (Vec<u8>, usize, usize, (i32, i32)) {
+/// square with its tip at (4, 2) so its shadow fits; or, at a window's
+/// `edges`, an arrow with two heads along the way they move, its middle
+/// the pointer's place. No larger than 64 pixels, the most the screen's
+/// driver shows. Returns the pixels (premultiplied BGRA), size and tip.
+fn cursor_picture(scale: f64, edges: Edges) -> (Vec<u8>, usize, usize, (i32, i32)) {
     const UNITS: f64 = 24.0;
     const MOST: f64 = 64.0;
     let scale = scale.min(MOST / UNITS);
@@ -973,11 +1452,49 @@ fn cursor_picture(scale: f64) -> (Vec<u8>, usize, usize, (i32, i32)) {
     let mut canvas = Canvas::new(size, size);
     canvas.set_scale(scale);
     canvas.begin(size, size);
-    draw_pointer(&mut canvas, Point::new(4.0, 2.0));
+    let tip = if edges.any() {
+        let middle = Point::new(UNITS / 2.0, UNITS / 2.0);
+        draw_resize_pointer(&mut canvas, middle, edges);
+        middle
+    } else {
+        draw_pointer(&mut canvas, Point::new(4.0, 2.0));
+        Point::new(4.0, 2.0)
+    };
     let mut pixels = vec![0; size as usize * size as usize * 4];
     canvas.finish_bgra(&mut pixels, size as usize * 4);
-    let tip = ((4.0 * scale).round() as i32, (2.0 * scale).round() as i32);
+    let tip = (
+        (tip.x * scale).round() as i32,
+        (tip.y * scale).round() as i32,
+    );
     (pixels, size as usize, size as usize, tip)
+}
+
+/// An arrow with a head at each end, its middle at `at`, along the way
+/// `edges` move: across, up and down, or along a diagonal.
+fn draw_resize_pointer(canvas: &mut Canvas, at: Point, edges: Edges) {
+    // One corner and its opposite move along the same line.
+    let way = match (edges.x, edges.y) {
+        (_, 0) => gfx::Vec2::new(1.0, 0.0),
+        (0, _) => gfx::Vec2::new(0.0, 1.0),
+        (x, y) if x == y => gfx::Vec2::new(1.0, 1.0),
+        _ => gfx::Vec2::new(1.0, -1.0),
+    };
+    let way = way / way.hypot();
+    let across = gfx::Vec2::new(-way.y, way.x);
+    let (reach, head) = (9.0, 4.0);
+    let mut lines = vec![(at - way * reach, at + way * reach)];
+    for end in [-1.0, 1.0] {
+        let point = at + way * (reach * end);
+        for side in [-1.0, 1.0] {
+            lines.push((point, point - way * (head * end) + across * (head * side)));
+        }
+    }
+    // Black, with white inside it: seen on any background.
+    for (width, colour) in [(4.5, Color::BLACK), (1.5, Color::WHITE)] {
+        for (from, to) in &lines {
+            canvas.line(*from, *to, width, colour);
+        }
+    }
 }
 
 /// An arrow, its tip at `at`.
@@ -1102,6 +1619,10 @@ fn main() {
         pointer_focus: None,
         keyboard_focus: None,
         drag: None,
+        resize: None,
+        cursor: Edges::default(),
+        tasks: Vec::new(),
+        task_hover: None,
         serial: 0,
         damage: None,
         started: Instant::now(),
@@ -1119,7 +1640,7 @@ fn main() {
         to_open: Vec::new(),
     };
     desktop.menu.screen_width = desktop.units().width;
-    let (cursor, cursor_width, cursor_height, hotspot) = cursor_picture(scale);
+    let (cursor, cursor_width, cursor_height, hotspot) = cursor_picture(scale, Edges::default());
     desktop
         .screen
         .set_cursor(cursor, cursor_width, cursor_height, hotspot);
@@ -1323,5 +1844,68 @@ fn main() {
             eprintln!("desktop: wrote {path}");
             std::process::exit(0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_is_taken_by_its_edges_from_outside() {
+        let rect = Rect::new(100.0, 100.0, 500.0, 400.0);
+        let at = |x: f64, y: f64| grip(rect, Point::new(x, y));
+        // Inside it is the window's own; too far out is nothing's.
+        assert_eq!(at(300.0, 200.0), None);
+        assert_eq!(at(300.0, 90.0), None);
+        // An edge, and both edges near a corner.
+        assert_eq!(at(97.0, 250.0), Some(Edges { x: -1, y: 0 }));
+        assert_eq!(at(300.0, 403.0), Some(Edges { x: 0, y: 1 }));
+        assert_eq!(at(502.0, 395.0), Some(Edges { x: 1, y: 1 }));
+        assert_eq!(at(105.0, 97.0), Some(Edges { x: -1, y: -1 }));
+        assert_eq!(at(503.0, 97.0), Some(Edges { x: 1, y: -1 }));
+    }
+
+    #[test]
+    fn dragged_edges_stay_within_the_screen_and_the_smallest_window() {
+        let units = Size::new(1280.0, 800.0);
+        let rect = Rect::new(280.0, 176.0, 1000.0, 656.0);
+        let by = |x: f64, y: f64| gfx::Vec2::new(x, y);
+        // The right edge alone changes only the width.
+        let right = Edges { x: 1, y: 0 };
+        assert_eq!(
+            dragged(rect, right, by(-100.0, 50.0), units),
+            Size::new(620.0, 480.0)
+        );
+        // The left edge grows the window as the pointer goes left.
+        let corner = Edges { x: -1, y: -1 };
+        assert_eq!(
+            dragged(rect, corner, by(-80.0, -44.0), units),
+            Size::new(800.0, 524.0)
+        );
+        // Not past the screen's edge or under the bar.
+        assert_eq!(
+            dragged(rect, corner, by(-900.0, -900.0), units),
+            Size::new(1000.0, 656.0 - BAR)
+        );
+        assert_eq!(
+            dragged(rect, Edges { x: 1, y: 1 }, by(900.0, 900.0), units),
+            Size::new(1000.0, 624.0)
+        );
+        // Nor smaller than a window may be.
+        assert_eq!(
+            dragged(rect, corner, by(900.0, 900.0), units),
+            ui::SMALLEST_WINDOW
+        );
+    }
+
+    #[test]
+    fn a_long_name_is_cut_to_fit() {
+        let mut fonts = Fonts::new();
+        let style = TextStyle::sans(BODY);
+        let whole = fit(&mut fonts, "Calculator", &style, 200.0);
+        let cut = fit(&mut fonts, "A very long name for a window", &style, 80.0);
+        assert!(whole.size().width > 40.0);
+        assert!(cut.size().width <= 80.0 && cut.size().width > 40.0);
     }
 }
