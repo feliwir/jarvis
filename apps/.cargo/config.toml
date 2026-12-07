@@ -6,3 +6,9 @@ linker = "../tools/jarvis-ld.sh"
 # A fixed-address executable, linked statically: the kernel's loader takes
 # no relocations.
 rustflags = ["-C", "relocation-model=static", "-C", "target-feature=+crt-static"]
+
+# C compiled into Rust programs for Jarvis (SQLite, by the cc crate):
+# against relibc's headers by Jarvis's compiler, not the host's glibc.
+[env]
+CC_x86_64_unknown_redox = { value = "../tools/jarvis-cc.sh", relative = true }
+AR_x86_64_unknown_redox = "ar"

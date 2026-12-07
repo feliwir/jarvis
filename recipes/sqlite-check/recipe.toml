@@ -1,0 +1,16 @@
+# sqlite-check: several processes writing one SQLite database at once
+# (file locks, busy waiting, transactions, FTS5), as the photo library
+# and contacts do. Run by hand: `sqlite-check FOLDER`.
+[package]
+version = "0.0.1"
+description = "A test program for SQLite on Jarvis"
+
+[source]
+# Jarvis's own: built from this repository.
+path = "apps/bin/sqlite-check"
+
+[build]
+template = "cargo"
+
+[build.cargo]
+package = "sqlite-check"

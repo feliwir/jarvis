@@ -1,0 +1,9 @@
+[package]
+name = "sqlite-check"
+description = "Checks that SQLite works on Jarvis: several processes writing one database at once, and full-text search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rusqlite = { version = "0.43", features = ["bundled"] }
