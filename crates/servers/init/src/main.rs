@@ -486,7 +486,24 @@ fn run_boot_checks(table: &BootTable, checks: &mut Checks) {
         );
         match started {
             Ok(pid) => {
-                let _ = manager.wait(&mut buffer, pid as i64, 0);
+                // It runs until the machine stops: say how it ended, which
+                // its own output may not (an abort, a signal).
+                let ended = manager.wait(&mut buffer, pid as i64, 0);
+                match ended {
+                    Ok(status) if status.how == jarvis_proto::process::SIGNALED => {
+                        let _ =
+                            println!(checks.console, "desktop: ended by signal {}", status.value);
+                    }
+                    Ok(status) => {
+                        let _ = println!(
+                            checks.console,
+                            "desktop: ended with exit code {}", status.value as i64
+                        );
+                    }
+                    Err(error) => {
+                        let _ = println!(checks.console, "desktop: ended ({error:?})");
+                    }
+                }
             }
             Err(error) => {
                 let _ = println!(checks.console, "desktop: cannot start: {error:?}");
