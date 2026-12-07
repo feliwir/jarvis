@@ -400,8 +400,13 @@ impl Display {
 /// One frame's drawing, rendered into pixels.
 pub struct Canvas {
     backend: Backend,
-    /// Where the frame's drawing goes (see [`Self::begin_region`]).
+    /// Where the frame's drawing goes: from units to the frame's pixels
+    /// (see [`Self::set_scale`] and [`Self::begin_region`]).
     transform: Affine,
+    /// Pixels per unit.
+    scale: f64,
+    /// The frame's top left corner in the larger picture, in pixels.
+    origin: Vec2,
 }
 
 enum Backend {
@@ -431,6 +436,8 @@ impl Canvas {
             return Self {
                 backend: Backend::Gpu(Box::new(gpu::Canvas::new(gpu, width, height))),
                 transform: Affine::IDENTITY,
+                scale: 1.0,
+                origin: Vec2::ZERO,
             };
         }
         let settings = vello_cpu::RenderSettings {
@@ -444,6 +451,37 @@ impl Canvas {
                 pixmap: Pixmap::new(width, height),
             })),
             transform: Affine::IDENTITY,
+            scale: 1.0,
+            origin: Vec2::ZERO,
+        }
+    }
+
+    /// Pixels per unit (see [`Self::set_scale`]).
+    pub fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    /// Draws `scale` pixels for each unit from now on, in this frame and
+    /// the ones after it: what is drawn is given in units, and the
+    /// canvas's size and a region ([`Self::begin_region`]) in pixels. So
+    /// a view drawn at scale 2 into a canvas twice as wide and high looks
+    /// the same, twice as fine.
+    pub fn set_scale(&mut self, scale: f64) {
+        self.scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        self.place();
+    }
+
+    /// Works out where drawing goes, from the scale and the frame's
+    /// origin.
+    #[allow(irrefutable_let_patterns)] // Without the `gpu` feature.
+    fn place(&mut self) {
+        self.transform = Affine::translate(-self.origin) * Affine::scale(self.scale);
+        if let Backend::Cpu(cpu) = &mut self.backend {
+            cpu.context.set_transform(self.transform);
         }
     }
 
@@ -472,10 +510,10 @@ impl Canvas {
         }
     }
 
-    /// Starts a new frame, at a new size if it changed. Everything is
-    /// transparent until drawn.
+    /// Starts a new frame, at a new size (in pixels) if it changed.
+    /// Everything is transparent until drawn.
     pub fn begin(&mut self, width: u16, height: u16) {
-        self.transform = Affine::IDENTITY;
+        self.origin = Vec2::ZERO;
         match &mut self.backend {
             Backend::Cpu(cpu) => {
                 if width != cpu.context.width() || height != cpu.context.height() {
@@ -492,6 +530,7 @@ impl Canvas {
                 canvas.height = height;
             }
         }
+        self.place();
     }
 
     /// Drops the frame's drawing, once it is rendered: the canvas no
@@ -504,19 +543,16 @@ impl Canvas {
         }
     }
 
-    /// Starts a frame of only `region` of a larger picture: drawing uses
-    /// the larger picture's coordinates, and only what falls inside the
-    /// region is rendered. The rendered pixels belong at `region`'s
-    /// origin (see [`Self::finish_bgra`]).
-    #[allow(irrefutable_let_patterns)] // Without the `gpu` feature.
+    /// Starts a frame of only `region` (in pixels) of a larger picture:
+    /// drawing uses the larger picture's coordinates, and only what falls
+    /// inside the region is rendered. The rendered pixels belong at
+    /// `region`'s origin (see [`Self::finish_bgra`]).
     pub fn begin_region(&mut self, region: Rect) {
         let width = region.width().ceil().max(1.0) as u16;
         let height = region.height().ceil().max(1.0) as u16;
         self.begin(width, height);
-        self.transform = Affine::translate(-region.origin().to_vec2());
-        if let Backend::Cpu(cpu) = &mut self.backend {
-            cpu.context.set_transform(self.transform);
-        }
+        self.origin = region.origin().to_vec2();
+        self.place();
     }
 
     #[allow(irrefutable_let_patterns)] // Without the `gpu` feature.
@@ -625,18 +661,37 @@ impl Canvas {
         }
     }
 
-    /// Draws `image` with its top left corner at `origin`, pixel for pixel.
+    /// Draws `image` with its top left corner at `origin`, a unit for
+    /// each of its pixels.
     pub fn image(&mut self, image: &Image, origin: Point) {
-        let rect = Rect::from_origin_size(origin, image.size());
+        self.image_in(image, Rect::from_origin_size(origin, image.size()));
+    }
+
+    /// Draws `image` filling `rect`. A picture made for the canvas's
+    /// scale (its pixels the rectangle's units times the scale) is drawn
+    /// pixel for pixel; any other is stretched to fit.
+    pub fn image_in(&mut self, image: &Image, rect: Rect) {
+        let size = image.size();
+        if rect.is_zero_area() || size.is_zero_area() {
+            return;
+        }
+        let (across, down) = (rect.width() / size.width, rect.height() / size.height);
         // The paint is placed in the drawing's own coordinates; the frame's
-        // transform (see `begin_region`) moves it with the shape.
-        let placed = Affine::translate(origin.to_vec2());
+        // transform (see `place`) moves it with the shape.
+        let placed =
+            Affine::translate(rect.origin().to_vec2()) * Affine::scale_non_uniform(across, down);
+        // Pixel for pixel: taken as they are. Stretched: smoothed.
+        let exact = |by: f64| (by * self.scale - 1.0).abs() < 1e-3;
+        let smooth = !(exact(across) && exact(down));
         match (&mut self.backend, &image.pixels) {
             (Backend::Cpu(cpu), Pixels::Cpu(pixmap)) => {
                 let brush = vello_cpu::peniko::ImageBrush {
                     image: vello_cpu::ImageSource::Pixmap(pixmap.clone()),
-                    sampler: vello_cpu::peniko::ImageSampler::new()
-                        .with_quality(vello_cpu::peniko::ImageQuality::Low),
+                    sampler: vello_cpu::peniko::ImageSampler::new().with_quality(if smooth {
+                        vello_cpu::peniko::ImageQuality::Medium
+                    } else {
+                        vello_cpu::peniko::ImageQuality::Low
+                    }),
                 };
                 cpu.context.set_paint(brush);
                 cpu.context.set_paint_transform(placed);
@@ -647,8 +702,11 @@ impl Canvas {
             (Backend::Gpu(canvas), Pixels::Gpu(picture)) => {
                 let brush = vello::peniko::ImageBrush {
                     image: picture.data.clone(),
-                    sampler: vello::peniko::ImageSampler::new()
-                        .with_quality(vello::peniko::ImageQuality::Low),
+                    sampler: vello::peniko::ImageSampler::new().with_quality(if smooth {
+                        vello::peniko::ImageQuality::Medium
+                    } else {
+                        vello::peniko::ImageQuality::Low
+                    }),
                 };
                 canvas.scene.fill(
                     vello::peniko::Fill::NonZero,

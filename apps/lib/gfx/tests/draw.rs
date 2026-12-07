@@ -190,3 +190,85 @@ fn a_picture_updates_in_part() {
     picture.update_bgra(16, &buffer, Rect::new(-5.0, 3.0, 9.0, 40.0));
     picture.update_bgra(16, &buffer[..8], Rect::new(0.0, 0.0, 4.0, 4.0));
 }
+
+/// A drawing in units covers `scale` pixels for each unit, whole and by
+/// region, and text grows with it.
+#[test]
+fn a_scale_draws_units_as_pixels() {
+    for scale in [1.0, 1.5, 2.0] {
+        let (width, height) = ((40.0 * scale) as u16, (40.0 * scale) as u16);
+        let draw = |canvas: &mut Canvas, fonts: &mut Fonts| {
+            canvas.fill_rect(Rect::new(0.0, 0.0, 40.0, 40.0), BACKGROUND);
+            canvas.fill_rect(Rect::new(10.0, 4.0, 30.0, 16.0), ACCENT);
+            let text = fonts.layout("Jarvis", &TextStyle::sans(LABEL), None);
+            canvas.text(&text, Point::new(0.0, 20.0), TEXT);
+        };
+        let mut fonts = Fonts::new();
+        let mut canvas = Canvas::new(width, height);
+        canvas.set_scale(scale);
+        canvas.begin(width, height);
+        draw(&mut canvas, &mut fonts);
+        let whole = canvas.finish_rgba();
+        let at = |pixels: &[u8], row: usize, x: f64, y: f64| {
+            let i = ((y * scale) as usize * row + (x * scale) as usize) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2]]
+        };
+        let accent = [0x3b, 0x82, 0xf6];
+        let row = width as usize;
+        // Inside the rectangle near each corner, outside it just beyond.
+        assert_eq!(at(&whole, row, 11.0, 5.0), accent, "scale {scale}");
+        assert_eq!(at(&whole, row, 29.0, 15.0), accent, "scale {scale}");
+        assert_ne!(at(&whole, row, 8.0, 5.0), accent, "scale {scale}");
+        assert_ne!(at(&whole, row, 32.0, 15.0), accent, "scale {scale}");
+        // The text is there, at its scaled size: light pixels in its box.
+        let lit = |pixels: &[u8]| pixels.chunks_exact(4).filter(|p| p[0] > 200).count();
+        assert!(lit(&whole) as f64 > 20.0 * scale * scale, "scale {scale}");
+
+        // A region, given in pixels, renders the same pixels.
+        let region = Rect::new(8.0, 2.0, (36.0 * scale).floor(), (38.0 * scale).floor());
+        canvas.begin_region(region);
+        draw(&mut canvas, &mut fonts);
+        let part = canvas.finish_rgba();
+        let (part_width, part_height) = (region.width() as usize, region.height() as usize);
+        for y in 0..part_height {
+            for x in 0..part_width {
+                let w = ((y + 2) * row + x + 8) * 4;
+                let p = (y * part_width + x) * 4;
+                assert_eq!(whole[w..w + 4], part[p..p + 4], "scale {scale} at {x},{y}");
+            }
+        }
+    }
+}
+
+/// A picture made for the canvas's scale is drawn pixel for pixel in a
+/// rectangle given in units.
+#[test]
+fn a_picture_fills_its_rectangle() {
+    // 4x4 pixels: the left half red, the right half blue (BGRA).
+    let mut bgra = Vec::new();
+    for _ in 0..4 {
+        bgra.extend_from_slice(&[
+            0, 0, 255, 255, 0, 0, 255, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+        ]);
+    }
+    let picture = gfx::Image::from_bgra(4, 4, 16, &bgra, true);
+    let mut canvas = Canvas::new(8, 8);
+    canvas.set_scale(2.0);
+    canvas.begin(8, 8);
+    // Two units square at (1, 1): pixels 2..6.
+    canvas.image_in(&picture, Rect::new(1.0, 1.0, 3.0, 3.0));
+    let out = canvas.finish_rgba();
+    let at = |x: usize, y: usize| {
+        [
+            out[(y * 8 + x) * 4],
+            out[(y * 8 + x) * 4 + 2],
+            out[(y * 8 + x) * 4 + 3],
+        ]
+    };
+    assert_eq!(at(2, 2), [255, 0, 255]);
+    assert_eq!(at(3, 5), [255, 0, 255]);
+    assert_eq!(at(4, 2), [0, 255, 255]);
+    assert_eq!(at(5, 5), [0, 255, 255]);
+    assert_eq!(at(1, 2), [0, 0, 0]);
+    assert_eq!(at(6, 5), [0, 0, 0]);
+}
