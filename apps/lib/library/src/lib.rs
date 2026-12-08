@@ -120,6 +120,12 @@ pub const MIGRATIONS: &[&str] = &[
         value TEXT NOT NULL
     );
     ",
+    // 2: a contact's picture is the face the user chose for it; until
+    // they choose, the clearest of theirs is shown (`Library::portrait`).
+    // The first face confirmed was taken before anyone could choose.
+    "
+    UPDATE contacts SET photo_face = NULL;
+    ",
 ];
 
 /// An open library.

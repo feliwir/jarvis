@@ -15,6 +15,7 @@
 //! Nothing is ever confirmed without the user.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use rusqlite::{OptionalExtension, params};
 
@@ -134,6 +135,24 @@ pub fn similarity(a: &[f32], b: &[f32]) -> f32 {
 const COLUMNS: &str = "id, photo, x, y, width, height, landmarks, embedding, score, contact, state,
      suggestion_score, cluster";
 
+/// [`COLUMNS`] of the table called `f`.
+fn f_columns() -> String {
+    COLUMNS
+        .split(", ")
+        .map(|c| format!("f.{}", c.trim()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A face shown as a person's picture, and the photo it is in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Portrait {
+    pub face: Face,
+    pub path: PathBuf,
+    /// The user chose it (rather than it being picked for them).
+    pub chosen: bool,
+}
+
 fn row_face(row: &rusqlite::Row<'_>) -> Result<Face> {
     let landmarks = from_blob(&row.get::<_, Vec<u8>>(6)?);
     let mut points = [(0.0, 0.0); 5];
@@ -202,11 +221,7 @@ impl Library {
             "SELECT {} FROM faces f JOIN photos p ON p.id = f.photo
              WHERE f.contact = ?1 AND f.state = ?2
              ORDER BY coalesce(p.taken, datetime(p.mtime, 'unixepoch')) DESC, f.id",
-            COLUMNS
-                .split(", ")
-                .map(|c| format!("f.{}", c.trim()))
-                .collect::<Vec<_>>()
-                .join(", ")
+            f_columns()
         ))?;
         statement
             .query_map(params![contact, state.as_str()], row_face)?
@@ -381,11 +396,6 @@ impl Library {
             "DELETE FROM face_rejections WHERE face = ?1 AND contact = ?2",
             [face, contact],
         )?;
-        // A first face: the contact's picture.
-        tx.execute(
-            "UPDATE contacts SET photo_face = ?1 WHERE id = ?2 AND photo_face IS NULL",
-            [face, contact],
-        )?;
         tx.commit()?;
         self.reassign()
     }
@@ -489,15 +499,88 @@ impl Library {
                 named.to_review.push(face.id);
             }
         }
-        if let Some(&first) = named.confirmed.first() {
-            tx.execute(
-                "UPDATE contacts SET photo_face = ?1 WHERE id = ?2 AND photo_face IS NULL",
-                [first, contact],
-            )?;
-        }
         tx.commit()?;
         self.reassign()?;
         Ok(named)
+    }
+
+    /// The face to show as contact `contact`'s picture: the one the user
+    /// chose while it is still confirmed as theirs, else their clearest
+    /// (the detector surest of, then the largest). None before a face is
+    /// confirmed as theirs.
+    pub fn portrait(&self, contact: i64) -> Result<Option<Portrait>> {
+        let read = |row: &rusqlite::Row<'_>| {
+            Ok((row_face(row)?, PathBuf::from(row.get::<_, String>(13)?)))
+        };
+        let chosen = self
+            .db
+            .query_row(
+                &format!(
+                    "SELECT {}, p.path FROM faces f JOIN photos p ON p.id = f.photo
+                     WHERE f.id = (SELECT photo_face FROM contacts WHERE id = ?1)
+                       AND f.contact = ?1 AND f.state = 'confirmed'",
+                    f_columns()
+                ),
+                [contact],
+                read,
+            )
+            .optional()?;
+        if let Some((face, path)) = chosen {
+            return Ok(Some(Portrait {
+                face,
+                path,
+                chosen: true,
+            }));
+        }
+        let clearest = self
+            .db
+            .query_row(
+                &format!(
+                    "SELECT {}, p.path FROM faces f JOIN photos p ON p.id = f.photo
+                     WHERE f.contact = ?1 AND f.state = 'confirmed'
+                     ORDER BY f.score >= 0.8 DESC, f.width * f.height DESC, f.id
+                     LIMIT 1",
+                    f_columns()
+                ),
+                [contact],
+                read,
+            )
+            .optional()?;
+        Ok(clearest.map(|(face, path)| Portrait {
+            face,
+            path,
+            chosen: false,
+        }))
+    }
+
+    /// Contact `contact`'s confirmed faces, to choose their picture from:
+    /// the newest photos first, the one chosen marked.
+    pub fn portraits(&self, contact: i64) -> Result<Vec<Portrait>> {
+        let chosen: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT photo_face FROM contacts WHERE id = ?1",
+                [contact],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let mut statement = self.db.prepare(&format!(
+            "SELECT {}, p.path FROM faces f JOIN photos p ON p.id = f.photo
+             WHERE f.contact = ?1 AND f.state = 'confirmed'
+             ORDER BY coalesce(p.taken, datetime(p.mtime, 'unixepoch')) DESC, f.id",
+            f_columns()
+        ))?;
+        statement
+            .query_map([contact], |row| {
+                let face = row_face(row)?;
+                Ok(Portrait {
+                    chosen: Some(face.id) == chosen,
+                    path: PathBuf::from(row.get::<_, String>(13)?),
+                    face,
+                })
+            })?
+            .collect()
     }
 
     /// How many faces are confirmed and suggested as contact `contact`'s.
@@ -608,7 +691,11 @@ mod tests {
         let id = library.add_contact(&NewContact::named("Anna")).unwrap();
         let named = library.name_cluster(clusters[0].id, id).unwrap();
         assert_eq!(named.confirmed.len() + named.to_review.len(), 4);
-        assert!(library.contact(id).unwrap().unwrap().photo_face.is_some());
+        // Her picture: the clearest of them, until one is chosen.
+        let portrait = library.portrait(id).unwrap().unwrap();
+        assert!(!portrait.chosen);
+        assert!(named.confirmed.contains(&portrait.face.id));
+        assert_eq!(library.contact(id).unwrap().unwrap().photo_face, None);
         // A new photo of her is suggested as hers, not confirmed.
         let p = photo(&mut library, 20);
         let new = library.set_faces(p, &[face(0, 30)], "test").unwrap()[0];
@@ -637,6 +724,40 @@ mod tests {
         library.forget_all_faces().unwrap();
         assert!(library.faces_in(p).unwrap().is_empty());
         assert!(library.photo(p).unwrap().unwrap().faces_by.is_none());
+    }
+
+    #[test]
+    fn a_persons_picture_is_their_clearest_face_until_one_is_chosen() {
+        let mut library = Library::in_memory().unwrap();
+        let id = library.add_contact(&NewContact::named("Anna")).unwrap();
+        assert_eq!(library.portrait(id).unwrap(), None);
+        // A small face, a large one, and a large one the detector doubts.
+        let sizes = [(10.0, 0.9), (40.0, 0.9), (80.0, 0.5)];
+        let mut faces = Vec::new();
+        for (n, (side, score)) in sizes.into_iter().enumerate() {
+            let p = photo(&mut library, n as u8);
+            let mut new = face(0, n);
+            (new.width, new.height, new.score) = (side, side, score);
+            let found = library.set_faces(p, &[new], "test").unwrap()[0];
+            library.confirm_face(found, id).unwrap();
+            faces.push(found);
+        }
+        let portrait = library.portrait(id).unwrap().unwrap();
+        assert_eq!((portrait.face.id, portrait.chosen), (faces[1], false));
+        assert_eq!(portrait.path, PathBuf::from("/p/1.jpg"));
+        // Chosen: that one, marked among the rest (the newest first).
+        library.set_contact_face(id, Some(faces[0])).unwrap();
+        let portrait = library.portrait(id).unwrap().unwrap();
+        assert_eq!((portrait.face.id, portrait.chosen), (faces[0], true));
+        let all = library.portraits(id).unwrap();
+        let ids: Vec<i64> = all.iter().map(|p| p.face.id).collect();
+        assert_eq!(ids, [faces[2], faces[1], faces[0]]);
+        assert_eq!(all.iter().filter(|p| p.chosen).count(), 1);
+        assert!(all[2].chosen);
+        // Not hers after all: the clearest again.
+        library.reject_face(faces[0], id).unwrap();
+        let portrait = library.portrait(id).unwrap().unwrap();
+        assert_eq!((portrait.face.id, portrait.chosen), (faces[1], false));
     }
 
     #[test]
