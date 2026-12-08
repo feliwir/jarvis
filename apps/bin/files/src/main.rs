@@ -320,7 +320,8 @@ impl Files {
     /// `entry`'s icon, or its thumbnail once made, in a square `room`
     /// wide.
     fn entry_icon(&self, entry: &Entry, room: f64) -> Element<Message> {
-        let plain = icon(entry.folder, entry.mode & 0o111 != 0)
+        let size = (room * ICON_IN_ROOM).max(ICON);
+        let plain = sized_icon(entry.folder, entry.mode & 0o111 != 0, size)
             .center()
             .width(room)
             .height(room);
@@ -1925,9 +1926,15 @@ impl<M: 'static> Widget<M> for BinIcon {
 
 /// A folder (amber) or a file (an outline; green if it is a program).
 fn icon<M: 'static>(folder: bool, program: bool) -> Element<M> {
+    sized_icon(folder, program, ICON)
+}
+
+/// A folder's or a file's symbol, `size` units square.
+fn sized_icon<M: 'static>(folder: bool, program: bool, size: f64) -> Element<M> {
     Element::new(Icon {
         folder,
         program,
+        size,
         rect: Rect::ZERO,
     })
 }
@@ -1935,15 +1942,22 @@ fn icon<M: 'static>(folder: bool, program: bool) -> Element<M> {
 struct Icon {
     folder: bool,
     program: bool,
+    size: f64,
     rect: Rect,
 }
 
+/// A symbol's size beside a name; it is drawn for this size, and larger
+/// alike.
 const ICON: f64 = 18.0;
+
+/// How much of a row's room for a thumbnail a symbol takes, where there
+/// is no thumbnail: less than a picture, which fills it.
+const ICON_IN_ROOM: f64 = 0.6;
 
 impl<M: 'static> Widget<M> for Icon {
     fn layout(&mut self, _cx: &mut Context<M>, _path: &ui::Path, _max: Size) -> Size {
-        self.rect = Rect::new(0.0, 0.0, ICON, ICON);
-        Size::new(ICON, ICON)
+        self.rect = Rect::new(0.0, 0.0, self.size, self.size);
+        Size::new(self.size, self.size)
     }
 
     fn place(&mut self, origin: Point) {
@@ -1952,25 +1966,30 @@ impl<M: 'static> Widget<M> for Icon {
 
     fn paint(&mut self, canvas: &mut Canvas, _cx: &mut Context<M>, _path: &ui::Path) {
         let r = self.rect;
+        // Drawn for ICON units, and larger by `k`.
+        let k = self.size / ICON;
         if self.folder {
             // A tab on top, the body below.
             canvas.fill_rounded(
-                Rect::new(r.x0 + 1.0, r.y0 + 3.0, r.x0 + 9.0, r.y0 + 7.0),
-                1.5,
+                Rect::new(r.x0 + k, r.y0 + 3.0 * k, r.x0 + 9.0 * k, r.y0 + 7.0 * k),
+                1.5 * k,
                 AMBER[5],
             );
             canvas.fill_rounded(
-                Rect::new(r.x0 + 1.0, r.y0 + 5.0, r.x1 - 1.0, r.y1 - 2.0),
-                2.0,
+                Rect::new(r.x0 + k, r.y0 + 5.0 * k, r.x1 - k, r.y1 - 2.0 * k),
+                2.0 * k,
                 AMBER[4],
             );
         } else {
-            let page = Rect::new(r.x0 + 3.0, r.y0 + 1.0, r.x1 - 3.0, r.y1 - 1.0);
+            let page = Rect::new(r.x0 + 3.0 * k, r.y0 + k, r.x1 - 3.0 * k, r.y1 - k);
             let color = if self.program { GREEN[4] } else { TEXT_MUTED };
-            canvas.stroke_rounded(page, 2.0, 1.5, color);
+            canvas.stroke_rounded(page, 2.0 * k, 1.5 * k, color);
             for line in 0..3 {
-                let y = page.y0 + 5.0 + line as f64 * 3.5;
-                canvas.fill_rect(Rect::new(page.x0 + 3.0, y, page.x1 - 3.0, y + 1.0), color);
+                let y = page.y0 + (5.0 + line as f64 * 3.5) * k;
+                canvas.fill_rect(
+                    Rect::new(page.x0 + 3.0 * k, y, page.x1 - 3.0 * k, y + k),
+                    color,
+                );
             }
         }
     }
@@ -2350,6 +2369,22 @@ mod tests {
         let pixels = render(&app, size, &mut fonts, &mut state);
         if let Ok(dir) = std::env::var("UI_PNG_DIR") {
             let file = std::fs::File::create(format!("{dir}/files-thumbnails.png")).unwrap();
+            let mut encoder = png::Encoder::new(file, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&pixels)
+                .unwrap();
+        }
+        // Larger, the symbols of files without a thumbnail grow too.
+        app.settings.set(thumbnails::NAME, "96").unwrap();
+        let _ = render(&app, size, &mut fonts, &mut state);
+        app.thumbs.settle(std::time::Duration::from_secs(10));
+        let pixels = render(&app, size, &mut fonts, &mut state);
+        if let Ok(dir) = std::env::var("UI_PNG_DIR") {
+            let file = std::fs::File::create(format!("{dir}/files-thumbnails-large.png")).unwrap();
             let mut encoder = png::Encoder::new(file, width, height);
             encoder.set_color(png::ColorType::Rgba);
             encoder.set_depth(png::BitDepth::Eight);
