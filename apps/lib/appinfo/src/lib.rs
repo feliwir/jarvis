@@ -76,6 +76,9 @@
 //! same values, inside the answer (see `ui::host`). The action takes
 //! every parameter the tool does.
 //!
+//! A program can also make *thumbnails* of files, the small pictures a
+//! file browser shows: see [`thumbnailers`].
+//!
 //! No list is kept anywhere: a program is found because its description
 //! is installed. [`installed`] reads them all, [`pick`] finds the one
 //! someone means, [`openers`] those that open a file, and
@@ -87,6 +90,9 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 pub mod kinds;
+pub mod thumbnailers;
+
+pub use thumbnailers::{Thumbnailer, thumbnailers};
 
 /// Where descriptions are, when `APPS_PATH` does not say.
 pub const APPS_PATH: &str = "/share/apps";
@@ -117,6 +123,9 @@ pub struct App {
     /// Ways to run it for an answer, by name.
     #[serde(default)]
     pub tools: BTreeMap<String, Action>,
+    /// How it makes thumbnails of files, if it does.
+    #[serde(default)]
+    pub thumbnailer: Option<Thumbnailer>,
 }
 
 /// A way to open a program showing something, or to run it for an answer
@@ -273,18 +282,7 @@ impl Action {
     /// better) best, a kind it is a kind of next, its family after, and
     /// `*` least.
     fn fits(&self, name: &str, kind: &'static kinds::Kind) -> Option<u32> {
-        let name = name.to_lowercase();
-        let by_type = self.types.iter().filter_map(|t| kinds::fits(t, kind));
-        let by_ending = self.files.iter().filter_map(|ending| {
-            if ending == "*" {
-                return Some(0);
-            }
-            (name.len() > ending.len() + 1
-                && name.ends_with(ending.as_str())
-                && name.as_bytes()[name.len() - ending.len() - 1] == b'.')
-                .then_some(300 + ending.len() as u32)
-        });
-        by_type.chain(by_ending).max()
+        thumbnailers::fits(&self.types, &self.files, name, kind)
     }
 
     /// The program's arguments for `values`, which must give every
@@ -383,6 +381,11 @@ impl App {
                     ));
                 }
             }
+        }
+        if let Some(thumbnailer) = &app.thumbnailer {
+            thumbnailer
+                .check()
+                .map_err(|why| format!("thumbnailer: {why}"))?;
         }
         app.id = id.to_string();
         Ok(app)
