@@ -379,11 +379,8 @@ pub(crate) fn make(key: &Key) -> Result<RgbaImage, String> {
     let cut = picture.crop_imm(x, y, side, side);
     let small = if side > key.side * 2 {
         // Quick to a little larger, then smooth to the size.
-        cut.thumbnail_exact(key.side * 2, key.side * 2).resize_exact(
-            key.side,
-            key.side,
-            image::imageops::FilterType::Triangle,
-        )
+        cut.thumbnail_exact(key.side * 2, key.side * 2)
+            .resize_exact(key.side, key.side, image::imageops::FilterType::Triangle)
     } else {
         cut.resize_exact(key.side, key.side, image::imageops::FilterType::Triangle)
     };

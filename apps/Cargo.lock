@@ -804,6 +804,7 @@ version = "0.0.1"
 dependencies = [
  "clap",
  "clap_mangen",
+ "gallery",
  "gfx",
  "library",
  "png 0.17.16",

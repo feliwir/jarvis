@@ -6,22 +6,37 @@
 //! exported. Other programs (the image viewer naming faces, the
 //! assistant) change the same database: the list is read again when it
 //! changed.
+//!
+//! A person's picture is their face from a photo: the one the user chose
+//! from their faces, else the clearest. Their card shows the newest
+//! photos they are in, each opening the image viewer.
 
 mod cli;
 mod report;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
+use gallery::{Gallery, Thumbnails, gallery, thumbnail};
 use gfx::TextStyle;
 use gfx::palette::*;
 use library::Library;
 use library::contacts::{Contact, Field, Kind, NewContact};
+use library::faces::Portrait;
+use library::photos::{Photo, Query};
 use ui::*;
 
 /// How often to look whether another program changed the contacts.
 const LOOK_AGAIN: Duration = Duration::from_secs(2);
+/// How many of a person's photos their card shows.
+const PHOTOS: usize = 24;
+/// The photos' tiles, in the window and inside another program's.
+const PHOTO_TILE: f64 = 104.0;
+const PHOTO_TILE_EMBEDDED: f64 = 84.0;
+/// The faces' tiles, to choose a picture from.
+const FACE_TILE: f64 = 76.0;
 
 #[derive(Clone, Debug)]
 enum Message {
@@ -50,6 +65,12 @@ enum Message {
     /// The photos the person is in, in the image viewer; also those they
     /// are only suggested in.
     ShowPhotos(bool),
+    /// The card's `n`th photo, in the image viewer (with their others).
+    OpenPhoto(usize),
+    /// Choose the person's picture from their faces.
+    ChoosePicture,
+    /// This face is their picture; None: the clearest, chosen for them.
+    Picture(Option<i64>),
 }
 
 /// A contact being written: new (no id) or changed.
@@ -72,6 +93,14 @@ struct Contacts {
     /// The database's change counter when last read, and when.
     seen: i64,
     looked: Instant,
+    /// Each person's picture, if a face is theirs.
+    portraits: HashMap<i64, Portrait>,
+    /// The selected person's newest photos, and how many they are in.
+    photos: Vec<Photo>,
+    photo_total: usize,
+    /// Their faces, while their picture is chosen.
+    choosing: Option<Vec<Portrait>>,
+    thumbs: Thumbnails,
 }
 
 /// "AB" for "Anna Berg".
@@ -90,7 +119,7 @@ fn initials(name: &str) -> String {
 }
 
 /// A round badge with the person's initials, its colour by their name.
-fn avatar<M: 'static>(name: &str, size: f64) -> Element<M> {
+fn initials_badge<M: 'static>(name: &str, size: f64) -> Element<M> {
     let colors = [BLUE[6], GREEN[6], AMBER[6], VIOLET[6], RED[6]];
     let hash = name
         .bytes()
@@ -122,9 +151,53 @@ impl Contacts {
             notice: None,
             seen: 0,
             looked: Instant::now(),
+            portraits: HashMap::new(),
+            photos: Vec::new(),
+            photo_total: 0,
+            choosing: None,
+            thumbs: Thumbnails::new(),
         };
         contacts.reload();
         contacts
+    }
+
+    /// The person's picture: their face, else their initials.
+    fn avatar<M: 'static>(&self, contact: &Contact, size: f64) -> Element<M> {
+        match self.portraits.get(&contact.id) {
+            Some(portrait) => {
+                let face = &portrait.face;
+                let key = gallery::Key::face(
+                    &portrait.path,
+                    [face.x, face.y, face.width, face.height],
+                    size,
+                );
+                thumbnail(&self.thumbs, &key, size)
+            }
+            None => initials_badge(&contact.name, size),
+        }
+    }
+
+    /// Reads the selected person's photos (and their faces, while their
+    /// picture is chosen) again.
+    fn load_photos(&mut self) {
+        self.photos.clear();
+        self.photo_total = 0;
+        let (Some(id), Ok(library)) = (self.selected, &self.library) else {
+            self.choosing = None;
+            return;
+        };
+        let query = Query {
+            person: Some(id),
+            limit: PHOTOS,
+            ..Query::default()
+        };
+        if let Ok(found) = library.find_photos(&query) {
+            self.photos = found.photos;
+            self.photo_total = found.total;
+        }
+        if self.choosing.is_some() {
+            self.choosing = library.portraits(id).ok().filter(|all| !all.is_empty());
+        }
     }
 
     fn reload(&mut self) {
@@ -133,6 +206,11 @@ impl Contacts {
             Ok(all) => self.all = all,
             Err(e) => self.notice = Some(format!("Cannot read the contacts: {e}")),
         }
+        self.portraits = self
+            .all
+            .iter()
+            .filter_map(|c| Some((c.id, library.portrait(c.id).ok()??)))
+            .collect();
         self.seen = library.data_version().unwrap_or(0);
         if self
             .selected
@@ -140,6 +218,7 @@ impl Contacts {
         {
             self.selected = None;
         }
+        self.load_photos();
     }
 
     /// The contacts the search shows.
@@ -254,7 +333,7 @@ impl Contacts {
                     row(
                         SPACE_3,
                         vec![
-                            avatar(&contact.name, 32.0),
+                            self.avatar(contact, 32.0),
                             column(
                                 0.0,
                                 vec![
@@ -327,25 +406,34 @@ impl Contacts {
             )
             .el()
         };
+        // Pressing their picture chooses another, once a face is theirs.
+        let has_faces = self.portraits.contains_key(&contact.id);
+        let picture = if has_faces {
+            pressable(self.avatar(contact, 64.0), Some(Message::ChoosePicture))
+                .radius(32.0)
+                .el()
+        } else {
+            self.avatar(contact, 64.0)
+        };
+        let mut header = vec![
+            text_line(
+                contact.name.clone(),
+                TextStyle::sans(HEADLINE).semibold(),
+                TEXT,
+            ),
+            text_line(contact.nickname.clone(), TextStyle::sans(BODY), TEXT_MUTED),
+        ];
+        if has_faces && self.choosing.is_none() {
+            header.push(
+                button("Change picture…", Some(Message::ChoosePicture))
+                    .kind(ButtonKind::Subtle)
+                    .el(),
+            );
+        }
         let mut parts = vec![
             row(
                 SPACE_4,
-                vec![
-                    avatar(&contact.name, 64.0),
-                    column(
-                        SPACE_1,
-                        vec![
-                            text_line(
-                                contact.name.clone(),
-                                TextStyle::sans(HEADLINE).semibold(),
-                                TEXT,
-                            ),
-                            text_line(contact.nickname.clone(), TextStyle::sans(BODY), TEXT_MUTED),
-                        ],
-                    )
-                    .el()
-                    .grow(1.0),
-                ],
+                vec![picture, column(SPACE_1, header).el().grow(1.0)],
             )
             .el(),
         ];
@@ -363,6 +451,9 @@ impl Contacts {
         if !contact.note.is_empty() {
             parts.push(fact("Note", contact.note.clone()));
         }
+        if let Some(faces) = &self.choosing {
+            parts.push(self.chooser(faces));
+        }
         if let Ok(library) = &self.library
             && let Ok((confirmed, suggested)) = library.face_counts(contact.id)
             && confirmed + suggested > 0
@@ -372,6 +463,35 @@ impl Contacts {
                 s => format!("In {confirmed} photos, maybe {s} more"),
             };
             parts.push(fact("Photos", text));
+            if !self.photos.is_empty() {
+                let tile = if ui::embedded() {
+                    PHOTO_TILE_EMBEDDED
+                } else {
+                    PHOTO_TILE
+                };
+                let inner = Gallery::<Message>::inner(tile);
+                let keys = self
+                    .photos
+                    .iter()
+                    .map(|photo| gallery::Key::picture(&photo.path, inner))
+                    .collect();
+                parts.push(
+                    gallery(&self.thumbs, keys, tile)
+                        .on_press(Message::OpenPhoto)
+                        .el(),
+                );
+                if self.photo_total > self.photos.len() {
+                    parts.push(text_line(
+                        format!(
+                            "The newest {} of {}; all of them in the image viewer.",
+                            self.photos.len(),
+                            self.photo_total
+                        ),
+                        TextStyle::sans(LABEL),
+                        TEXT_MUTED,
+                    ));
+                }
+            }
             let mut buttons = Vec::new();
             if confirmed > 0 {
                 buttons.push(
@@ -414,6 +534,58 @@ impl Contacts {
         };
         parts.push(row(SPACE_2, actions).el());
         scroll(column(SPACE_4, parts).el().padding(SPACE_6)).el()
+    }
+
+    /// The person's faces, to choose their picture from.
+    fn chooser(&self, faces: &[Portrait]) -> Element<Message> {
+        let inner = Gallery::<Message>::inner(FACE_TILE);
+        let keys = faces
+            .iter()
+            .map(|p| {
+                let f = &p.face;
+                gallery::Key::face(&p.path, [f.x, f.y, f.width, f.height], inner)
+            })
+            .collect();
+        let ids: Vec<i64> = faces.iter().map(|p| p.face.id).collect();
+        let chosen = faces.iter().position(|p| p.chosen);
+        let automatic = chosen.is_none();
+        column(
+            SPACE_3,
+            vec![
+                text_line("Their picture", TextStyle::sans(TITLE).semibold(), TEXT),
+                text_styled(
+                    if automatic {
+                        "Chosen for you: the clearest of their faces. Choose another:"
+                    } else {
+                        "Choose another of their faces:"
+                    },
+                    TextStyle::sans(BODY),
+                    TEXT_MUTED,
+                ),
+                gallery(&self.thumbs, keys, FACE_TILE)
+                    .on_press(move |n| Message::Picture(Some(ids[n])))
+                    .selected(chosen)
+                    .el(),
+                row(
+                    SPACE_2,
+                    vec![
+                        button(
+                            "Choose for me",
+                            (!automatic).then_some(Message::Picture(None)),
+                        )
+                        .kind(ButtonKind::Regular)
+                        .el(),
+                        button("Done", Some(Message::Cancel)).el(),
+                    ],
+                )
+                .el(),
+            ],
+        )
+        .el()
+        .padding(SPACE_4)
+        .background(SURFACE)
+        .radius(RADIUS_PANEL)
+        .el()
     }
 
     fn editor(&self, form: &Form) -> Element<Message> {
@@ -620,6 +792,8 @@ impl App for Contacts {
                 self.deleting = false;
                 self.importing = None;
                 self.notice = None;
+                self.choosing = None;
+                self.load_photos();
             }
             Message::New => {
                 self.form = Some(Form::default());
@@ -646,6 +820,7 @@ impl App for Contacts {
                 self.form = None;
                 self.deleting = false;
                 self.importing = None;
+                self.choosing = None;
             }
             Message::Save => self.save(),
             Message::Delete => self.deleting = true,
@@ -724,12 +899,37 @@ impl App for Contacts {
                     }
                 }
             }
+            Message::OpenPhoto(n) => {
+                if let (Some(id), Some(photo)) = (self.selected, self.photos.get(n)) {
+                    let opened = std::process::Command::new("images")
+                        .arg(format!("--contact={id}"))
+                        .arg("--")
+                        .arg(&photo.path)
+                        .spawn();
+                    if let Err(e) = opened {
+                        self.notice = Some(format!("Cannot open the image viewer: {e}"));
+                    }
+                }
+            }
+            Message::ChoosePicture => {
+                self.choosing = Some(Vec::new());
+                self.load_photos();
+            }
+            Message::Picture(face) => {
+                if let (Some(id), Ok(library)) = (self.selected, &mut self.library) {
+                    if let Err(e) = library.set_contact_face(id, face) {
+                        self.notice = Some(format!("Cannot change the picture: {e}"));
+                    }
+                    self.reload();
+                }
+            }
         }
     }
 
     fn tick(&mut self) -> bool {
+        let made = self.thumbs.tick();
         if self.looked.elapsed() < LOOK_AGAIN {
-            return false;
+            return made;
         }
         self.looked = Instant::now();
         let changed = match &self.library {
@@ -739,7 +939,7 @@ impl App for Contacts {
         if changed && self.form.is_none() {
             self.reload();
         }
-        changed
+        changed || made
     }
 
     fn view(&self) -> Element<Message> {
@@ -899,6 +1099,98 @@ mod tests {
         assert_eq!(app.all.len(), 1);
         app.update(Message::Query(String::new()));
         draw(&app, "contacts-list");
+    }
+
+    /// A picture `width` by `height` of one colour, at `path`.
+    fn picture(path: &std::path::Path, width: u32, height: u32, rgb: [u8; 3]) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut encoder = png::Encoder::new(file, width, height);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let pixels: Vec<u8> = (0..width * height).flat_map(|_| rgb).collect();
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&pixels)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_persons_card_shows_their_photos_and_their_face_as_their_picture() {
+        use library::faces::NewFace;
+        use library::photos::FileState;
+        let dir = std::env::temp_dir().join(format!("contacts-photos-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut library = Library::in_memory().unwrap();
+        let anna = library
+            .add_contact(&NewContact::named("Anna Berg"))
+            .unwrap();
+        library.add_contact(&NewContact::named("Ben Ode")).unwrap();
+        // Anna in three photos: a small face, a large one, a middling one.
+        let mut faces = Vec::new();
+        for (n, (side, rgb)) in [
+            (20.0, [200, 60, 60]),
+            (90.0, [60, 160, 60]),
+            (50.0, [60, 90, 200]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = dir.join(format!("{n}.png"));
+            picture(&path, 240, 160, rgb);
+            let (photo, _) = library.record_file(&FileState::of(&path).unwrap()).unwrap();
+            let face = NewFace {
+                x: 60.0,
+                y: 40.0,
+                width: side,
+                height: side,
+                landmarks: [(0.0, 0.0); 5],
+                embedding: vec![1.0; 128],
+                score: 0.95,
+            };
+            let id = library.set_faces(photo, &[face], "test").unwrap()[0];
+            library.confirm_face(id, anna).unwrap();
+            faces.push(id);
+        }
+        let mut app = Contacts::new(Ok(library));
+        app.thumbs = Thumbnails::with_cache(None);
+        // Her picture: the largest face, chosen for her; Ben's: initials.
+        assert_eq!(app.portraits[&anna].face.id, faces[1]);
+        assert!(!app.portraits[&anna].chosen);
+        assert_eq!(app.portraits.len(), 1);
+        app.update(Message::Select(anna));
+        assert_eq!((app.photos.len(), app.photo_total), (3, 3));
+        let render_all = |app: &Contacts, name: &str| {
+            draw(app, name);
+            app.thumbs.settle(Duration::from_secs(10));
+            draw(app, name);
+        };
+        render_all(&app, "contacts-photos");
+        // Choosing another: her faces, none marked chosen.
+        app.update(Message::ChoosePicture);
+        let choosing = app.choosing.clone().unwrap();
+        assert_eq!(choosing.len(), 3);
+        assert!(choosing.iter().all(|p| !p.chosen));
+        app.update(Message::Picture(Some(faces[0])));
+        assert_eq!(app.portraits[&anna].face.id, faces[0]);
+        assert!(app.portraits[&anna].chosen);
+        let marked: Vec<i64> = app
+            .choosing
+            .as_ref()
+            .unwrap()
+            .iter()
+            .filter(|p| p.chosen)
+            .map(|p| p.face.id)
+            .collect();
+        assert_eq!(marked, [faces[0]]);
+        render_all(&app, "contacts-choose-picture");
+        // Chosen for her again; done.
+        app.update(Message::Picture(None));
+        assert_eq!(app.portraits[&anna].face.id, faces[1]);
+        app.update(Message::Cancel);
+        assert!(app.choosing.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

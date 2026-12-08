@@ -34,7 +34,10 @@ fn squares_stay_inside_the_picture() {
     // The middle of the whole.
     assert_eq!(square_for_tests([0, 0, 300, 200], 300, 200), (50, 0, 200));
     // A face near the edge: moved in.
-    assert_eq!(square_for_tests([250, 150, 100, 100], 300, 200), (200, 100, 100));
+    assert_eq!(
+        square_for_tests([250, 150, 100, 100], 300, 200),
+        (200, 100, 100)
+    );
     // Larger than the picture: as large as it can be, around the same
     // middle as far as the picture goes.
     assert_eq!(square_for_tests([0, 0, 500, 500], 300, 200), (100, 0, 200));

@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
 gfx = { path = "../../lib/gfx" }
+gallery = { path = "../../lib/gallery" }
 library = { path = "../../lib/library" }
 ui = { path = "../../lib/ui" }
 
