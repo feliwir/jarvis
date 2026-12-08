@@ -208,6 +208,13 @@ cannot be called back once sent. Ending a running program counts: what it held i
   a name the user chose, and never hides a file's extension it would need to tell kinds apart.
 - Drag and drop: dropping on the same disk moves, on another disk copies; Ctrl while dropping
   copies, Shift moves. Where it lands is lit while dragging. A drop can be undone.
+- **Files show what they hold.** Pictures, and any kind a program says it makes thumbnails
+  of (`[app.thumbnailer]` in its recipe, see `appinfo::thumbnailers`), show a thumbnail in
+  the list and a larger one in their details. Thumbnails are made off the thread that draws,
+  the top of the list first, the file's icon showing until then; they are kept under
+  `~/.cache/gallery`. A program that hangs is stopped after 20 seconds. **Today** in files,
+  with the image viewer as the first thumbnailer (for the pictures the gallery does not read
+  itself).
 
 ## Selection, clipboard and drag
 

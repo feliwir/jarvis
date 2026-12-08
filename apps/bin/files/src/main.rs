@@ -8,6 +8,10 @@
 //! `cli.rs` for how it is started, also by the assistant (the recipe's
 //! `[app]` actions and tools; `report.rs` for the text the tools print).
 //!
+//! Pictures, and files a program makes thumbnails of (see the `gallery`
+//! library and `appinfo::thumbnailers`), show a small one in the list
+//! and a larger one in their details.
+//!
 //! Deleting moves to the bin at once, with Undo; the bin is a place of
 //! its own, where things are put back or, after asking, deleted for good
 //! (`docs/behaviour.md`, "Files").
@@ -132,7 +136,11 @@ struct Files {
     /// A folder or a search was asked for when it started: that, and not
     /// where it was left.
     asked_for: bool,
+    thumbs: gallery::Thumbnails,
 }
+
+/// The room for an entry's icon when some show a thumbnail.
+const THUMBNAIL: f64 = 32.0;
 
 /// Most changes Undo goes back through.
 const UNDO_MOST: usize = 50;
@@ -176,6 +184,7 @@ impl Files {
             asking: None,
             toasts: ui::toast::Toasts::new(),
             asked_for: false,
+            thumbs: gallery::Thumbnails::new(),
         };
         files.go(start);
         files.back.clear();
@@ -275,6 +284,24 @@ impl Files {
                 self.open_with(0);
             }
         }
+    }
+    /// Whether `entry` shows a thumbnail.
+    fn has_thumbnail(&self, entry: &Entry) -> bool {
+        !entry.folder && self.thumbs.may_show(&entry.path)
+    }
+
+    /// `entry`'s icon, or its thumbnail once made, in a square `room`
+    /// wide.
+    fn entry_icon(&self, entry: &Entry, room: f64) -> Element<Message> {
+        let plain = icon(entry.folder, entry.mode & 0o111 != 0)
+            .center()
+            .width(room)
+            .height(room);
+        if !self.has_thumbnail(entry) {
+            return plain;
+        }
+        let key = gallery::Key::picture(&entry.path, room).shaped(gallery::Shape::Rounded);
+        gallery::thumbnail_or(&self.thumbs, &key, room, plain)
     }
 
     /// The kind of the file at `path`, read once while it is the one
@@ -744,7 +771,7 @@ impl App for Files {
     }
 
     fn tick(&mut self) -> bool {
-        self.toasts.tick()
+        self.toasts.tick() | self.thumbs.tick()
     }
 
     /// The folder shown, whether hidden files are, and the one selected.
@@ -1123,7 +1150,22 @@ impl Files {
             rows.push(text_styled(text, TextStyle::sans(BODY), TEXT_MUTED).padding(SPACE_4));
         }
         let searching = self.search.is_some();
+        // Rows grow for thumbnails when any has one. They are asked for
+        // from the last, so the first, at the top, are made first.
+        let room = if shown.iter().any(|e| self.has_thumbnail(e)) {
+            THUMBNAIL
+        } else {
+            ICON
+        };
+        let mut icons: Vec<Element<Message>> = shown
+            .iter()
+            .rev()
+            .map(|entry| self.entry_icon(entry, room))
+            .collect();
+        icons.reverse();
+        let mut icons = icons.into_iter();
         for (index, entry) in shown.iter().enumerate() {
+            let entry_icon = icons.next().unwrap_or_else(spacer);
             // Search results show where they are; what is in the bin,
             // where it was.
             let name = if let Some(binned) = self.bin.as_ref().and_then(|bin| bin.get(index)) {
@@ -1160,7 +1202,7 @@ impl Files {
                         row(
                             SPACE_3,
                             vec![
-                                icon(entry.folder, entry.mode & 0o111 != 0),
+                                entry_icon,
                                 column(
                                     2.0,
                                     vec![
@@ -1191,7 +1233,7 @@ impl Files {
                     row(
                         SPACE_3,
                         vec![
-                            icon(entry.folder, entry.mode & 0o111 != 0),
+                            entry_icon,
                             text_styled(name, TextStyle::sans(BODY), muted).grow(1.0),
                             text_styled(
                                 if entry.folder {
@@ -1274,6 +1316,12 @@ impl Files {
                 .el(),
             None => text_styled(entry.name.clone(), TextStyle::sans(TITLE).semibold(), TEXT),
         });
+        // A larger thumbnail, once made.
+        if self.has_thumbnail(entry) {
+            let size = width.map_or(280.0, |w| (w - 2.0 * SPACE_4).clamp(80.0, 400.0));
+            let key = gallery::Key::whole(&entry.path, size);
+            parts.push(gallery::thumbnail_or(&self.thumbs, &key, size, spacer()));
+        }
         parts.push(fact("Kind", self.kind_name(entry)));
         if !entry.folder {
             parts.push(fact(
@@ -1870,6 +1918,94 @@ mod tests {
         ui::App::restore(&mut asked, &kept);
         assert_eq!(asked.folder, root);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn pictures_and_files_programs_make_thumbnails_of_show_them() {
+        use std::os::unix::fs::PermissionsExt;
+        let _turn = DRAWING
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let root = std::env::temp_dir().join(format!("files-thumbs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // A green picture, wider than high.
+        let picture = root.join("green.png");
+        let file = std::fs::File::create(&picture).unwrap();
+        let mut encoder = png::Encoder::new(file, 120, 80);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let green: Vec<u8> = (0..120 * 80).flat_map(|_| [40u8, 180, 60]).collect();
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&green)
+            .unwrap();
+        // A drawing only a program makes thumbnails of (as the green
+        // picture), and a text nothing does.
+        let program = root.join("xyz-thumbnailer");
+        std::fs::write(
+            &program,
+            format!("#!/bin/sh\ncp '{}' \"$2\"\n", picture.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(root.join("plan.xyz"), "a drawing").unwrap();
+        std::fs::write(root.join("notes.txt"), "text").unwrap();
+        let xyz = appinfo::App::parse(
+            "xyz",
+            &format!(
+                "name = \"XYZ\"\nexec = \"{}\"\n[thumbnailer]\nfiles = [\"xyz\"]\n\
+                 args = [\"{{file}}\", \"{{out}}\"]\n",
+                program.display()
+            ),
+        )
+        .unwrap();
+        let mut app = Files::new(&root.join("plan.xyz"));
+        app.thumbs = gallery::Thumbnails::with_cache(None).with_programs(vec![xyz]);
+        let entries: Vec<Entry> = app.shown().into_iter().cloned().collect();
+        let shows: Vec<(String, bool)> = entries
+            .iter()
+            .map(|e| (e.name.clone(), app.has_thumbnail(e)))
+            .collect();
+        assert!(
+            shows.contains(&("green.png".to_string(), true)),
+            "{shows:?}"
+        );
+        assert!(shows.contains(&("plan.xyz".to_string(), true)), "{shows:?}");
+        assert!(
+            shows.contains(&("notes.txt".to_string(), false)),
+            "{shows:?}"
+        );
+        let (width, height) = app.size();
+        let size = Size::new(width as f64, height as f64);
+        let mut fonts = Fonts::new();
+        let mut state = State::default();
+        let _ = render(&app, size, &mut fonts, &mut state);
+        app.thumbs.settle(std::time::Duration::from_secs(10));
+        // Every thumbnail asked for is made: the list's and the details'.
+        assert!(!app.thumbs.busy());
+        for entry in entries.iter().filter(|e| app.has_thumbnail(e)) {
+            let key = gallery::Key::picture(&entry.path, THUMBNAIL).shaped(gallery::Shape::Rounded);
+            assert!(
+                matches!(app.thumbs.get(&key), gallery::Thumb::Ready(_)),
+                "{}",
+                entry.name
+            );
+        }
+        let pixels = render(&app, size, &mut fonts, &mut state);
+        if let Ok(dir) = std::env::var("UI_PNG_DIR") {
+            let file = std::fs::File::create(format!("{dir}/files-thumbnails.png")).unwrap();
+            let mut encoder = png::Encoder::new(file, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&pixels)
+                .unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
