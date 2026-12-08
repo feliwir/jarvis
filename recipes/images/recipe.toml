@@ -61,3 +61,10 @@ changes = false
 args = ["--find", "--person={person}", "--words={words}", "--folder={folder}", "--from={from}", "--to={to}"]
 parameters = { person = "A contact's name, or the start of it", words = "Words the photos' descriptions hold, like beach sunset", folder = "Only photos in this folder or below, as a full path", from = "Taken in this period or later: 2025, 2025-06 or 2025-06-14", to = "Taken in this period or earlier: 2025, 2025-06 or 2025-06-14" }
 optional = ["person", "words", "folder", "from", "to"]
+
+# Thumbnails of pictures for file browsers (see the appinfo library): the
+# gallery library reads JPEG, PNG, GIF, WebP, TIFF and BMP itself and
+# asks this for the rest.
+[app.thumbnailer]
+types = ["image/*"]
+args = ["--thumbnail={size}", "--", "{file}", "{out}"]

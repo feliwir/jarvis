@@ -1004,3 +1004,20 @@ fn faces_are_named_and_suggested_in_the_viewer() {
     assert!(app.people.faces.is_empty());
     fs::remove_dir_all(&pictures).unwrap();
 }
+
+#[test]
+fn thumbnails_are_written_for_file_browsers() {
+    let folder = folder("thumbnail");
+    // A TGA, which the gallery library leaves to this program.
+    let tga = folder.join("wide.tga");
+    numbered(300, 100).save(&tga).unwrap();
+    let out = folder.join("thumb.png");
+    headless::thumbnail(&tga, &out, 60).unwrap();
+    let made = image::open(&out).unwrap();
+    assert_eq!(made.dimensions(), (60, 20));
+    // Smaller already: as it is.
+    headless::thumbnail(&tga, &out, 1000).unwrap();
+    assert_eq!(image::open(&out).unwrap().dimensions(), (300, 100));
+    assert!(headless::thumbnail(&folder.join("none.tga"), &out, 60).is_err());
+    fs::remove_dir_all(&folder).unwrap();
+}

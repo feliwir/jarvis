@@ -139,3 +139,20 @@ pub fn change(path: &Path, change: &Change) -> Result<(PathBuf, String), String>
         ),
     ))
 }
+
+/// Writes a thumbnail of the picture at `path`, the right way up and at
+/// most `size` pixels on its longer side, as the PNG picture `out`.
+pub fn thumbnail(path: &Path, out: &Path, size: u32) -> Result<(), String> {
+    let picture = crate::load::load(path)?;
+    let size = size.clamp(1, 4096);
+    let shown = &picture.preview;
+    let small = if shown.width().max(shown.height()) > size {
+        shown.resize(size, size, image::imageops::FilterType::Triangle)
+    } else {
+        (**shown).clone()
+    };
+    small
+        .into_rgba8()
+        .save_with_format(out, image::ImageFormat::Png)
+        .map_err(|e| format!("{}: {e}", out.display()))
+}

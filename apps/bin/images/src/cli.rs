@@ -31,6 +31,10 @@ use clap::Parser;
 /// recognition is switched on in the viewer, the faces in them; with
 /// --watch it looks again every five minutes.
 ///
+/// --thumbnail SIZE writes a thumbnail of FILE, the right way up and at
+/// most SIZE pixels on its longer side, as the PNG picture OUT (for file
+/// browsers: see the recipe's thumbnailer).
+///
 /// --person NAME shows the photos a contact is in, newest first (Left
 /// and Right go through them). --find lists the photos in the library
 /// that match --person, --words (in their descriptions), --folder, and a
@@ -90,9 +94,15 @@ pub struct Cli {
     /// With --find: taken in this period or before.
     #[arg(long, value_name = "DATE", requires = "find")]
     pub to: Option<String>,
+    /// Write a thumbnail of FILE at most SIZE pixels wide and high to OUT.
+    #[arg(long, value_name = "SIZE", requires_all = ["file", "out"], conflicts_with_all = ["details", "turn", "mirror", "crop", "index", "find", "person", "contact"])]
+    pub thumbnail: Option<u32>,
     /// The picture to show.
     #[arg(value_name = "FILE")]
     pub file: Option<String>,
+    /// With --thumbnail: the PNG picture to write.
+    #[arg(value_name = "OUT", requires = "thumbnail")]
+    pub out: Option<String>,
 }
 
 #[cfg(test)]
@@ -123,5 +133,10 @@ mod tests {
         let cli = Cli::parse_from(["images", "--person", "Noemi"]);
         assert!(!cli.find);
         assert!(Cli::try_parse_from(["images", "--details", "--turn=left", "/a.jpg"]).is_err());
+        let cli = Cli::parse_from(["images", "--thumbnail=256", "--", "/a.exr", "/t.png"]);
+        assert_eq!(cli.thumbnail, Some(256));
+        assert_eq!(cli.out.as_deref(), Some("/t.png"));
+        assert!(Cli::try_parse_from(["images", "--thumbnail=256", "--", "/a.exr"]).is_err());
+        assert!(Cli::try_parse_from(["images", "--", "/a.exr", "/t.png"]).is_err());
     }
 }
