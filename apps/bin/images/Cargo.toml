@@ -13,6 +13,7 @@ ui = { path = "../../lib/ui" }
 image = { version = "0.25.10", default-features = false, features = ["rayon", "bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "tga", "tiff", "webp"] }
 kamadak-exif = "0.6.2"
 # The photo library, and the networks that find and tell apart faces.
+gallery = { path = "../../lib/gallery" }
 library = { path = "../../lib/library" }
 models = { path = "../../lib/models" }
 tensor = { path = "../../lib/tensor" }

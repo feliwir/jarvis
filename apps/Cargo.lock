@@ -1968,6 +1968,7 @@ version = "0.0.1"
 dependencies = [
  "clap",
  "clap_mangen",
+ "gallery",
  "gfx",
  "image",
  "kamadak-exif",

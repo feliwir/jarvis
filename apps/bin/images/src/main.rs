@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use clap::Parser;
+use gallery::{Gallery, Thumbnails, gallery};
 use gfx::palette::*;
 use ui::*;
 
@@ -65,6 +66,10 @@ enum Message {
     NameAs(i64, i64),
     NameNew(i64),
     CancelNaming,
+    /// The photos found (a person's) as tiles, to choose from.
+    Overview,
+    /// The `n`th of them shown.
+    Pick(usize),
 }
 
 struct App {
@@ -73,7 +78,13 @@ struct App {
     typed: String,
     /// Who is in the picture.
     people: People,
+    /// The photos found (a person's) shown as tiles, not one picture.
+    overview: bool,
+    thumbs: Thumbnails,
 }
+
+/// The most photos shown as tiles.
+const OVERVIEW_MOST: usize = 600;
 
 /// `path` made absolute, against the working folder.
 fn absolute(path: &Path) -> PathBuf {
@@ -94,7 +105,46 @@ impl App {
             viewer: Rc::new(RefCell::new(viewer)),
             typed: String::new(),
             people,
+            overview: false,
+            thumbs: Thumbnails::new(),
         }
+    }
+
+    /// The photos found as tiles, to choose one from.
+    fn overview(&self) -> Element<Message> {
+        let viewer = self.viewer.borrow();
+        let Some((title, photos)) = &viewer.album else {
+            return self.empty();
+        };
+        let tile = if ui::embedded() { 104.0 } else { 160.0 };
+        let inner = Gallery::<Message>::inner(tile);
+        let keys = photos
+            .iter()
+            .take(OVERVIEW_MOST)
+            .map(|path| gallery::Key::picture(path, inner))
+            .collect();
+        let count = match photos.len() {
+            1 => "1 photo".to_string(),
+            n if n > OVERVIEW_MOST => format!("the newest {OVERVIEW_MOST} of {n} photos"),
+            n => format!("{n} photos, the newest first"),
+        };
+        let heading = row(
+            SPACE_3,
+            vec![
+                text_line(title.clone(), TextStyle::sans(BODY).semibold(), TEXT),
+                text_line(count, TextStyle::sans(LABEL), TEXT_MUTED),
+            ],
+        )
+        .cross(Cross::Center)
+        .el();
+        let tiles = gallery(&self.thumbs, keys, tile)
+            .on_press(Message::Pick)
+            .el();
+        scroll(column(SPACE_3, vec![heading, tiles]).el().padding(SPACE_3))
+            .el()
+            .background(BACKGROUND)
+            .el()
+            .grow(1.0)
     }
 
     fn toolbar(&self) -> Element<Message> {
@@ -106,6 +156,7 @@ impl App {
             subtle("Next", many.then_some(Message::Step(true))),
         ];
         if let Some((title, _)) = &viewer.album {
+            children.push(subtle("All", Some(Message::Overview)));
             children.push(text_line(
                 title.clone(),
                 TextStyle::sans(BODY).semibold(),
@@ -481,6 +532,11 @@ impl ui::App for App {
 
     fn title(&self) -> String {
         let viewer = self.viewer.borrow();
+        if self.overview
+            && let Some((title, _)) = &viewer.album
+        {
+            return format!("{title} — Photos");
+        }
         let name = viewer
             .path
             .as_ref()
@@ -565,12 +621,29 @@ impl ui::App for App {
             Message::NameAs(face, contact) => self.people.name(face, contact),
             Message::NameNew(face) => self.people.name_new(face),
             Message::CancelNaming => self.people.naming = None,
+            Message::Overview => self.overview = viewer.album.is_some(),
+            Message::Pick(n) => {
+                let picked = viewer
+                    .album
+                    .as_ref()
+                    .and_then(|(_, photos)| photos.get(n).cloned());
+                if let Some(path) = picked {
+                    viewer.open(&path);
+                    self.overview = false;
+                }
+            }
         }
         viewer.face_boxes = self.people.boxes();
         viewer.typing = self.people.naming.is_some();
     }
 
     fn view(&self) -> Element<Message> {
+        if self.overview {
+            if ui::embedded() {
+                return self.overview();
+            }
+            return column(0.0, vec![title_bar(self.title()), self.overview()]).el();
+        }
         let has = self.viewer.borrow().picture.is_some();
         let picture = if has {
             Element::new(PictureView::new(self.viewer.clone(), Message::Changed))
@@ -578,7 +651,18 @@ impl ui::App for App {
             self.empty()
         };
         if ui::embedded() {
-            return column(0.0, vec![picture.grow(1.0), self.status()]).el();
+            let mut children = Vec::new();
+            if self.viewer.borrow().album.is_some() {
+                children.push(
+                    row(0.0, vec![subtle("← All photos", Some(Message::Overview))])
+                        .el()
+                        .background(SURFACE)
+                        .el(),
+                );
+            }
+            children.push(picture.grow(1.0));
+            children.push(self.status());
+            return column(0.0, children).el();
         }
         let body = if self.viewer.borrow().show_info {
             row(0.0, vec![picture.grow(1.0), self.info()])
@@ -597,7 +681,7 @@ impl ui::App for App {
 
     fn tick(&mut self) -> bool {
         let mut viewer = self.viewer.borrow_mut();
-        let mut changed = viewer.tick();
+        let mut changed = viewer.tick() | self.thumbs.tick();
         if let Some(picture) = &viewer.picture
             && self.people.path.as_deref() != Some(picture.path.as_path())
         {
@@ -792,13 +876,18 @@ fn main() {
         return;
     }
     let mut viewer = Viewer::new();
+    // A person's photos: as tiles first, unless one was asked for.
+    let mut overview = false;
     if search.person.is_some() || search.contact.is_some() {
         open_album(&mut viewer, &search, cli.file.as_deref().map(Path::new));
+        overview = cli.file.is_none() && viewer.album.as_ref().is_some_and(|(_, p)| !p.is_empty());
     } else if let Some(file) = &cli.file {
         viewer.open(&absolute(Path::new(file)));
     }
     let people = People::open(Path::new(&cli.models));
-    if let Err(error) = ui::wayland::run(App::new(viewer, people)) {
+    let mut app = App::new(viewer, people);
+    app.overview = overview;
+    if let Err(error) = ui::wayland::run(app) {
         eprintln!("images: {error:?}");
         std::process::exit(1);
     }

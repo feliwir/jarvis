@@ -972,6 +972,23 @@ fn faces_are_named_and_suggested_in_the_viewer() {
         wait(&mut album);
         assert_eq!(album.path.as_deref(), Some(family.as_path()));
         assert!(album.album.is_some());
+        // As tiles (as the assistant shows them), the second chosen.
+        let mut shown = App::new(album, no_people());
+        shown.thumbs = gallery::Thumbnails::with_cache(None);
+        shown.update(Message::Overview);
+        assert!(shown.overview);
+        draw(&shown, "images-overview");
+        shown.thumbs.settle(std::time::Duration::from_secs(20));
+        draw(&shown, "images-overview");
+        shown.update(Message::Pick(0));
+        assert!(!shown.overview);
+        wait(&mut shown.viewer.borrow_mut());
+        assert_eq!(
+            shown.viewer.borrow().path.as_deref(),
+            Some(pictures.join("obama-2012.jpg").as_path())
+        );
+        shown.update(Message::Overview);
+        assert!(shown.overview);
     }
     // Contacts finds him in two photos.
     {

@@ -33,7 +33,7 @@ types = ["image/jpeg", "image/png", "image/gif", "image/webp", "image/bmp", "ima
          "image/x-exr", "image/vnd.ms-dds", "image/x-farbfeld"]
 
 [app.actions.photos_of]
-description = "Show the photos a person (one of the user's contacts) is in, newest first, to go through"
+description = "Show the photos a person (one of the user's contacts) is in, newest first, as tiles to choose one from"
 args = ["--person={name}"]
 parameters = { name = "The person's name, or the start of it" }
 

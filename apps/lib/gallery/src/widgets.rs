@@ -182,10 +182,12 @@ impl<'a, M: Clone + 'static> Gallery<'a, M> {
 
     pub fn el(self) -> Element<M> {
         let inner = Self::inner(self.tile);
-        let tiles = self
+        // Asked for from the last: the first, at the top, are made first.
+        let mut tiles: Vec<Element<M>> = self
             .keys
             .iter()
             .enumerate()
+            .rev()
             .map(|(n, key)| {
                 let message = self.on_press.as_ref().map(|f| f(n));
                 pressable(thumbnail(self.thumbs, key, inner).padding(RING), message)
@@ -194,6 +196,7 @@ impl<'a, M: Clone + 'static> Gallery<'a, M> {
                     .el()
             })
             .collect();
+        tiles.reverse();
         grid(self.tile, self.gap, tiles)
     }
 }
