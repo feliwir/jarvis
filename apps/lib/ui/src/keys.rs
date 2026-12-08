@@ -85,6 +85,11 @@ const PLAIN: &[(u32, char, char)] = &[
     (52, '.', '>'),
     (53, '/', '?'),
     (57, ' ', ' '),
+    // The keypad's signs, the same in every layout.
+    (55, '*', '*'),
+    (74, '-', '-'),
+    (78, '+', '+'),
+    (98, '/', '/'),
 ];
 /// Letter keys: Shift and Caps Lock make them capitals.
 const LETTERS: &[(u32, char)] = &[

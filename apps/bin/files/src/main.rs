@@ -1805,7 +1805,32 @@ impl Files {
                 }
             }
         };
-        text_styled(text, TextStyle::sans(LABEL), TEXT_MUTED).padding_xy(SPACE_4, SPACE_2)
+        let text = text_styled(text, TextStyle::sans(LABEL), TEXT_MUTED);
+        // Smaller and larger, where some show a thumbnail.
+        let shown = self.shown();
+        if !shown.iter().any(|e| self.has_thumbnail(e)) {
+            return text.padding_xy(SPACE_4, SPACE_2);
+        }
+        let last = THUMBNAILS.len() - 1;
+        row(
+            SPACE_1,
+            vec![
+                text.grow(1.0),
+                text_styled("Thumbnails", TextStyle::sans(LABEL), TEXT_MUTED),
+                button("−", (self.thumbnail > 0).then_some(Message::Thumbnails(-1)))
+                    .kind(ButtonKind::Subtle)
+                    .el(),
+                button(
+                    "+",
+                    (self.thumbnail < last).then_some(Message::Thumbnails(1)),
+                )
+                .kind(ButtonKind::Subtle)
+                .el(),
+            ],
+        )
+        .cross(Cross::Center)
+        .el()
+        .padding_xy(SPACE_4, SPACE_1)
     }
 }
 
