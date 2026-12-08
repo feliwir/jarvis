@@ -25,7 +25,8 @@ struct Tile {
 }
 
 /// Thumbnail `key` from `thumbs`, `size` units wide and high (as `key`
-/// was made for, or it is stretched).
+/// was made for, or it is stretched); a whole picture's
+/// ([`Shape::Whole`]) `size` on its longer side.
 pub fn thumbnail<M: 'static>(thumbs: &Thumbnails, key: &Key, size: f64) -> Element<M> {
     let image = match thumbs.get(key) {
         Thumb::Ready(image) => Some(image),
@@ -41,7 +42,16 @@ pub fn thumbnail<M: 'static>(thumbs: &Thumbnails, key: &Key, size: f64) -> Eleme
 
 impl<M> Widget<M> for Tile {
     fn layout(&mut self, _cx: &mut Context<M>, _path: &Path, _max: Size) -> Size {
-        self.rect = Rect::new(0.0, 0.0, self.size, self.size);
+        // A whole picture takes its own shape, `size` on its longer side.
+        let (width, height) = match &self.image {
+            Some(image) if self.shape == Shape::Whole => {
+                let size = image.size();
+                let scale = self.size / size.width.max(size.height);
+                (size.width * scale, size.height * scale)
+            }
+            _ => (self.size, self.size),
+        };
+        self.rect = Rect::new(0.0, 0.0, width, height);
         self.rect.size()
     }
 
@@ -54,6 +64,25 @@ impl<M> Widget<M> for Tile {
             Some(image) => canvas.image_in(image, self.rect),
             None => canvas.fill_rounded(self.rect, self.shape.radius(self.size), SURFACE_HOVER),
         }
+    }
+}
+
+/// Thumbnail `key` from `thumbs`, `size` units wide and high, once it is
+/// made; `otherwise` (an icon, say) until then, or if it cannot be.
+pub fn thumbnail_or<M: 'static>(
+    thumbs: &Thumbnails,
+    key: &Key,
+    size: f64,
+    otherwise: Element<M>,
+) -> Element<M> {
+    match thumbs.get(key) {
+        Thumb::Ready(image) => Element::new(Tile {
+            image: Some(image),
+            shape: key.shape,
+            size,
+            rect: Rect::ZERO,
+        }),
+        Thumb::Loading | Thumb::Failed => otherwise,
     }
 }
 

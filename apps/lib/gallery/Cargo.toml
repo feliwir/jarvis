@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+appinfo = { path = "../appinfo" }
 gfx = { path = "../gfx" }
 ui = { path = "../ui" }
 # All in Rust, as the image viewer's.

@@ -51,16 +51,16 @@ fn faces_are_cut_round_and_pictures_rounded() {
     // corners.
     let face = Key::face(&path, [200.0, 50.0, 60.0, 60.0], 20.0);
     assert_eq!(face.shape, Shape::Circle);
-    let made = make(&face).unwrap();
+    let made = make(&face, &[]).unwrap();
     assert_eq!((made.width(), made.height()), (40, 40));
     assert_eq!(made.get_pixel(20, 20).0, [255, 255, 255, 255]);
     assert_eq!(made.get_pixel(0, 0).0[3], 0);
     // The whole picture: its middle (red), the corners rounded off.
-    let whole = make(&Key::picture(&path, 50.0)).unwrap();
+    let whole = make(&Key::picture(&path, 50.0), &[]).unwrap();
     assert_eq!((whole.width(), whole.height()), (100, 100));
     assert_eq!(whole.get_pixel(10, 50).0, [200, 0, 0, 255]);
     assert!(whole.get_pixel(0, 0).0[3] < 255);
-    assert!(make(&Key::picture(dir.join("none.png"), 50.0)).is_err());
+    assert!(make(&Key::picture(dir.join("none.png"), 50.0), &[]).is_err());
 }
 
 #[test]
@@ -136,4 +136,44 @@ fn a_gallery_lays_its_tiles_out_in_rows() {
     assert_eq!(at(136 + 32, 68 + 32), [255, 255, 255]);
     // Below the second row: nothing.
     assert_ne!(at(32, 150), [200, 0, 0]);
+}
+
+#[test]
+fn other_files_are_made_by_the_programs_that_say_they_make_them() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = folder("programs");
+    let red = picture(&dir);
+    // A program that "makes" any .xyz file's thumbnail: the red picture.
+    let program = dir.join("xyz-thumbnailer");
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = 64 ] || exit 1\ncp '{}' \"$3\"\n",
+            red.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let description = format!(
+        "name = \"XYZ\"\nexec = \"{}\"\n[thumbnailer]\nfiles = [\"xyz\"]\nargs = [\"{{size}}\", \"{{file}}\", \"{{out}}\"]\n",
+        program.display()
+    );
+    let apps = vec![appinfo::App::parse("xyz", &description).unwrap()];
+    let file = dir.join("drawing.xyz");
+    std::fs::write(&file, "not a picture").unwrap();
+    let thumbs = Thumbnails::with_cache(None).with_programs(apps.clone());
+    assert!(thumbs.may_show(&file));
+    assert!(thumbs.may_show(&red));
+    assert!(!thumbs.may_show(&dir.join("notes.txt")));
+    // Its shape kept: 300 by 200 made at most 64 wide.
+    let made = make(&Key::whole(&file, 32.0), &apps).unwrap();
+    assert_eq!((made.width(), made.height()), (64, 43));
+    assert_eq!(made.get_pixel(5, 5).0, [200, 0, 0, 255]);
+    // No faces in what a program made; nothing for what none makes.
+    assert!(make(&Key::face(&file, [1.0, 1.0, 5.0, 5.0], 32.0), &apps).is_err());
+    assert!(make(&Key::whole(dir.join("notes.txt"), 32.0), &apps).is_err());
+    let key = Key::whole(&file, 32.0);
+    let _ = thumbs.get(&key);
+    thumbs.settle(Duration::from_secs(10));
+    assert!(matches!(thumbs.get(&key), Thumb::Ready(_)));
 }

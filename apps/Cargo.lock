@@ -1307,6 +1307,7 @@ dependencies = [
  "appinfo",
  "clap",
  "clap_mangen",
+ "gallery",
  "gfx",
  "libc",
  "png 0.17.16",
@@ -1439,6 +1440,7 @@ dependencies = [
 name = "gallery"
 version = "0.0.1"
 dependencies = [
+ "appinfo",
  "blake3",
  "gfx",
  "image",
