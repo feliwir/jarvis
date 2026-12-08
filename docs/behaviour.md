@@ -92,7 +92,10 @@ Jarvis supports (the PinePhone).
 
 ### Coming back
 
-When a program is opened again it returns to where the user was. **Gap** in every program.
+When a program is opened again it returns to where the user was. **Partly:** the toolkit keeps
+what a program says to keep (`App::kept`) and gives it back on the next start; the editor
+(file, cursor, view) and files (folder, selection, hidden files) use it. **Gap:** window size
+and place, and every other program.
 
 | Kept | Not kept |
 |---|---|
@@ -154,14 +157,17 @@ written only when the user says so.
 - Each save keeps a version, so "Versions…" works here too.
 - **Changed elsewhere** while a draft exists: the banner says so and offers "Compare",
   "Keep my changes" (the other becomes a version) and "Take theirs" (the draft becomes one).
-- **Partly:** the editor writes only on Save and writes safely. **Gap:** it asks before
-  opening another file over unsaved changes, and keeps no draft.
+- **Today:** the editor: drafts kept a second after typing pauses and on close, the banner
+  with Discard (undone from its message) and Save, the • in the title, and a version on each
+  save ("Versions…"). **Partly:** a file changed elsewhere is said in the banner; "Compare",
+  "Keep my changes" and "Take theirs" are a gap.
 
 ## Undo
 
 - **Every change to the user's content can be undone**: typing, deleting, moving, renaming,
   formatting, editing a picture. Ctrl+Z undoes, Ctrl+Shift+Z redoes. Ctrl+Y also redoes.
-  **Partly:** the editor; nothing else yet.
+  **Partly:** the editor, and file actions in files; the toolkit's `History` is there for
+  the other programs.
 - Undo has as many steps as memory allows (at least 100), and survives automatic writing:
   undoing after a write simply writes again.
 - Typing is undone a word or a pause at a time, not a character at a time.
@@ -179,16 +185,18 @@ cannot be called back once sent. Ending a running program counts: what it held i
 - The button repeats the action as a verb, in the Danger kind: "Empty bin", not "Yes" or "OK".
   Cancel is the default; Return does not press a Danger button.
 - No "Don't ask again". If the question is never worth answering, do not ask it.
-- **Today:** processes asks before ending a program.
+- **Today:** processes asks before ending a program; files asks before deleting from the bin
+  and emptying it, in a bar above the status line.
 
 ## Files
 
 - **Delete moves to the bin, at once, with Undo.** No question. The bin lives on each disk, so
   deleting is a rename and never copies. Files keep where they came from; "Put back" returns
-  them. **Gap:** files cannot delete yet.
+  them. **Today** in files (Delete, or "Move to bin"); the bin follows freedesktop.org's
+  layout, so other programs share it.
 - The bin is emptied by the user ("Empty bin", which asks) or, file by file, 30 days after
-  deletion. Deleting from inside the bin asks, since that cannot be undone.
-- Shift+Delete deletes without the bin, and asks.
+  deletion. Deleting from inside the bin asks, since that cannot be undone. **Today.**
+- Shift+Delete deletes without the bin, and asks. **Gap.**
 - **Nothing is overwritten silently.** Copying onto an existing name asks once for the whole
   operation: "Replace", "Keep both" (adds " (2)"), or "Skip"; "Apply to all" is offered when
   more than one name clashes.
@@ -408,11 +416,11 @@ In the order the work depends on. Earlier entries unblock later ones.
 
 | # | Gap | Unblocks |
 |---|---|---|
-| 1 | A place and format for a program's kept state; restore on open | Coming back; ending on a phone |
-| 2 | Automatic, safe writing, drafts and a version store in the toolkit; drafts in the editor | No Save; Versions…; nothing asked on close |
-| 3 | Undo stack in the toolkit, for programs to use | Undo everywhere |
-| 4 | The bin (per disk), with Put back and expiry; delete and rename in files | Deleting files |
-| 5 | Messages (toasts) with an action, in the toolkit | Undo after file actions |
+| 1 | **Partly.** A place and format for a program's kept state; restore on open | Coming back; ending on a phone |
+| 2 | **Done.** Automatic, safe writing, drafts and a version store in the toolkit; drafts in the editor | No Save; Versions…; nothing asked on close |
+| 3 | **Done.** Undo stack in the toolkit, for programs to use | Undo everywhere |
+| 4 | **Done.** The bin (per disk), with Put back and expiry; delete and rename in files | Deleting files |
+| 5 | **Done.** Messages (toasts) with an action, in the toolkit | Undo after file actions |
 | 6 | Approval of changing tools in the assistant; tools declare whether they only read; Stop | The assistant acting safely |
 | 7 | One running copy per program: opening again brings it forward | |
 | 8 | The clipboard (`wl_data_device`), then drag and drop | Copy and paste; dragging files |
