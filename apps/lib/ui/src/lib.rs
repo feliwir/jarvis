@@ -16,9 +16,12 @@
 //! backend, so an application runs on Jarvis's desktop and on any Wayland
 //! desktop alike. [`render`] draws a view without a window, for tests.
 
+pub mod history;
 pub mod host;
+pub mod keep;
 pub mod keys;
 pub mod protocols;
+pub mod toast;
 pub mod wayland;
 pub mod widget;
 
@@ -320,6 +323,21 @@ pub trait App {
     fn wake_fds(&self) -> Vec<std::os::fd::RawFd> {
         Vec::new()
     }
+
+    /// What to keep so the program comes back as it was left: the
+    /// folder or document shown, the selection, text typed and not yet
+    /// sent (see `docs/behaviour.md`, "Coming back"). Any text the
+    /// program can read again; `None` keeps nothing. The toolkit asks
+    /// after every change and writes it when it changed, so a program
+    /// ended at any moment comes back as it was.
+    fn kept(&self) -> Option<String> {
+        None
+    }
+
+    /// Called once before the first view with what [`kept`](Self::kept)
+    /// last said, if anything. Not called for a program shown inside
+    /// another's window, which shows what it was asked to.
+    fn restore(&mut self, _kept: &str) {}
 }
 
 /// A view laid out at a size: built, laid out, ready to draw and to take

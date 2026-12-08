@@ -42,7 +42,7 @@ pub struct Element<M> {
     rect: Rect,
 }
 
-fn child_path(path: &Path, index: usize) -> Path {
+pub(crate) fn child_path(path: &Path, index: usize) -> Path {
     let mut child = path.clone();
     child.push(index as u32);
     child

@@ -493,6 +493,14 @@ fn session<A: App + 'static>(
         eprintln!("ui: globals bound");
     }
     crate::set_embedded(window.embedding.is_some());
+    // Back as it was left: once, in a window of its own.
+    let mut keeper = (window.embedding.is_none()).then(Keeper::new);
+    if let Some(keeper) = &keeper
+        && !RESTORED.swap(true, std::sync::atomic::Ordering::Relaxed)
+        && let Some(kept) = crate::keep::read_state(&keeper.program)
+    {
+        window.app.restore(&kept);
+    }
     window.preferred = if window.embedding.is_some() {
         window.app.embedded_size()
     } else {
@@ -521,7 +529,7 @@ fn session<A: App + 'static>(
     let xdg = wm_base.get_xdg_surface(&surface, &qh, ());
     let toplevel = xdg.get_toplevel(&qh, ());
     toplevel.set_title(title.clone());
-    toplevel.set_app_id("jarvis".into());
+    toplevel.set_app_id(crate::keep::program());
     surface.commit();
     window.surface = Some(surface);
     window.toplevel = Some(toplevel);
@@ -583,6 +591,9 @@ fn session<A: App + 'static>(
             }
             title = now_title;
         }
+        if let Some(keeper) = &mut keeper {
+            keeper.keep(&window.app, false);
+        }
         if last_tick.elapsed() >= TICK {
             last_tick = Instant::now();
             if window.app.tick() {
@@ -595,6 +606,9 @@ fn session<A: App + 'static>(
             }
             caret_shown = shown;
         }
+    }
+    if let Some(keeper) = &mut keeper {
+        keeper.keep(&window.app, true);
     }
     let Window {
         app,
@@ -609,6 +623,59 @@ fn session<A: App + 'static>(
     }
     // The connection goes with the queue: the old server sees it leave.
     Ok((move_to.filter(|_| !closed), app, state, fonts))
+}
+
+/// The program's state was restored: once in its life, not again when it
+/// moves to another server.
+static RESTORED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How often a program's state is written at most while it changes.
+const KEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Writes a program's state when it changes (see [`App::kept`]).
+struct Keeper {
+    program: String,
+    written: Option<String>,
+    /// What changed and is not written yet, and since when.
+    waiting: Option<Instant>,
+}
+
+impl Keeper {
+    fn new() -> Self {
+        let program = crate::keep::program();
+        Self {
+            written: crate::keep::read_state(&program),
+            program,
+            waiting: None,
+        }
+    }
+
+    /// Writes `app`'s state if it changed: at most once a second, or now
+    /// (`now`) as the program ends.
+    fn keep<A: App>(&mut self, app: &A, now: bool) {
+        let Some(kept) = app.kept() else {
+            return;
+        };
+        if self.written.as_deref() == Some(kept.as_str()) {
+            self.waiting = None;
+            return;
+        }
+        let since = *self.waiting.get_or_insert_with(Instant::now);
+        if !now && since.elapsed() < KEEP_EVERY {
+            return;
+        }
+        match crate::keep::write_state(&self.program, &kept) {
+            Ok(()) => {
+                self.written = Some(kept);
+                self.waiting = None;
+            }
+            Err(error) => {
+                eprintln!("ui: could not keep the state of {}: {error}", self.program);
+                // Not again at once: at the next second.
+                self.waiting = Some(Instant::now());
+            }
+        }
+    }
 }
 
 // ---- protocol events ----
