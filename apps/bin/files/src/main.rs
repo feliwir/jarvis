@@ -317,8 +317,16 @@ impl Files {
         if !self.has_thumbnail(entry) {
             return plain;
         }
-        let key = gallery::Key::picture(&entry.path, room).shaped(gallery::Shape::Rounded);
-        gallery::thumbnail_or(&self.thumbs, &key, room, plain)
+        // Its whole shape (an upright page, a wide photo), fitted into
+        // the square the icons take, so the names stay in line.
+        let key = gallery::Key::whole(&entry.path, room);
+        match self.thumbs.get(&key) {
+            gallery::Thumb::Ready(_) => gallery::thumbnail(&self.thumbs, &key, room)
+                .center()
+                .width(room)
+                .height(room),
+            gallery::Thumb::Loading | gallery::Thumb::Failed => plain,
+        }
     }
 
     /// The kind of the file at `path`, read once while it is the one
@@ -2262,13 +2270,19 @@ mod tests {
         // Every thumbnail asked for is made: the list's and the details'.
         assert!(!app.thumbs.busy());
         for entry in entries.iter().filter(|e| app.has_thumbnail(e)) {
-            let key = gallery::Key::picture(&entry.path, THUMBNAIL).shaped(gallery::Shape::Rounded);
+            let key = gallery::Key::whole(&entry.path, THUMBNAIL);
             assert!(
                 matches!(app.thumbs.get(&key), gallery::Thumb::Ready(_)),
                 "{}",
                 entry.name
             );
         }
+        // Its shape kept: the wide picture is wide in the list too.
+        let wide = gallery::Key::whole(root.join("green.png"), THUMBNAIL);
+        let gallery::Thumb::Ready(made) = app.thumbs.get(&wide) else {
+            panic!("the picture's thumbnail");
+        };
+        assert_eq!((made.size().width, made.size().height), (64.0, 43.0));
         let pixels = render(&app, size, &mut fonts, &mut state);
         if let Ok(dir) = std::env::var("UI_PNG_DIR") {
             let file = std::fs::File::create(format!("{dir}/files-thumbnails.png")).unwrap();
