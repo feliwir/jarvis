@@ -123,6 +123,9 @@ pub struct Viewer {
     reload_after_save: bool,
     pub notice: Option<String>,
     pub show_info: bool,
+    /// Photos to go through instead of the picture's folder (a person's),
+    /// and what they are.
+    pub album: Option<(String, Vec<PathBuf>)>,
     /// The faces found, drawn over the picture when `show_faces`.
     pub face_boxes: Vec<crate::people::FaceBox>,
     pub show_faces: bool,
@@ -167,6 +170,7 @@ impl Viewer {
             reload_after_save: false,
             notice: None,
             show_info: false,
+            album: None,
             face_boxes: Vec::new(),
             show_faces: false,
             typing: false,
@@ -227,6 +231,14 @@ impl Viewer {
     }
 
     fn read_folder(&mut self, path: &Path) {
+        if let Some((_, photos)) = &self.album
+            && photos.iter().any(|p| p == path)
+        {
+            self.folder = photos.clone();
+            return;
+        }
+        // Somewhere else: its folder again.
+        self.album = None;
         let Some(folder) = path.parent() else { return };
         let mut pictures: Vec<PathBuf> = std::fs::read_dir(folder)
             .map(|entries| {

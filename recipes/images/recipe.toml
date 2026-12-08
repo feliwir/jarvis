@@ -32,6 +32,11 @@ types = ["image/jpeg", "image/png", "image/gif", "image/webp", "image/bmp", "ima
          "image/tiff", "image/x-tga", "image/x-portable-anymap", "image/qoi", "image/vnd.radiance",
          "image/x-exr", "image/vnd.ms-dds", "image/x-farbfeld"]
 
+[app.actions.photos_of]
+description = "Show the photos a person (one of the user's contacts) is in, newest first, to go through"
+args = ["--person={name}"]
+parameters = { name = "The person's name, or the start of it" }
+
 # What the assistant can ask it, without a window (see the appinfo
 # library): it runs `images --details` and reads what it prints.
 [app.tools.details]
@@ -46,3 +51,9 @@ description = "Turn, mirror or crop a picture, saved as a copy beside it (\"phot
 args = ["--turn={turn}", "--mirror={mirror}", "--crop={crop}", "--", "{picture}"]
 parameters = { picture = "The picture, as a full path like /home/user/photo.jpg", turn = "right (clockwise), left or around", mirror = "sideways (left and right swapped) or upside-down", crop = "The shape to crop its middle to: square, or a width:height ratio like 4:3, 16:9 or 9:16" }
 optional = ["turn", "mirror", "crop"]
+
+[app.tools.find]
+description = "Find the user's photos in the photo library: those a person (a contact) is in, those whose description holds words, in a folder, or taken in a period; any of these together. Lists at most 30, newest first, with when each was taken and its path, and says how many there are. A person counts only where the user confirmed their face; the answer says when there may be more, not confirmed."
+args = ["--find", "--person={person}", "--words={words}", "--folder={folder}", "--from={from}", "--to={to}"]
+parameters = { person = "A contact's name, or the start of it", words = "Words the photos' descriptions hold, like beach sunset", folder = "Only photos in this folder or below, as a full path", from = "Taken in this period or later: 2025, 2025-06 or 2025-06-14", to = "Taken in this period or earlier: 2025, 2025-06 or 2025-06-14" }
+optional = ["person", "words", "folder", "from", "to"]

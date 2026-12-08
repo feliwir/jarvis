@@ -925,6 +925,54 @@ fn faces_are_named_and_suggested_in_the_viewer() {
     app.tick();
     assert_eq!(app.people.faces.len(), 1);
     assert_eq!(app.people.faces[0].state, library::faces::State::Unknown);
+    // Found by his name, newest first; and shown, one after the other.
+    {
+        let library = app.people.library.as_ref().unwrap();
+        let asked = search::Search {
+            person: Some("barack".into()),
+            ..Default::default()
+        };
+        let said = search::find(library, &asked).unwrap();
+        assert!(
+            said.starts_with("Photos of Barack Obama: 2 found"),
+            "{said}"
+        );
+        let lines: Vec<&str> = said.lines().collect();
+        assert!(
+            lines[1].starts_with("2012-12-06") && lines[1].ends_with("obama-2012.jpg"),
+            "{said}"
+        );
+        assert!(lines[2].ends_with("obama-family-2011.jpg"), "{said}");
+        let in_2011 = search::Search {
+            to: Some("2011".into()),
+            ..asked.clone()
+        };
+        assert!(
+            search::find(library, &in_2011)
+                .unwrap()
+                .contains(": 1 found")
+        );
+        let nobody = search::Search {
+            person: Some("zed".into()),
+            ..Default::default()
+        };
+        assert!(search::find(library, &nobody).is_err());
+        let (found, _) = search::photos(library, &asked, 0).unwrap();
+        let photos: Vec<PathBuf> = found.photos.into_iter().map(|p| p.path).collect();
+        let mut album = Viewer::new();
+        album.album = Some(("Barack Obama".into(), photos));
+        album.open(&pictures.join("obama-2012.jpg"));
+        wait(&mut album);
+        assert_eq!(
+            album.position(),
+            Some((1, 2)),
+            "his photos, not the folder's three"
+        );
+        album.step(true);
+        wait(&mut album);
+        assert_eq!(album.path.as_deref(), Some(family.as_path()));
+        assert!(album.album.is_some());
+    }
     // Contacts finds him in two photos.
     {
         let library = app.people.library.as_ref().unwrap();

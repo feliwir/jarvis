@@ -11,6 +11,7 @@ mod orient;
 mod people;
 mod render;
 mod save;
+mod search;
 mod view;
 mod viewer;
 
@@ -104,6 +105,13 @@ impl App {
             subtle("Previous", many.then_some(Message::Step(false))),
             subtle("Next", many.then_some(Message::Step(true))),
         ];
+        if let Some((title, _)) = &viewer.album {
+            children.push(text_line(
+                title.clone(),
+                TextStyle::sans(BODY).semibold(),
+                TEXT,
+            ));
+        }
         if let Some((at, of)) = viewer.position() {
             children.push(text_line(
                 format!("{at} of {of}"),
@@ -428,6 +436,7 @@ impl App {
     fn empty(&self) -> Element<Message> {
         let viewer = self.viewer.borrow();
         let (title, text) = match &viewer.error {
+            Some(error) if viewer.album.is_some() => ("No photos", error.clone()),
             Some(error) => ("This picture cannot be shown", error.clone()),
             None if viewer.loading.is_some() => ("Reading the picture…", String::new()),
             None => (
@@ -692,8 +701,63 @@ impl Widget<Message> for Keys {
     }
 }
 
+/// Shows the photos `search` finds (a person's), from `first` if it is
+/// one of them, else the newest.
+fn open_album(viewer: &mut Viewer, search: &search::Search, first: Option<&Path>) {
+    let found = library::Library::open_default_read_only()
+        .map_err(|e| e.to_string())
+        .and_then(|library| search::photos(&library, search, 0));
+    match found {
+        Ok((found, contact)) => {
+            let name = contact.map_or("Photos".to_string(), |c| c.name);
+            let photos: Vec<PathBuf> = found.photos.into_iter().map(|p| p.path).collect();
+            let start = first
+                .map(absolute)
+                .filter(|f| photos.contains(f))
+                .or_else(|| photos.first().cloned());
+            match start {
+                Some(start) => {
+                    viewer.album = Some((name, photos));
+                    viewer.open(&start);
+                }
+                None => {
+                    viewer.album = Some((name.clone(), Vec::new()));
+                    viewer.error = Some(format!(
+                        "{name} is in no photo yet: name the face in a photo first (I, then \
+                         “Who is this?”)."
+                    ));
+                }
+            }
+        }
+        Err(why) => viewer.error = Some(why),
+    }
+}
+
 fn main() {
     let cli = cli::Cli::parse();
+    let search = search::Search {
+        person: cli.person.clone(),
+        contact: cli.contact,
+        maybe: cli.maybe,
+        words: cli.words.clone(),
+        folder: cli.folder.as_deref().map(|f| absolute(Path::new(f))),
+        from: cli.from.clone(),
+        to: cli.to.clone(),
+    };
+    if cli.find {
+        // Read only: the assistant's tools change no file.
+        let answer = library::Library::open_default_read_only()
+            .map_err(|e| e.to_string())
+            .and_then(|library| search::find(&library, &search));
+        match answer {
+            Ok(text) => print!("{text}"),
+            Err(why) => {
+                eprintln!("images: {why}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if let Some(folders) = cli.index {
         let folders = folders.iter().map(|f| absolute(Path::new(f))).collect();
         if let Err(why) = index::run(folders, cli.watch, Path::new(&cli.models)) {
@@ -728,7 +792,9 @@ fn main() {
         return;
     }
     let mut viewer = Viewer::new();
-    if let Some(file) = &cli.file {
+    if search.person.is_some() || search.contact.is_some() {
+        open_album(&mut viewer, &search, cli.file.as_deref().map(Path::new));
+    } else if let Some(file) = &cli.file {
         viewer.open(&absolute(Path::new(file)));
     }
     let people = People::open(Path::new(&cli.models));

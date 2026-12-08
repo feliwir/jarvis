@@ -47,6 +47,9 @@ enum Message {
     ImportPath(String),
     Import,
     Export,
+    /// The photos the person is in, in the image viewer; also those they
+    /// are only suggested in.
+    ShowPhotos(bool),
 }
 
 /// A contact being written: new (no id) or changed.
@@ -369,6 +372,22 @@ impl Contacts {
                 s => format!("In {confirmed} photos, maybe {s} more"),
             };
             parts.push(fact("Photos", text));
+            let mut buttons = Vec::new();
+            if confirmed > 0 {
+                buttons.push(
+                    button("Show photos", Some(Message::ShowPhotos(false)))
+                        .kind(ButtonKind::Regular)
+                        .el(),
+                );
+            }
+            if suggested > 0 {
+                buttons.push(
+                    button("With the maybes", Some(Message::ShowPhotos(true)))
+                        .kind(ButtonKind::Subtle)
+                        .el(),
+                );
+            }
+            parts.push(row(SPACE_2, buttons).el());
         }
         let actions = if self.deleting {
             vec![
@@ -693,6 +712,18 @@ impl App for Contacts {
             Message::ImportPath(t) => self.importing = Some(t),
             Message::Import => self.import(),
             Message::Export => self.export(),
+            Message::ShowPhotos(maybe) => {
+                if let Some(id) = self.selected {
+                    let mut command = std::process::Command::new("images");
+                    command.arg(format!("--contact={id}"));
+                    if maybe {
+                        command.arg("--maybe");
+                    }
+                    if let Err(e) = command.spawn() {
+                        self.notice = Some(format!("Cannot open the image viewer: {e}"));
+                    }
+                }
+            }
         }
     }
 
