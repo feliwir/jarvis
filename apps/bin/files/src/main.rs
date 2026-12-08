@@ -71,6 +71,8 @@ enum Message {
     AskDelete,
     /// Ask before emptying the bin.
     AskEmpty,
+    /// Select every file and folder shown.
+    SelectAll,
     /// The question asked was answered yes.
     Confirmed,
     /// Or no.
@@ -80,9 +82,9 @@ enum Message {
 /// A change to files that Undo takes back.
 #[derive(Debug)]
 enum Done {
-    Binned(wastebin::Binned),
+    Binned(Vec<wastebin::Binned>),
     Renamed { from: PathBuf, to: PathBuf },
-    PutBack(PathBuf),
+    PutBack(Vec<PathBuf>),
 }
 
 /// What is asked before it is done, being a change that cannot be undone.
@@ -108,6 +110,9 @@ struct Files {
     /// Why the folder could not be read.
     problem: Option<String>,
     selected: Option<usize>,
+    /// Everything selected, where Ctrl and Shift clicks chose more than
+    /// one: `selected` (the one shown in the details) and the others.
+    marked: std::collections::BTreeSet<usize>,
     /// The selected file's start, if it is text.
     preview: Option<String>,
     back: Vec<PathBuf>,
@@ -167,6 +172,7 @@ impl Files {
             entries: Vec::new(),
             problem: None,
             selected: None,
+            marked: Default::default(),
             preview: None,
             back: Vec::new(),
             forward: Vec::new(),
@@ -258,6 +264,12 @@ impl Files {
     }
 
     fn select(&mut self, index: usize) {
+        self.marked = [index].into();
+        self.point_at(index);
+    }
+
+    /// Shows `index`'s details, leaving what else is selected.
+    fn point_at(&mut self, index: usize) {
         self.notice = None;
         self.renaming = None;
         self.asking = None;
@@ -414,6 +426,75 @@ impl Files {
         }
     }
 
+    /// The indices selected: several, or the one, or none.
+    fn chosen(&self) -> Vec<usize> {
+        match self.selected {
+            Some(index) if self.marked.len() > 1 && self.marked.contains(&index) => {
+                self.marked.iter().copied().collect()
+            }
+            Some(index) => vec![index],
+            None => Vec::new(),
+        }
+    }
+
+    fn is_chosen(&self, index: usize) -> bool {
+        self.selected == Some(index) || (self.marked.contains(&index) && self.chosen().len() > 1)
+    }
+
+    /// The entries selected, and in the bin what each is there.
+    fn chosen_entries(&self) -> Vec<(Entry, Option<wastebin::Binned>)> {
+        let shown = self.shown();
+        self.chosen()
+            .into_iter()
+            .filter_map(|index| {
+                let entry = (*shown.get(index)?).clone();
+                let binned = match &self.bin {
+                    Some(bin) => Some(bin.iter().find(|b| b.path() == entry.path)?.clone()),
+                    None => None,
+                };
+                Some((entry, binned))
+            })
+            .collect()
+    }
+
+    /// A Ctrl click: `index` is selected too, or no longer.
+    fn toggle(&mut self, index: usize) {
+        let mut marked: std::collections::BTreeSet<usize> = self.chosen().into_iter().collect();
+        if !marked.remove(&index) {
+            marked.insert(index);
+        }
+        let next = if marked.contains(&index) {
+            Some(index)
+        } else {
+            marked.iter().next_back().copied()
+        };
+        self.marked = marked;
+        match next {
+            Some(next) => self.point_at(next),
+            None => {
+                self.selected = None;
+                self.preview = None;
+            }
+        }
+    }
+
+    /// A Shift click: everything from the selected one to `index`.
+    fn extend(&mut self, index: usize) {
+        let from = self.selected.unwrap_or(index);
+        self.marked = (from.min(index)..=from.max(index)).collect();
+        self.point_at(index);
+    }
+
+    fn select_all(&mut self) {
+        let count = self.shown().len();
+        if count == 0 {
+            return;
+        }
+        self.marked = (0..count).collect();
+        let index = self.selected.unwrap_or(0);
+        self.point_at(index);
+    }
+
     /// The selected entry, and, in the bin, what it is there.
     fn selection(&self) -> Option<(Entry, Option<wastebin::Binned>)> {
         let index = self.selected?;
@@ -432,26 +513,41 @@ impl Files {
         }
     }
 
-    /// Moves the selected file or folder to the bin, at once, with a way
-    /// to take it back.
+    /// Moves what is selected to the bin, at once, with a way to take it
+    /// back.
     fn move_to_bin(&mut self) {
-        let Some((entry, None)) = self.selection() else {
+        let chosen: Vec<Entry> = self
+            .chosen_entries()
+            .into_iter()
+            .filter(|(_, binned)| binned.is_none())
+            .map(|(entry, _)| entry)
+            .collect();
+        if chosen.is_empty() {
             return;
-        };
-        match wastebin::move_to_bin(&entry.path) {
-            Ok(binned) => {
-                self.toasts.show_with(
-                    format!("“{}” moved to the bin", entry.name),
-                    "Undo",
-                    Message::Undo,
-                );
-                self.did(Done::Binned(binned));
-                self.refresh(None);
-            }
-            Err(error) => {
-                self.notice = Some(format!("Could not move it to the bin: {error}."));
+        }
+        let mut binned = Vec::new();
+        let mut problem = None;
+        for entry in &chosen {
+            match wastebin::move_to_bin(&entry.path) {
+                Ok(done) => binned.push(done),
+                Err(error) => {
+                    problem = Some(format!(
+                        "Could not move “{}” to the bin: {error}.",
+                        entry.name
+                    ))
+                }
             }
         }
+        if !binned.is_empty() {
+            let text = match binned.as_slice() {
+                [one] => format!("“{}” moved to the bin", one.original_name()),
+                many => format!("{} items moved to the bin", many.len()),
+            };
+            self.toasts.show_with(text, "Undo", Message::Undo);
+            self.did(Done::Binned(binned));
+            self.refresh(None);
+        }
+        self.notice = problem;
     }
 
     /// Takes back the last change to files.
@@ -462,7 +558,14 @@ impl Files {
             return;
         };
         let back = match &done {
-            Done::Binned(binned) => wastebin::put_back(binned),
+            // The last binned first, so a name taken twice comes back as
+            // it was.
+            Done::Binned(binned) => binned
+                .iter()
+                .rev()
+                .map(wastebin::put_back)
+                .collect::<Result<Vec<_>, _>>()
+                .map(|back| back.into_iter().next_back().unwrap_or_default()),
             Done::Renamed { from, to } => {
                 if from.exists() {
                     Err(std::io::Error::other(format!(
@@ -473,7 +576,11 @@ impl Files {
                     std::fs::rename(to, from).map(|_| from.clone())
                 }
             }
-            Done::PutBack(path) => wastebin::move_to_bin(path).map(|binned| binned.path()),
+            Done::PutBack(paths) => paths
+                .iter()
+                .map(|path| wastebin::move_to_bin(path).map(|binned| binned.path()))
+                .collect::<Result<Vec<_>, _>>()
+                .map(|back| back.into_iter().next_back().unwrap_or_default()),
         };
         match back {
             Ok(path) => {
@@ -540,23 +647,31 @@ impl Files {
     }
 
     fn put_back(&mut self) {
-        let Some((_, Some(binned))) = self.selection() else {
-            return;
-        };
-        match wastebin::put_back(&binned) {
-            Ok(to) => {
-                let name = folder_name(&to);
-                let place = to.parent().map(folder_name).unwrap_or_default();
-                self.toasts.show_with(
-                    format!("“{name}” put back in {place}"),
-                    "Undo",
-                    Message::Undo,
-                );
-                self.did(Done::PutBack(to));
-                self.refresh(None);
+        let mut back = Vec::new();
+        let mut problem = None;
+        for (entry, binned) in self.chosen_entries() {
+            let Some(binned) = binned else { continue };
+            match wastebin::put_back(&binned) {
+                Ok(to) => back.push(to),
+                Err(error) => {
+                    problem = Some(format!("Could not put “{}” back: {error}.", entry.name));
+                }
             }
-            Err(error) => self.notice = Some(format!("Could not put it back: {error}.")),
         }
+        if !back.is_empty() {
+            let text = match back.as_slice() {
+                [to] => format!(
+                    "“{}” put back in {}",
+                    folder_name(to),
+                    to.parent().map(folder_name).unwrap_or_default()
+                ),
+                many => format!("{} items put back", many.len()),
+            };
+            self.toasts.show_with(text, "Undo", Message::Undo);
+            self.did(Done::PutBack(back));
+            self.refresh(None);
+        }
+        self.notice = problem;
     }
 
     /// Does what was asked about, now that the answer is yes.
@@ -564,18 +679,32 @@ impl Files {
         let asked = self.asking.take();
         match asked {
             Some(Asking::DeleteForGood) => {
-                let Some((entry, Some(binned))) = self.selection() else {
-                    return;
-                };
-                match wastebin::delete_for_good(&binned) {
-                    Ok(()) => {
-                        self.done
-                            .retain(|done| !matches!(done, Done::Binned(b) if *b == binned));
-                        self.toasts.show(format!("“{}” deleted", entry.name));
-                        self.refresh(None);
+                let mut gone = Vec::new();
+                let mut problem = None;
+                for (entry, binned) in self.chosen_entries() {
+                    let Some(binned) = binned else { continue };
+                    match wastebin::delete_for_good(&binned) {
+                        Ok(()) => gone.push((entry.name, binned)),
+                        Err(error) => {
+                            problem = Some(format!("Could not delete “{}”: {error}.", entry.name));
+                        }
                     }
-                    Err(error) => self.notice = Some(format!("Could not delete it: {error}.")),
                 }
+                // What is gone cannot be put back by Undo either.
+                for done in &mut self.done {
+                    if let Done::Binned(binned) = done {
+                        binned.retain(|b| !gone.iter().any(|(_, g)| g == b));
+                    }
+                }
+                self.done
+                    .retain(|done| !matches!(done, Done::Binned(b) if b.is_empty()));
+                match gone.as_slice() {
+                    [] => {}
+                    [(name, _)] => self.toasts.show(format!("“{name}” deleted")),
+                    many => self.toasts.show(format!("{} items deleted", many.len())),
+                }
+                self.refresh(None);
+                self.notice = problem;
             }
             Some(Asking::EmptyBin) => {
                 let all = wastebin::list_in(&Self::bins());
@@ -648,6 +777,14 @@ impl App for Files {
                 self.notice = None;
             }
             Message::Places => self.places_open = !self.places_open,
+            // Ctrl and Shift clicks choose more than one.
+            Message::Select(index) if ui::modifiers().control && !ui::embedded() => {
+                self.toggle(index)
+            }
+            Message::Select(index) if ui::modifiers().shift && !ui::embedded() => {
+                self.extend(index)
+            }
+            Message::SelectAll => self.select_all(),
             Message::Select(index) if self.bin.is_some() => self.select(index),
             Message::Select(index) => {
                 if self.selected == Some(index) {
@@ -736,7 +873,9 @@ impl App for Files {
             Message::ToBin => self.move_to_bin(),
             Message::Undo => self.undo(),
             Message::StartRename => {
-                if let Some((entry, None)) = self.selection() {
+                if self.chosen().len() == 1
+                    && let Some((entry, None)) = self.selection()
+                {
                     self.asking = None;
                     self.renaming = Some(entry.name);
                 }
@@ -756,7 +895,11 @@ impl App for Files {
             }
             Message::PutBack => self.put_back(),
             Message::AskDelete => {
-                if matches!(self.selection(), Some((_, Some(_)))) {
+                if self
+                    .chosen_entries()
+                    .iter()
+                    .any(|(_, binned)| binned.is_some())
+                {
                     self.asking = Some(Asking::DeleteForGood);
                 }
             }
@@ -843,6 +986,7 @@ impl App for Files {
         let body = row(0.0, body).cross(Cross::Stretch).el().grow(1.0);
         // Escape goes back a step where the details lie over the list.
         let over = panes == 1 && selected;
+        let many = self.chosen().len() > 1;
         let in_bin = self.bin.is_some();
         let asking = self.asking.is_some();
         let mut parts = vec![title_bar(self.title()), self.toolbar(panes == 1), body];
@@ -861,7 +1005,7 @@ impl App for Files {
                 Event::Key(Key::Delete) if in_bin => Some(Message::AskDelete),
                 Event::Key(Key::Delete) => Some(Message::ToBin),
                 Event::Key(Key::Function(2)) if !in_bin => Some(Message::StartRename),
-                Event::Key(Key::Escape) if over => Some(Message::Deselect),
+                Event::Key(Key::Escape) if over || many => Some(Message::Deselect),
                 Event::Key(Key::Escape) => Some(Message::EndSearch),
                 Event::Chord {
                     modifiers,
@@ -871,6 +1015,12 @@ impl App for Files {
                     modifiers,
                     character,
                 } if modifiers.control && matches!(character, 'z' | 'Z') => Some(Message::Undo),
+                Event::Chord {
+                    modifiers,
+                    character,
+                } if modifiers.control && matches!(character, 'a' | 'A') => {
+                    Some(Message::SelectAll)
+                }
                 _ => None,
             },
         )
@@ -953,7 +1103,7 @@ impl Files {
                     .padding_xy(SPACE_2, SPACE_1),
                     Some(Message::Select(index)),
                 )
-                .selected(self.selected == Some(index))
+                .selected(self.is_chosen(index))
                 .el()
             })
             .collect();
@@ -1223,7 +1373,7 @@ impl Files {
                         .padding_xy(SPACE_2, SPACE_2),
                         Some(Message::Select(index)),
                     )
-                    .selected(self.selected == Some(index))
+                    .selected(self.is_chosen(index))
                     .el(),
                 );
                 continue;
@@ -1258,7 +1408,7 @@ impl Files {
                     .padding_xy(SPACE_2, 6.0),
                     Some(Message::Select(index)),
                 )
-                .selected(self.selected == Some(index))
+                .selected(self.is_chosen(index))
                 .el(),
             );
         }
@@ -1280,6 +1430,9 @@ impl Files {
     /// The selected file's details: a pane `width` wide beside the list,
     /// or (`None`) over it in a narrow window, with a way back.
     fn details(&self, width: Option<f64>) -> Element<Message> {
+        if self.chosen().len() > 1 {
+            return self.details_of_many(width);
+        }
         let shown = self.shown();
         let Some(entry) = self.selected.and_then(|index| shown.get(index)) else {
             return spacer();
@@ -1440,6 +1593,93 @@ impl Files {
         }
     }
 
+    /// What is selected, where it is more than one: how many, how big, and
+    /// what can be done with all of them.
+    fn details_of_many(&self, width: Option<f64>) -> Element<Message> {
+        let chosen = self.chosen_entries();
+        let count = chosen.len();
+        let folders = chosen.iter().filter(|(entry, _)| entry.folder).count();
+        let bytes: u64 = chosen
+            .iter()
+            .filter(|(entry, _)| !entry.folder)
+            .map(|(entry, _)| entry.size)
+            .sum();
+        let what = match (folders, count - folders) {
+            (0, files) => format!("{files} files"),
+            (folders, 0) => format!("{folders} folders"),
+            (1, 1) => "1 folder and 1 file".to_string(),
+            (1, files) => format!("1 folder and {files} files"),
+            (folders, 1) => format!("{folders} folders and 1 file"),
+            (folders, files) => format!("{folders} folders and {files} files"),
+        };
+        let mut parts = Vec::new();
+        if width.is_none() {
+            parts.push(
+                button("← Back", Some(Message::Deselect))
+                    .kind(ButtonKind::Subtle)
+                    .el()
+                    .align_x(0.0),
+            );
+        }
+        parts.push(text_styled(
+            format!("{count} selected"),
+            TextStyle::sans(TITLE).semibold(),
+            TEXT,
+        ));
+        parts.push(text_styled(what, TextStyle::sans(LABEL), TEXT_MUTED));
+        if count > folders {
+            parts.push(text_styled(
+                if folders == 0 {
+                    listing::size_text(bytes)
+                } else {
+                    format!(
+                        "{} in the files, folders not counted",
+                        listing::size_text(bytes)
+                    )
+                },
+                TextStyle::sans(LABEL),
+                TEXT_MUTED,
+            ));
+        }
+        let actions = if self.bin.is_some() {
+            vec![
+                button(format!("Put back {count}"), Some(Message::PutBack))
+                    .kind(ButtonKind::Primary)
+                    .el(),
+                button(
+                    format!("Delete {count} for good…"),
+                    Some(Message::AskDelete),
+                )
+                .kind(ButtonKind::Danger)
+                .el(),
+            ]
+        } else {
+            vec![
+                button(format!("Move {count} to the bin"), Some(Message::ToBin))
+                    .kind(ButtonKind::Regular)
+                    .el(),
+            ]
+        };
+        parts.push(row(SPACE_2, actions).el());
+        if let Some(notice) = &self.notice {
+            parts.push(text_styled(
+                notice.clone(),
+                TextStyle::sans(LABEL),
+                TEXT_MUTED,
+            ));
+        }
+        parts.push(text_styled(
+            "Ctrl or Shift and a click choose more or fewer; Escape none.",
+            TextStyle::sans(LABEL),
+            TEXT_MUTED,
+        ));
+        let details = scroll(column(SPACE_2, parts).el().padding(SPACE_4)).el();
+        match width {
+            Some(width) => details.width(width).background(SURFACE).el(),
+            None => details,
+        }
+    }
+
     fn status(&self) -> Element<Message> {
         let count = self.shown().len();
         if self.bin.is_some() {
@@ -1495,11 +1735,18 @@ impl Files {
     fn question(&self) -> Option<Element<Message>> {
         let (text, action) = match self.asking? {
             Asking::DeleteForGood => {
-                let (entry, _) = self.selection()?;
-                (
-                    format!("Delete “{}” for good? It cannot be put back.", entry.name),
-                    "Delete for good",
-                )
+                let chosen = self.chosen_entries();
+                let text = match chosen.as_slice() {
+                    [] => return None,
+                    [(entry, _)] => {
+                        format!("Delete “{}” for good? It cannot be put back.", entry.name)
+                    }
+                    many => format!(
+                        "Delete {} items for good? They cannot be put back.",
+                        many.len()
+                    ),
+                };
+                (text, "Delete for good")
             }
             Asking::EmptyBin => {
                 let count = self.bin.as_ref().map_or(0, Vec::len);
@@ -2006,6 +2253,85 @@ mod tests {
                 .unwrap();
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn choosing_many_and_acting_on_all() {
+        let _turn = DRAWING
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let root = std::env::temp_dir().join(format!("files-many-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let folder = root.join("work");
+        std::fs::create_dir_all(&folder).unwrap();
+        // SAFETY: tests take turns (DRAWING); no other one reads it.
+        unsafe { std::env::set_var("XDG_DATA_HOME", root.join("share")) };
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            std::fs::write(folder.join(name), name).unwrap();
+        }
+        let mut app = Files::new(&folder.join("a.txt"));
+        let with = |control: bool, shift: bool| {
+            ui::set_modifiers(ui::keys::Modifiers {
+                control,
+                shift,
+                ..Default::default()
+            })
+        };
+        // A Ctrl click adds one; a Shift click takes the run to it.
+        with(true, false);
+        app.update(Message::Select(2));
+        assert_eq!(app.chosen(), vec![0, 2]);
+        with(false, true);
+        app.update(Message::Select(3));
+        assert_eq!(app.chosen(), vec![2, 3]);
+        with(true, false);
+        app.update(Message::Select(0));
+        app.update(Message::Select(3));
+        assert_eq!(app.chosen(), vec![0, 2]);
+        with(false, false);
+        let pixels = render(
+            &app,
+            Size::new(920.0, 580.0),
+            &mut Fonts::new(),
+            &mut State::default(),
+        );
+        if let Ok(dir) = std::env::var("UI_PNG_DIR") {
+            let file = std::fs::File::create(format!("{dir}/files-many.png")).unwrap();
+            let mut encoder = png::Encoder::new(file, 920, 580);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&pixels)
+                .unwrap();
+        }
+
+        // All of them into the bin, and back with one Undo.
+        app.update(Message::ToBin);
+        assert_eq!(app.toasts.text(), Some("2 items moved to the bin"));
+        assert!(!folder.join("a.txt").exists() && !folder.join("c.txt").exists());
+        app.update(Message::Undo);
+        assert!(folder.join("a.txt").exists() && folder.join("c.txt").exists());
+
+        // Everything, then in the bin: put back, and deleted for good.
+        app.update(Message::SelectAll);
+        assert_eq!(app.chosen().len(), 4);
+        app.update(Message::ToBin);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+        app.update(Message::ShowBin);
+        app.update(Message::SelectAll);
+        app.update(Message::PutBack);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 4);
+        app.update(Message::Undo);
+        assert_eq!(app.shown().len(), 4);
+        app.update(Message::SelectAll);
+        app.update(Message::AskDelete);
+        assert_eq!(app.asking, Some(Asking::DeleteForGood));
+        app.update(Message::Confirmed);
+        assert!(app.shown().is_empty());
+        assert!(wastebin::list_in(&Files::bins()).is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

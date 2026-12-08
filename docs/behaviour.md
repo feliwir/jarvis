@@ -220,8 +220,10 @@ cannot be called back once sent. Ending a running program counts: what it held i
 
 - Click or tap selects one item. Ctrl+click adds or removes one, Shift+click selects a range.
   On touch, a long press starts selecting and further taps add or remove. Ctrl+A selects all,
-  Esc clears the selection. **Partly:** single selection in files.
-- Actions apply to the selection, and say how many: "Move 3 files to the bin".
+  Esc clears the selection. **Partly:** in files, with the mouse and keyboard (`ui::modifiers`
+  says what is held during a click); touch is a gap.
+- Actions apply to the selection, and say how many: "Move 3 files to the bin". **Today** in
+  files.
 - Selection survives a change of size class, of scale and of sort order.
 - **Clipboard:** Ctrl+C, Ctrl+X, Ctrl+V everywhere, with the same items in a menu and, on
   touch, from a long press. Cutting files moves them only when pasted; until then nothing
@@ -437,7 +439,7 @@ In the order the work depends on. Earlier entries unblock later ones.
 | 6 | **Done.** Approval of changing tools in the assistant; tools declare whether they only read; Stop | The assistant acting safely |
 | 7 | **Partly.** One running copy per program: opening again brings it forward | |
 | 8 | **Partly** (text; dragging is a gap). The clipboard (`wl_data_device`), then drag and drop | Copy and paste; dragging files |
-| 9 | Multiple selection; Ctrl+A, Shift and Ctrl clicks | Acting on many items |
+| 9 | **Partly** (files). Multiple selection; Ctrl+A, Shift and Ctrl clicks | Acting on many items |
 | 10 | The file chooser, handing over single files | Programs without broad access |
 | 11 | Asking for broader access; grants in Settings | Network, camera, location |
 | 12 | Notifications and their list | Telling the user about finished work |

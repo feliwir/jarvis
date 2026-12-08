@@ -35,6 +35,22 @@ pub use widget::*;
 /// How long the text caret is shown, then hidden.
 pub const CARET_BLINK: std::time::Duration = std::time::Duration::from_millis(530);
 
+thread_local! {
+    static MODIFIERS: std::cell::Cell<keys::Modifiers> = std::cell::Cell::default();
+}
+
+/// The modifier keys held now: for what a click does (Ctrl and Shift
+/// clicks add to a selection, see `docs/behaviour.md`).
+pub fn modifiers() -> keys::Modifiers {
+    MODIFIERS.get()
+}
+
+/// Says which modifier keys are held: the backend does this; tests do,
+/// to click with one.
+pub fn set_modifiers(modifiers: keys::Modifiers) {
+    MODIFIERS.set(modifiers);
+}
+
 /// Whether the caret is in its shown half of the blink now.
 pub fn caret_visible() -> bool {
     let now = std::time::SystemTime::now()

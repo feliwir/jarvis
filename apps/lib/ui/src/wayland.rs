@@ -1068,7 +1068,9 @@ impl<A: App + 'static> Dispatch<wl_keyboard::WlKeyboard, ()> for Window<A> {
                 let pressed = state == wl_keyboard::KeyState::Pressed;
                 window.last_input = serial;
                 window.handle_events(vec![Event::KeyCode { code: key, pressed }]);
-                if window.modifiers.update(key, pressed) || !pressed {
+                let modifier = window.modifiers.update(key, pressed);
+                crate::set_modifiers(window.modifiers);
+                if modifier || !pressed {
                     return;
                 }
                 let event = if let Some(special) = keys::key(key) {
@@ -1085,7 +1087,10 @@ impl<A: App + 'static> Dispatch<wl_keyboard::WlKeyboard, ()> for Window<A> {
                 };
                 window.handle_events(vec![event]);
             }
-            wl_keyboard::Event::Leave { .. } => window.modifiers = Modifiers::default(),
+            wl_keyboard::Event::Leave { .. } => {
+                window.modifiers = Modifiers::default();
+                crate::set_modifiers(window.modifiers);
+            }
             _ => {}
         }
     }
