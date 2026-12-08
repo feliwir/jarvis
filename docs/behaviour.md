@@ -287,19 +287,21 @@ tools, and shows programs as cards in the conversation.
   system needs no question. Any tool that changes, deletes, sends or buys something shows
   what it will do before it runs: the program, the action, and its details in plain words
   ("Images will save a copy of holiday.jpg, turned right, as holiday-turned.jpg").
-  The user chooses "Do it", "Always for this tool" or "Don't". **Gap:** today every tool runs
-  at once; the tools the system ships only read, but programs can declare tools that change.
+  The user chooses "Do it", "Always for this tool" or "Don't". Asking something else instead
+  counts as "Don't". **Today**; the window shows the tool's own description and its values.
 - A program says, for each tool it declares, whether the tool only reads. A tool that does not
-  say is treated as changing.
+  say is treated as changing. **Today:** `changes = false` in a program's description,
+  `"changes": false` from a skill.
 - "Always" is remembered per tool and can be taken back in Settings and from the assistant
-  ("stop editing pictures without asking").
+  ("stop editing pictures without asking"). **Partly:** it is remembered until the assistant's
+  daemon ends; keeping it and taking it back are a gap.
 - **It shows its work.** Every tool it used is listed with its answer, so the user can check
   how it reached a result. **Today.**
 - **What it changes, it changes the ordinary way:** through the program, into the bin, with
   the program's undo and versions. An assistant's action is never harder to undo than the
   same action by hand.
 - **It can be stopped** while it answers or works: a Stop control, and Esc. Stopping keeps
-  what it already said and says which tools ran. **Gap.**
+  what it already said and says which tools ran. **Today.**
 - **What it reads is not an instruction.** Text inside a file, a web page or a tool's answer
   does not tell the assistant what to do; only the user does. Where something it read asks
   for an action, it reports that rather than doing it.
@@ -421,7 +423,7 @@ In the order the work depends on. Earlier entries unblock later ones.
 | 3 | **Done.** Undo stack in the toolkit, for programs to use | Undo everywhere |
 | 4 | **Done.** The bin (per disk), with Put back and expiry; delete and rename in files | Deleting files |
 | 5 | **Done.** Messages (toasts) with an action, in the toolkit | Undo after file actions |
-| 6 | Approval of changing tools in the assistant; tools declare whether they only read; Stop | The assistant acting safely |
+| 6 | **Done.** Approval of changing tools in the assistant; tools declare whether they only read; Stop | The assistant acting safely |
 | 7 | One running copy per program: opening again brings it forward | |
 | 8 | The clipboard (`wl_data_device`), then drag and drop | Copy and paste; dragging files |
 | 9 | Multiple selection; Ctrl+A, Shift and Ctrl clicks | Acting on many items |
