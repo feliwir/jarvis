@@ -78,6 +78,9 @@ enum Message {
     FocusSearch,
     /// Read the folder again (F5).
     Reload,
+    /// Thumbnails a step larger (+1), smaller (−1), or as they were (0):
+    /// Ctrl+Plus, Ctrl+Minus, Ctrl+0.
+    Thumbnails(i32),
     /// The question asked was answered yes.
     Confirmed,
     /// Or no.
@@ -147,10 +150,16 @@ struct Files {
     /// where it was left.
     asked_for: bool,
     thumbs: gallery::Thumbnails,
+    /// Which of `THUMBNAILS` the list's thumbnails are.
+    thumbnail: usize,
 }
 
-/// The room for an entry's icon when some show a thumbnail.
-const THUMBNAIL: f64 = 32.0;
+/// The sizes of the list's thumbnails, the room for an entry's icon
+/// when some show one.
+const THUMBNAILS: [f64; 6] = [24.0, 32.0, 48.0, 64.0, 96.0, 128.0];
+
+/// The size they start at.
+const THUMBNAIL: usize = 1;
 
 /// Most changes Undo goes back through.
 const UNDO_MOST: usize = 50;
@@ -196,6 +205,7 @@ impl Files {
             toasts: ui::toast::Toasts::new(),
             asked_for: false,
             thumbs: gallery::Thumbnails::new(),
+            thumbnail: THUMBNAIL,
         };
         files.go(start);
         files.back.clear();
@@ -926,6 +936,15 @@ impl App for Files {
                     self.asking = Some(Asking::EmptyBin);
                 }
             }
+            Message::Thumbnails(step) => {
+                self.thumbnail = match step {
+                    0 => THUMBNAIL,
+                    _ => self
+                        .thumbnail
+                        .saturating_add_signed(step as isize)
+                        .min(THUMBNAILS.len() - 1),
+                };
+            }
             Message::Confirmed => self.confirmed(),
             Message::Cancelled => self.asking = None,
         }
@@ -935,7 +954,8 @@ impl App for Files {
         self.toasts.tick() | self.thumbs.tick()
     }
 
-    /// The folder shown, whether hidden files are, and the one selected.
+    /// The folder shown, whether hidden files are, the one selected, and
+    /// how large thumbnails are.
     fn kept(&self) -> Option<String> {
         let selected = self
             .selection()
@@ -943,21 +963,28 @@ impl App for Files {
             .map(|(entry, _)| entry.name)
             .unwrap_or_default();
         Some(format!(
-            "folder\t{}\nhidden\t{}\nselected\t{selected}\n",
+            "folder\t{}\nhidden\t{}\nselected\t{selected}\nthumbnails\t{}\n",
             self.folder.display(),
-            u8::from(self.hidden)
+            u8::from(self.hidden),
+            THUMBNAILS[self.thumbnail]
         ))
     }
 
     fn restore(&mut self, kept: &str) {
-        if self.asked_for {
-            return;
-        }
         let field = |name: &str| {
             kept.lines()
                 .find_map(|line| line.strip_prefix(name)?.strip_prefix('\t'))
                 .unwrap_or_default()
         };
+        // The size is kept wherever it starts.
+        if let Ok(size) = field("thumbnails").parse::<f64>()
+            && let Some(index) = THUMBNAILS.iter().position(|&s| s == size)
+        {
+            self.thumbnail = index;
+        }
+        if self.asked_for {
+            return;
+        }
         let folder = PathBuf::from(field("folder"));
         if !folder.is_dir() {
             return;
@@ -1038,6 +1065,22 @@ impl App for Files {
                     modifiers,
                     character,
                 } if modifiers.control && matches!(character, 'z' | 'Z') => Some(Message::Undo),
+                Event::Chord {
+                    modifiers,
+                    character,
+                } if modifiers.control && matches!(character, '+' | '=') => {
+                    Some(Message::Thumbnails(1))
+                }
+                Event::Chord {
+                    modifiers,
+                    character,
+                } if modifiers.control && matches!(character, '-' | '_') => {
+                    Some(Message::Thumbnails(-1))
+                }
+                Event::Chord {
+                    modifiers,
+                    character,
+                } if modifiers.control && *character == '0' => Some(Message::Thumbnails(0)),
                 Event::Chord {
                     modifiers,
                     character,
@@ -1340,7 +1383,7 @@ impl Files {
         // Rows grow for thumbnails when any has one. They are asked for
         // from the last, so the first, at the top, are made first.
         let room = if shown.iter().any(|e| self.has_thumbnail(e)) {
-            THUMBNAIL
+            THUMBNAILS[self.thumbnail]
         } else {
             ICON
         };
@@ -2270,7 +2313,7 @@ mod tests {
         // Every thumbnail asked for is made: the list's and the details'.
         assert!(!app.thumbs.busy());
         for entry in entries.iter().filter(|e| app.has_thumbnail(e)) {
-            let key = gallery::Key::whole(&entry.path, THUMBNAIL);
+            let key = gallery::Key::whole(&entry.path, THUMBNAILS[THUMBNAIL]);
             assert!(
                 matches!(app.thumbs.get(&key), gallery::Thumb::Ready(_)),
                 "{}",
@@ -2278,7 +2321,7 @@ mod tests {
             );
         }
         // Its shape kept: the wide picture is wide in the list too.
-        let wide = gallery::Key::whole(root.join("green.png"), THUMBNAIL);
+        let wide = gallery::Key::whole(root.join("green.png"), THUMBNAILS[THUMBNAIL]);
         let gallery::Thumb::Ready(made) = app.thumbs.get(&wide) else {
             panic!("the picture's thumbnail");
         };
@@ -2296,6 +2339,32 @@ mod tests {
                 .unwrap();
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn thumbnails_grow_and_shrink_and_are_remembered() {
+        let mut app = Files::new(Path::new("/"));
+        assert_eq!(THUMBNAILS[app.thumbnail], 32.0);
+        app.update(Message::Thumbnails(1));
+        app.update(Message::Thumbnails(1));
+        assert_eq!(THUMBNAILS[app.thumbnail], 64.0);
+        for _ in 0..10 {
+            app.update(Message::Thumbnails(1));
+        }
+        assert_eq!(THUMBNAILS[app.thumbnail], 128.0);
+        let kept = app.kept().unwrap();
+        app.update(Message::Thumbnails(0));
+        assert_eq!(THUMBNAILS[app.thumbnail], 32.0);
+        for _ in 0..10 {
+            app.update(Message::Thumbnails(-1));
+        }
+        assert_eq!(THUMBNAILS[app.thumbnail], 24.0);
+        // Started again, even on a folder asked for, they are as large as
+        // they were left.
+        let mut again = Files::new(Path::new("/"));
+        again.asked_for = true;
+        again.restore(&kept);
+        assert_eq!(THUMBNAILS[again.thumbnail], 128.0);
     }
 
     #[test]

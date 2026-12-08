@@ -388,9 +388,10 @@ the key alone; it never gives a standard key another meaning.
 **Partly.** Every program closes with Ctrl+W and ends with Ctrl+Q (the toolkit does it; the
 terminal leaves them to the shell, `App::takes_every_key`). Ctrl+Z, X, C, V and A work in text
 fields, the editor and files; Esc as listed. Files has Ctrl+F, Ctrl+L, F2, F5, Delete,
-Shift+Delete and Alt+Left/Right; the assistant Ctrl+N for a new conversation. A shortcut a
-text field has no use for reaches its window. **Gap:** menus showing the keys, Ctrl+P,
-Ctrl+comma, Ctrl+Plus and Minus, tabs, F1 and F10.
+Shift+Delete and Alt+Left/Right, and Ctrl+Plus, Minus and 0 for the size of its thumbnails;
+the assistant Ctrl+N for a new conversation. A shortcut a text field has no use for reaches its
+window. **Gap:** menus showing the keys, Ctrl+P, Ctrl+comma, Ctrl+Plus and Minus elsewhere,
+tabs, F1 and F10.
 
 - Super belongs to the shell ([Input](design.md#input)).
 - Every shortcut is shown beside its action in menus, so it can be learnt.
