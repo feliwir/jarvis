@@ -1,0 +1,9 @@
+[package]
+name = "wastebin"
+description = "The bin: deleted files kept to put back, as freedesktop's trash keeps them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc = "0.2"
