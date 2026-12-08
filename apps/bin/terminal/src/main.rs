@@ -68,6 +68,11 @@ impl App for Terminal {
     fn wake_fds(&self) -> Vec<std::os::fd::RawFd> {
         vec![self.session.borrow().fd()]
     }
+
+    /// Ctrl+W and Ctrl+Q are the shell's.
+    fn takes_every_key(&self) -> bool {
+        true
+    }
 }
 
 fn main() {

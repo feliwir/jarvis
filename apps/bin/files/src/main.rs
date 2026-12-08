@@ -73,6 +73,11 @@ enum Message {
     AskEmpty,
     /// Select every file and folder shown.
     SelectAll,
+    /// The keys to the path (Ctrl+L) or the search (Ctrl+F).
+    FocusPath,
+    FocusSearch,
+    /// Read the folder again (F5).
+    Reload,
     /// The question asked was answered yes.
     Confirmed,
     /// Or no.
@@ -682,8 +687,13 @@ impl Files {
                 let mut gone = Vec::new();
                 let mut problem = None;
                 for (entry, binned) in self.chosen_entries() {
-                    let Some(binned) = binned else { continue };
-                    match wastebin::delete_for_good(&binned) {
+                    let deleted = match &binned {
+                        Some(binned) => wastebin::delete_for_good(binned),
+                        // Shift+Delete: not into the bin.
+                        None if entry.folder && !entry.link => std::fs::remove_dir_all(&entry.path),
+                        None => std::fs::remove_file(&entry.path),
+                    };
+                    match deleted {
                         Ok(()) => gone.push((entry.name, binned)),
                         Err(error) => {
                             problem = Some(format!("Could not delete “{}”: {error}.", entry.name));
@@ -693,7 +703,7 @@ impl Files {
                 // What is gone cannot be put back by Undo either.
                 for done in &mut self.done {
                     if let Done::Binned(binned) = done {
-                        binned.retain(|b| !gone.iter().any(|(_, g)| g == b));
+                        binned.retain(|b| !gone.iter().any(|(_, g)| g.as_ref() == Some(b)));
                     }
                 }
                 self.done
@@ -785,6 +795,9 @@ impl App for Files {
                 self.extend(index)
             }
             Message::SelectAll => self.select_all(),
+            Message::FocusPath => ui::focus("path"),
+            Message::FocusSearch => ui::focus("search"),
+            Message::Reload => self.refresh(None),
             Message::Select(index) if self.bin.is_some() => self.select(index),
             Message::Select(index) => {
                 if self.selected == Some(index) {
@@ -894,12 +907,9 @@ impl App for Files {
                 self.show_bin();
             }
             Message::PutBack => self.put_back(),
+            // In the bin, or (Shift+Delete) without it.
             Message::AskDelete => {
-                if self
-                    .chosen_entries()
-                    .iter()
-                    .any(|(_, binned)| binned.is_some())
-                {
+                if !self.chosen().is_empty() {
                     self.asking = Some(Asking::DeleteForGood);
                 }
             }
@@ -1002,7 +1012,12 @@ impl App for Files {
                 Event::Key(Key::Escape) if asking => Some(Message::Cancelled),
                 Event::Key(Key::Enter) if !asking => Some(Message::OpenSelected),
                 Event::Key(Key::Backspace) => Some(Message::Up),
-                Event::Key(Key::Delete) if in_bin => Some(Message::AskDelete),
+                Event::Key(Key::Delete) if in_bin || ui::modifiers().shift => {
+                    Some(Message::AskDelete)
+                }
+                Event::Key(Key::Left) if ui::modifiers().alt => Some(Message::Back),
+                Event::Key(Key::Right) if ui::modifiers().alt => Some(Message::Forward),
+                Event::Key(Key::Function(5)) => Some(Message::Reload),
                 Event::Key(Key::Delete) => Some(Message::ToBin),
                 Event::Key(Key::Function(2)) if !in_bin => Some(Message::StartRename),
                 Event::Key(Key::Escape) if over || many => Some(Message::Deselect),
@@ -1020,6 +1035,18 @@ impl App for Files {
                     character,
                 } if modifiers.control && matches!(character, 'a' | 'A') => {
                     Some(Message::SelectAll)
+                }
+                Event::Chord {
+                    modifiers,
+                    character,
+                } if modifiers.control && matches!(character, 'l' | 'L') => {
+                    Some(Message::FocusPath)
+                }
+                Event::Chord {
+                    modifiers,
+                    character,
+                } if modifiers.control && matches!(character, 'f' | 'F') => {
+                    Some(Message::FocusSearch)
                 }
                 _ => None,
             },
@@ -1170,11 +1197,13 @@ impl Files {
             ),
             text_input(self.typed_path.clone(), "Path", Message::EditPath)
                 .on_submit(Message::GoToTyped)
+                .named("path")
                 .el()
                 .grow(1.0),
         ];
         let search = text_input(self.query.clone(), "Search names…", Message::EditQuery)
             .on_submit(Message::Search)
+            .named("search")
             .el();
         let hidden = tool(
             if self.hidden {

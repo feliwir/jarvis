@@ -902,6 +902,7 @@ pub struct TextInput<M> {
     style: TextStyle,
     laid: Option<gfx::Text>,
     autofocus: bool,
+    name: Option<&'static str>,
 }
 
 pub fn text_input<M: Clone + 'static>(
@@ -919,6 +920,7 @@ pub fn text_input<M: Clone + 'static>(
         style: TextStyle::sans(BODY),
         laid: None,
         autofocus: false,
+        name: None,
     }
 }
 
@@ -934,6 +936,13 @@ impl<M: Clone + 'static> TextInput<M> {
     /// out gives them back to the window.
     pub fn on_escape(mut self, message: M) -> Self {
         self.on_escape = Some(message);
+        self
+    }
+
+    /// Names the field, so the program can give it the keys with
+    /// [`crate::focus`].
+    pub fn named(mut self, name: &'static str) -> Self {
+        self.name = Some(name);
         self
     }
 
@@ -977,7 +986,8 @@ impl<M: Clone + 'static> Widget<M> for TextInput<M> {
             None => true,
             Some(focus) => new && focus.len() < path.len() && path.starts_with(focus),
         };
-        if self.autofocus && free {
+        let asked = self.name.is_some_and(crate::focus_asked);
+        if (self.autofocus && free) || asked {
             cx.state.focus = Some(path.clone());
             let len = self.value.len();
             cx.state.get::<Editing>(path).cursor = len;
@@ -1608,6 +1618,20 @@ impl<M: 'static> Widget<M> for OnKeys<M> {
             return false;
         }
         let took = self.child.event(event, cx, &child_path(path, 0));
+        // A shortcut the field with the keys has no use for is the
+        // window's (Ctrl+N while typing a question); plain keys are not,
+        // so that Backspace in an empty field stays there.
+        let shortcut = matches!(
+            event,
+            Event::Chord { .. } | Event::Key(Key::Escape | Key::Function(_))
+        );
+        if !took
+            && shortcut
+            && let Some(message) = (self.handler)(event)
+        {
+            cx.messages.push(message);
+            return true;
+        }
         // A press outside any text field gives the keys back to us.
         if matches!(event, Event::PointerDown(_)) && cx.state.focus.is_none() {
             cx.state.focus = Some(path.clone());

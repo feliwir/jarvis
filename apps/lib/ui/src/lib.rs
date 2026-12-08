@@ -51,6 +51,27 @@ pub fn set_modifiers(modifiers: keys::Modifiers) {
     MODIFIERS.set(modifiers);
 }
 
+thread_local! {
+    static FOCUS_ASKED: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Gives the keys to the text field named `name` (see
+/// [`TextInput::named`](widget::TextInput::named)) when the view is next
+/// laid out: Ctrl+L to the path, Ctrl+F to the search.
+pub fn focus(name: &'static str) {
+    FOCUS_ASKED.set(Some(name));
+}
+
+/// Whether the field named `name` was asked to take the keys; asking
+/// again is needed after it does.
+pub(crate) fn focus_asked(name: &str) -> bool {
+    let asked = FOCUS_ASKED.get() == Some(name);
+    if asked {
+        FOCUS_ASKED.set(None);
+    }
+    asked
+}
+
 /// Whether the caret is in its shown half of the blink now.
 pub fn caret_visible() -> bool {
     let now = std::time::SystemTime::now()
@@ -379,6 +400,14 @@ pub trait App {
     /// The program is ending (its window closed): the last moment to keep
     /// what is not kept yet, such as a draft. Its state is kept after.
     fn closing(&mut self) {}
+
+    /// Whether the program takes every key itself, as a terminal passes
+    /// them on to what runs in it: then the toolkit's standard keys
+    /// (Ctrl+W closes the window, Ctrl+Q ends the program; see
+    /// `docs/behaviour.md`, "Keyboard") are left to it.
+    fn takes_every_key(&self) -> bool {
+        false
+    }
 }
 
 /// A view laid out at a size: built, laid out, ready to draw and to take

@@ -506,6 +506,11 @@ impl App for Assistant {
         .el();
         on_keys(window, |event| match event {
             Event::Key(Key::Escape) => Some(Message::Stop),
+            // A new conversation.
+            Event::Chord {
+                modifiers,
+                character,
+            } if modifiers.control && matches!(character, 'n' | 'N') => Some(Message::New),
             _ => None,
         })
     }

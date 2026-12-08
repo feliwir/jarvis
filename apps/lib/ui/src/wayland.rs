@@ -1078,6 +1078,21 @@ impl<A: App + 'static> Dispatch<wl_keyboard::WlKeyboard, ()> for Window<A> {
                 } else if let Some(character) = keys::text(key, window.modifiers) {
                     Event::Text(character.to_string())
                 } else if let Some(character) = keys::chord(key, window.modifiers) {
+                    // Ctrl+W closes the window and Ctrl+Q ends the program,
+                    // in every program but one that takes every key; and
+                    // not inside another program's window.
+                    let held = window.modifiers;
+                    if held.control
+                        && !held.alt
+                        && !held.logo
+                        && !held.shift
+                        && matches!(character.to_ascii_lowercase(), 'w' | 'q')
+                        && window.embedding.is_none()
+                        && !window.app.takes_every_key()
+                    {
+                        window.closed = true;
+                        return;
+                    }
                     Event::Chord {
                         modifiers: window.modifiers,
                         character,

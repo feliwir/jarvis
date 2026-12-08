@@ -385,6 +385,13 @@ the key alone; it never gives a standard key another meaning.
 | Esc | Cancel, close a menu or dialog, go back, clear a selection, stop the assistant |
 | F1 | Help for this program |
 
+**Partly.** Every program closes with Ctrl+W and ends with Ctrl+Q (the toolkit does it; the
+terminal leaves them to the shell, `App::takes_every_key`). Ctrl+Z, X, C, V and A work in text
+fields, the editor and files; Esc as listed. Files has Ctrl+F, Ctrl+L, F2, F5, Delete,
+Shift+Delete and Alt+Left/Right; the assistant Ctrl+N for a new conversation. A shortcut a
+text field has no use for reaches its window. **Gap:** menus showing the keys, Ctrl+P,
+Ctrl+comma, Ctrl+Plus and Minus, tabs, F1 and F10.
+
 - Super belongs to the shell ([Input](design.md#input)).
 - Every shortcut is shown beside its action in menus, so it can be learnt.
 - Shortcuts follow the key's meaning, not its place: Ctrl+Z is the key that types "z" in the
@@ -444,7 +451,7 @@ In the order the work depends on. Earlier entries unblock later ones.
 | 11 | Asking for broader access; grants in Settings | Network, camera, location |
 | 12 | Notifications and their list | Telling the user about finished work |
 | 13 | Work that continues after its window closes, shown in the top bar | Long copies, downloads |
-| 14 | The standard shortcuts in every program | |
+| 14 | **Partly.** The standard shortcuts in every program | |
 
 ## Open questions
 
