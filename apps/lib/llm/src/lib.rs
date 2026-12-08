@@ -343,6 +343,21 @@ impl Model {
         sampling: &Sampling,
         mut text: impl FnMut(&str),
     ) -> Result<(String, Report), String> {
+        self.reply_while(conversation, sampling, |piece| {
+            text(piece);
+            true
+        })
+    }
+
+    /// As [`reply`](Self::reply), but `text` says whether to go on: the
+    /// reply ends where it says no (the reader stopped it), with what was
+    /// written so far.
+    pub fn reply_while(
+        &self,
+        conversation: &mut Conversation,
+        sampling: &Sampling,
+        mut text: impl FnMut(&str) -> bool,
+    ) -> Result<(String, Report), String> {
         let opening = self.encode("<|im_start|>assistant\n")?;
         conversation.tokens.extend(opening);
         let mut sampler = Sampler::new(sampling);
@@ -365,9 +380,12 @@ impl Model {
                 && so_far.len() > printed
                 && so_far.is_char_boundary(printed)
             {
-                text(&so_far[printed..]);
+                let go_on = text(&so_far[printed..]);
                 printed = so_far.len();
                 decoded = so_far;
+                if !go_on {
+                    break;
+                }
             }
             let logits = self.process(conversation)?;
             next = sampler.sample(&logits);

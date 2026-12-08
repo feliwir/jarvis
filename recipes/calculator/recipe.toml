@@ -31,6 +31,7 @@ parameters = { expression = "The calculation with + - * / ( ) and %, like 12*(3+
 # library): it runs `calculator --print` and reads what it prints.
 [app.tools.calculate]
 description = "Works out a calculation exactly and gives its result. Use it for any arithmetic, even simple sums, percentages or unit prices, instead of working it out yourself."
+changes = false
 args = ["--print", "--", "{expression}"]
 parameters = { expression = "The calculation with + - * / ( ) and %, like 12*(3+4) or 250*15%, without thousands separators" }
 # The chat shows the program itself with the answer, opened this way.

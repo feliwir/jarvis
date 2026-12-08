@@ -36,11 +36,14 @@
 //! answer for the assistant instead of opening a window (the weather for
 //! a place, say). They are written like actions; the program is run with
 //! the arguments, without a terminal or input, and what it prints is the
-//! answer. The assistant sees each one as a tool of its own:
+//! answer. The assistant sees each one as a tool of its own. A tool that
+//! changes nothing says so (`changes = false`); any other runs only once
+//! the user consents (`docs/behaviour.md`, "The assistant"):
 //!
 //! ```toml
 //! [tools.forecast]
 //! description = "The weather now and for the coming days at a place"
+//! changes = false
 //! args = ["--report", "--place={place}"]
 //! parameters = { place = "The town or city" }
 //! show = "place"
@@ -132,6 +135,11 @@ pub struct Action {
     /// The parameters that may be left out.
     #[serde(default)]
     pub optional: Vec<String>,
+    /// For a tool: whether it changes something (a file, a setting,
+    /// anything sent). `false` lets the assistant run it without asking;
+    /// a tool that does not say is taken to change something.
+    #[serde(default)]
+    pub changes: Option<bool>,
     /// For a tool: the action whose window the chat shows with the
     /// answer, given the same values.
     #[serde(default)]
@@ -348,6 +356,9 @@ impl App {
                 .map_err(|why| format!("action {name}: {why}"))?;
             if action.show.is_some() {
                 return Err(format!("action {name}: only tools show an action"));
+            }
+            if action.changes.is_some() {
+                return Err(format!("action {name}: only tools say whether they change"));
             }
         }
         for (name, tool) in &app.tools {

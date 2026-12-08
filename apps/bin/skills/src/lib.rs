@@ -13,6 +13,9 @@ pub struct Tool {
     pub name: &'static str,
     pub description: &'static str,
     pub parameters: Value,
+    /// Whether it changes something (files, settings, anything sent):
+    /// then it runs only once the user consents.
+    pub changes: bool,
     pub run: fn(&Value) -> Result<String, String>,
 }
 
@@ -30,6 +33,7 @@ pub struct Made {
     /// is called (by its name), if any: the model is told then not to
     /// repeat what it shows.
     pub shows: Option<String>,
+    pub changes: bool,
     pub run: Box<Run>,
 }
 
@@ -40,6 +44,7 @@ impl From<Tool> for Made {
             description: tool.description.into(),
             parameters: tool.parameters,
             shows: None,
+            changes: tool.changes,
             run: Box::new(tool.run),
         }
     }
@@ -87,6 +92,9 @@ pub fn serve_made(tools: Vec<Made>) -> ! {
                 });
                 if let Some(program) = &tool.shows {
                     described["shows"] = json!(program);
+                }
+                if !tool.changes {
+                    described["changes"] = json!(false);
                 }
                 described
             })

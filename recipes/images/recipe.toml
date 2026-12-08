@@ -41,6 +41,7 @@ parameters = { name = "The person's name, or the start of it" }
 # library): it runs `images --details` and reads what it prints.
 [app.tools.details]
 description = "What a picture or photo is: its size in pixels, kind, file size, and from its EXIF when it was taken, with which camera and lens, the exposure, and where (GPS). Use it for any question about a picture file."
+changes = false
 args = ["--details", "--", "{picture}"]
 parameters = { picture = "The picture, as a full path like /home/user/photo.jpg" }
 # The chat shows the picture itself with the answer.
@@ -48,12 +49,15 @@ show = "open"
 
 [app.tools.edit]
 description = "Turn, mirror or crop a picture, saved as a copy beside it (\"photo (edited).jpg\"); the picture itself stays as it is. Mirroring is done first, then turning, then cropping. A JPEG that is only turned or mirrored loses no quality. Says where the copy is."
+# It writes a file: the assistant asks the user first.
+changes = true
 args = ["--turn={turn}", "--mirror={mirror}", "--crop={crop}", "--", "{picture}"]
 parameters = { picture = "The picture, as a full path like /home/user/photo.jpg", turn = "right (clockwise), left or around", mirror = "sideways (left and right swapped) or upside-down", crop = "The shape to crop its middle to: square, or a width:height ratio like 4:3, 16:9 or 9:16" }
 optional = ["turn", "mirror", "crop"]
 
 [app.tools.find]
 description = "Find the user's photos in the photo library: those a person (a contact) is in, those whose description holds words, in a folder, or taken in a period; any of these together. Lists at most 30, newest first, with when each was taken and its path, and says how many there are. A person counts only where the user confirmed their face; the answer says when there may be more, not confirmed."
+changes = false
 args = ["--find", "--person={person}", "--words={words}", "--folder={folder}", "--from={from}", "--to={to}"]
 parameters = { person = "A contact's name, or the start of it", words = "Words the photos' descriptions hold, like beach sunset", folder = "Only photos in this folder or below, as a full path", from = "Taken in this period or later: 2025, 2025-06 or 2025-06-14", to = "Taken in this period or earlier: 2025, 2025-06 or 2025-06-14" }
 optional = ["person", "words", "folder", "from", "to"]

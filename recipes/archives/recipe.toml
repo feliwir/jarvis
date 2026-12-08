@@ -46,6 +46,7 @@ parameters = { path = "The file or folder to pack, as a full path", archive = "T
 # library): it runs `archives --list` and reads what it prints.
 [app.tools.contents]
 description = "What an archive (zip, 7z, tar, tar.gz, tar.xz...) holds: its files and folders with their sizes, and how big it is packed and unpacked, without extracting it. Use it for any question about what is inside an archive."
+changes = false
 args = ["--list", "--", "{archive}"]
 parameters = { archive = "The archive, as a full path like /home/user/photos.zip" }
 # The chat shows the program itself with the answer, opened this way.

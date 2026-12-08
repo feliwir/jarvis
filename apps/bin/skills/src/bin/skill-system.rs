@@ -36,12 +36,14 @@ fn main() {
             name: "list_programs",
             description: "Lists the programs running on the system, with their process ids.",
             parameters: no_parameters(),
+            changes: false,
             run: list_programs,
         },
         Tool {
             name: "system_status",
             description: "Reports how long the system has been up and how much memory is free.",
             parameters: no_parameters(),
+            changes: false,
             run: system_status,
         },
     ])

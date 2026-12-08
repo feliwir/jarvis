@@ -9,7 +9,10 @@
 /// The description is a JSON array of tool descriptions, each
 /// `{"name": ..., "description": ..., "parameters": <JSON Schema>}`, and
 /// `"shows": <program name>` for a tool after which a window asking shows
-/// that program with the answer (see `assistant::SHOWS_PROGRAMS`).
+/// that program with the answer (see `assistant::SHOWS_PROGRAMS`), and
+/// `"changes": false` for a tool that changes nothing (it reads, or shows
+/// something): any other tool runs only with the user's consent (see
+/// `assistant::WAITING`).
 pub const DESCRIBE: u64 = 1;
 /// Data: `{"name": ..., "arguments": {...}}` → `[OK or FAILED]`, data: the
 /// result as text for the model to read.

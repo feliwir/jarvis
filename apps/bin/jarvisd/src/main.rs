@@ -14,7 +14,7 @@
 //! Started by init with an endpoint to serve on (slot `SLOT_SERVE`) and
 //! the audit stream (`SLOT_AUDIT`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -125,6 +125,13 @@ struct Daemon {
     /// The programs tools show with the answer, by tool (see
     /// `assistant::SHOWS_PROGRAMS`).
     shows: HashMap<String, String>,
+    /// The tools that change something: called only with the user's
+    /// consent, unless it was given for good (`always`, until the daemon
+    /// ends).
+    changing: HashSet<String>,
+    always: HashSet<String>,
+    /// Turns waiting for the user's consent, by conversation.
+    pending: HashMap<u64, Turn>,
     /// The instructions already processed, to start conversations from,
     /// and the text they were made from; made again when the tools change.
     base: Option<(String, Conversation)>,
@@ -201,25 +208,59 @@ fn tool_calls(reply: &str) -> Vec<Value> {
     calls
 }
 
+/// A question's turn: its calls, replies and what they gave, kept while
+/// a call waits for the user's consent (see `assistant::WAITING`).
+struct Turn {
+    id: u64,
+    flags: u64,
+    conversation: Conversation,
+    trace: String,
+    timing: String,
+    started: std::time::Instant,
+    /// Replies so far.
+    round: usize,
+    /// The last reply's tool calls, the next to make, and the answers of
+    /// those made.
+    calls: Vec<Value>,
+    next: usize,
+    results: String,
+    /// The user's answer about the next call, given.
+    decided: Option<u64>,
+}
+
+/// How a turn ended.
+enum Outcome {
+    Answered {
+        trace: String,
+        answer: String,
+    },
+    /// A call (a trace line) waits for the user's consent.
+    Waiting(String),
+}
+
 /// Passes on a reply's text while the model writes it, without its tool
 /// calls: text from a `<tool_call>` on is held back, and so is a `<` that
 /// may start one, until it is clear that it does not.
 struct Stream<'a> {
-    out: &'a mut dyn FnMut(&[u8]),
+    /// Passes bytes on; says whether the asker still reads.
+    out: &'a mut dyn FnMut(&[u8]) -> bool,
     /// The reply so far, and how much of it was passed on.
     round: String,
     sent: usize,
     /// A tool call began: nothing more of this reply is passed on.
     stopped: bool,
+    /// The asker stopped reading: the answer ends.
+    closed: bool,
 }
 
 const TOOL_CALL: &str = "<tool_call>";
 
 impl Stream<'_> {
-    fn text(&mut self, piece: &str) {
+    /// Takes more of the reply; says whether to go on.
+    fn text(&mut self, piece: &str) -> bool {
         self.round.push_str(piece);
         if self.stopped {
-            return;
+            return !self.closed;
         }
         let end = match self.round.find(TOOL_CALL) {
             Some(start) => {
@@ -232,6 +273,13 @@ impl Stream<'_> {
             },
         };
         self.send_to(end);
+        !self.closed
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        if !self.closed && !(self.out)(bytes) {
+            self.closed = true;
+        }
     }
 
     /// Passes on the reply up to `end`, leaving out leading white space.
@@ -239,7 +287,8 @@ impl Stream<'_> {
         let leading = self.round.len() - self.round.trim_start().len();
         let start = self.sent.max(leading);
         if start < end {
-            (self.out)(&self.round.as_bytes()[start..end]);
+            let bytes = self.round.as_bytes()[start..end].to_vec();
+            self.send(&bytes);
             self.sent = end;
         }
     }
@@ -252,7 +301,7 @@ impl Stream<'_> {
             let end = self.round.trim_end().len();
             self.send_to(end);
         } else if self.sent > 0 {
-            (self.out)(b"\n");
+            self.send(b"\n");
         }
         self.round.clear();
         self.sent = 0;
@@ -262,7 +311,7 @@ impl Stream<'_> {
     fn trace(&mut self, line: &str) {
         let mut bytes = vec![assistant::TRACE_MARK];
         bytes.extend_from_slice(line.as_bytes());
-        (self.out)(&bytes);
+        self.send(&bytes);
     }
 }
 
@@ -318,6 +367,13 @@ impl Daemon {
                 .and_then(|shows| shows.as_str().map(str::to_string))
             {
                 self.shows.insert(name.clone(), program);
+            }
+            // Changing, unless it says it does not.
+            let changes = tool
+                .as_object_mut()
+                .and_then(|fields| fields.remove("changes"));
+            if changes != Some(Value::Bool(false)) {
+                self.changing.insert(name.clone());
             }
             names.push(name);
             self.tool_schemas
@@ -381,77 +437,158 @@ impl Daemon {
         Ok(self.base.as_ref().expect("made above").1.clone())
     }
 
-    /// Answers a question in conversation `id`; returns the trace of tool
-    /// calls and the answer. Both also go to `out` as they are made, in
-    /// the form of a streamed answer (see `assistant::ASK`).
+    /// Answers a question in conversation `id`: the trace of tool calls
+    /// and the answer, or a call that waits for the user's consent. Both
+    /// also go to `out` as they are made, in the form of a streamed answer
+    /// (see `assistant::ASK`); `out` says whether the asker still reads.
     fn ask(
         &mut self,
         id: u64,
         question: &str,
         flags: u64,
-        out: &mut dyn FnMut(&[u8]),
-    ) -> Result<(String, String), String> {
-        let mut stream = Stream {
-            out,
-            round: String::new(),
-            sent: 0,
-            stopped: false,
-        };
+        out: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<Outcome, String> {
         self.model()?;
         let started = std::time::Instant::now();
-        let mut conversation = self.conversation(id)?;
-        let mut timing = format!(
+        // A question instead of a decision: what waited is not done.
+        let mut conversation = match self.pending.remove(&id) {
+            Some(turn) => self.leave(turn)?,
+            None => self.conversation(id)?,
+        };
+        let timing = format!(
             "conversation ready in {:.2} s",
             started.elapsed().as_secs_f64()
         );
-        let mut trace = String::new();
         self.loaded().add(
             &mut conversation,
             "user",
             &format!("{question}\n\n(It is now {}.)", now()),
         )?;
-        let mut answer = String::new();
-        for round in 0..=MAX_ROUNDS {
-            let (reply, report) =
-                self.loaded()
-                    .reply(&mut conversation, &self.sampling, |piece| {
-                        stream.text(piece)
-                    })?;
-            timing.push_str(&format!(
-                "; round {}: {} new tokens read in {:.2} s, {} written in {:.2} s",
-                round + 1,
-                report.prompt_tokens,
-                report.prompt_time.as_secs_f64(),
-                report.tokens,
-                (report.time - report.prompt_time).as_secs_f64()
-            ));
-            let calls = tool_calls(&reply);
-            stream.end_round(!calls.is_empty() && round < MAX_ROUNDS);
-            if calls.is_empty() || round == MAX_ROUNDS {
-                answer = reply;
-                break;
-            }
-            let mut results = String::new();
+        let turn = Turn {
+            id,
+            flags,
+            conversation,
+            trace: String::new(),
+            timing,
+            started,
+            round: 0,
+            calls: Vec::new(),
+            next: 0,
+            results: String::new(),
+            decided: None,
+        };
+        self.run(turn, out)
+    }
+
+    /// Goes on with the turn of conversation `id` that waits, now that the
+    /// user has answered `choice` (see `assistant::DECIDE`).
+    fn decide(
+        &mut self,
+        id: u64,
+        choice: u64,
+        out: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<Outcome, String> {
+        self.model()?;
+        let mut turn = self
+            .pending
+            .remove(&id)
+            .ok_or("Nothing waits for an answer.")?;
+        turn.decided = Some(choice);
+        self.run(turn, out)
+    }
+
+    /// Ends a turn that waited and was not answered: the calls left are
+    /// not made. Returns its conversation, to go on with.
+    fn leave(&mut self, mut turn: Turn) -> Result<Conversation, String> {
+        for _ in turn.next..turn.calls.len() {
+            turn.results.push_str(
+                "<tool_response>\nNot done: the user asked something else instead of \
+                 consenting.\n</tool_response>\n",
+            );
+        }
+        self.loaded()
+            .add(&mut turn.conversation, "user", turn.results.trim_end())?;
+        Ok(turn.conversation)
+    }
+
+    /// Whether calling `name` needs the user's consent first.
+    fn asks_first(&self, name: &str) -> bool {
+        self.changing.contains(name) && !self.always.contains(name)
+    }
+
+    /// Makes a turn's calls and replies until it answers, waits for the
+    /// user's consent, or is stopped (the asker no longer reads).
+    fn run(
+        &mut self,
+        mut turn: Turn,
+        out: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<Outcome, String> {
+        let mut stream = Stream {
+            out,
+            round: String::new(),
+            sent: 0,
+            stopped: false,
+            closed: false,
+        };
+        let answer = loop {
+            // The calls of the last reply not made yet.
             let tools_started = std::time::Instant::now();
-            for call in &calls {
+            while turn.next < turn.calls.len() {
+                let call = turn.calls[turn.next].clone();
+                let name = call["name"].as_str().unwrap_or("?").to_string();
                 let line = format!(
-                    "{} {}\n",
-                    call["name"].as_str().unwrap_or("?"),
+                    "{name} {}",
                     call.get("arguments")
                         .map(Value::to_string)
                         .unwrap_or_default()
                 );
-                stream.trace(&line);
-                trace.push_str(&line);
-                // A long answer (a web page, a big file) would crowd out the
-                // conversation: each is cut to a budget of tokens.
-                let invoked = self.invoke(call);
+                let invoked = match (self.asks_first(&name), turn.decided.take()) {
+                    (false, _) => {
+                        stream.trace(&format!("{line}\n"));
+                        turn.trace.push_str(&format!("{line}\n"));
+                        self.invoke(&call)
+                    }
+                    (true, None) if turn.flags & assistant::ASKS_FIRST != 0 => {
+                        self.pending.insert(turn.id, turn);
+                        return Ok(Outcome::Waiting(line));
+                    }
+                    (true, None) => {
+                        stream.trace(&format!("{line}\n"));
+                        turn.trace.push_str(&format!("{line}\n"));
+                        Err(format!(
+                            "Not done: {name} changes something, and only the assistant's \
+                             window can ask the user to consent. Tell the user what you would \
+                             do, and that they can ask for it there."
+                        ))
+                    }
+                    // Not made, so not in the trace: the window shows the
+                    // answer the user gave.
+                    (true, Some(assistant::DONT)) => {
+                        turn.next += 1;
+                        turn.results.push_str(
+                            "<tool_response>\nNot done: the user chose not to. Do not try \
+                             again unless they ask.\n</tool_response>\n",
+                        );
+                        continue;
+                    }
+                    (true, Some(choice)) => {
+                        if choice == assistant::ALWAYS {
+                            self.always.insert(name.clone());
+                        }
+                        stream.trace(&format!("{line}\n"));
+                        turn.trace.push_str(&format!("{line}\n"));
+                        self.invoke(&call)
+                    }
+                };
+                turn.next += 1;
                 if let Err(why) = &invoked {
                     // Nothing it would have shown is shown.
                     let why = why.lines().next().unwrap_or("");
                     stream.trace(&format!("{}{why}\n", assistant::FAILED_MARK));
                 }
                 let failed = invoked.is_err();
+                // A long answer (a web page, a big file) would crowd out the
+                // conversation: each is cut to a budget of tokens.
                 let mut answer = self
                     .loaded()
                     .truncate_to_tokens(&invoked.unwrap_or_else(|why| why), TOOL_TOKENS);
@@ -460,12 +597,8 @@ impl Daemon {
                 // follow, but the answer need not tell it all again.
                 // Asked from elsewhere (a terminal), nothing is shown, and
                 // nothing the program would do there (a timer) happens.
-                if let Some(program) = call["name"]
-                    .as_str()
-                    .and_then(|n| self.shows.get(n))
-                    .filter(|_| !failed)
-                {
-                    answer.push_str(&if flags & assistant::SHOWS_PROGRAMS != 0 {
+                if let Some(program) = self.shows.get(&name).filter(|_| !failed) {
+                    answer.push_str(&if turn.flags & assistant::SHOWS_PROGRAMS != 0 {
                         format!(
                             "\n\n(The user sees this in the {program} program, shown live \
                              with your answer, where it runs. Do not repeat what it shows: \
@@ -480,22 +613,56 @@ impl Daemon {
                         )
                     });
                 }
-                results.push_str(&format!("<tool_response>\n{answer}\n</tool_response>\n"));
+                turn.results
+                    .push_str(&format!("<tool_response>\n{answer}\n</tool_response>\n"));
             }
-            timing.push_str(&format!(
-                "; tools in {:.2} s",
-                tools_started.elapsed().as_secs_f64()
+            if !turn.calls.is_empty() {
+                turn.timing.push_str(&format!(
+                    "; tools in {:.2} s",
+                    tools_started.elapsed().as_secs_f64()
+                ));
+                let results = std::mem::take(&mut turn.results);
+                self.loaded()
+                    .add(&mut turn.conversation, "user", results.trim_end())?;
+                turn.calls.clear();
+                turn.next = 0;
+            }
+            let (reply, report) =
+                self.loaded()
+                    .reply_while(&mut turn.conversation, &self.sampling, |piece| {
+                        stream.text(piece)
+                    })?;
+            turn.timing.push_str(&format!(
+                "; round {}: {} new tokens read in {:.2} s, {} written in {:.2} s",
+                turn.round + 1,
+                report.prompt_tokens,
+                report.prompt_time.as_secs_f64(),
+                report.tokens,
+                (report.time - report.prompt_time).as_secs_f64()
             ));
-            self.loaded()
-                .add(&mut conversation, "user", results.trim_end())?;
-        }
-        timing.push_str(&format!(
-            "; {:.2} s in all",
-            started.elapsed().as_secs_f64()
+            // Stopped, it ends here, with what it said.
+            let last = turn.round == MAX_ROUNDS || stream.closed;
+            turn.round += 1;
+            let calls = if last { Vec::new() } else { tool_calls(&reply) };
+            stream.end_round(!calls.is_empty());
+            if calls.is_empty() {
+                break reply;
+            }
+            turn.calls = calls;
+        };
+        turn.timing.push_str(&format!(
+            "; {:.2} s in all{}",
+            turn.started.elapsed().as_secs_f64(),
+            if stream.closed { ", stopped" } else { "" }
         ));
-        self.last_timing = timing;
-        self.conversations.insert(id, conversation);
-        Ok((trace, answer.trim().to_string()))
+        self.last_timing = turn.timing;
+        self.conversations.insert(turn.id, turn.conversation);
+        // A reply stopped in a tool call answers up to it.
+        let answer = answer.split(TOOL_CALL).next().unwrap_or("").trim();
+        Ok(Outcome::Answered {
+            trace: turn.trace,
+            answer: answer.to_string(),
+        })
     }
 
     /// The model, waiting for it to finish loading the first time.
@@ -598,6 +765,9 @@ fn main() {
         observations,
         skills: Vec::new(),
         shows: HashMap::new(),
+        changing: HashSet::new(),
+        always: HashSet::new(),
+        pending: HashMap::new(),
         tool_schemas: vec![json!({"type": "function", "function": {
             "name": "kernel_audit_summary",
             "description": "Counts what the kernel recorded since the assistant started: \
@@ -626,6 +796,7 @@ fn main() {
             assistant::STATUS => (assistant::OK, daemon.status()),
             assistant::RESET => {
                 daemon.conversations.remove(&conversation);
+                daemon.pending.remove(&conversation);
                 (assistant::OK, String::new())
             }
             assistant::REGISTER if message.badge == assistant::REGISTRY_BADGE => {
@@ -639,35 +810,42 @@ fn main() {
                 }
             }
             assistant::REGISTER => (assistant::DENIED, String::new()),
-            assistant::ASK => match String::from_utf8(message.data) {
-                Ok(question) if !question.trim().is_empty() => {
+            assistant::ASK | assistant::DECIDE => {
+                let question = String::from_utf8(message.data).unwrap_or_default();
+                if op == assistant::ASK && question.trim().is_empty() {
+                    if let Some(file) = message.cap {
+                        jarvis_native::cap_delete(file);
+                    }
+                    (assistant::BAD_REQUEST, String::new())
+                } else {
                     // With a file to stream to, the answer also goes there
-                    // as it is made; once the asker stops reading, no more.
+                    // as it is made; once the asker stops reading, no more,
+                    // and the answer stops.
                     let mut open = message.cap.is_some();
                     let mut out = |bytes: &[u8]| {
                         if let Some(file) = message.cap.filter(|_| open) {
                             open = jarvis_native::write_file(file, bytes).is_ok();
                         }
+                        open || message.cap.is_none()
                     };
-                    let answered = daemon.ask(conversation, question.trim(), flags, &mut out);
+                    let answered = if op == assistant::ASK {
+                        daemon.ask(conversation, question.trim(), flags, &mut out)
+                    } else {
+                        daemon.decide(conversation, flags, &mut out)
+                    };
                     if let Some(file) = message.cap {
                         jarvis_native::cap_delete(file);
                     }
                     match answered {
-                        Ok((trace, answer)) => {
+                        Ok(Outcome::Answered { trace, answer }) => {
                             trace_length = trace.len();
                             (assistant::OK, trace + &answer)
                         }
+                        Ok(Outcome::Waiting(call)) => (assistant::WAITING, call),
                         Err(error) => (assistant::FAILED, error),
                     }
                 }
-                _ => {
-                    if let Some(file) = message.cap {
-                        jarvis_native::cap_delete(file);
-                    }
-                    (assistant::BAD_REQUEST, String::new())
-                }
-            },
+            }
             _ => (assistant::BAD_REQUEST, String::new()),
         };
         // A reply longer than a message is cut at a character boundary.

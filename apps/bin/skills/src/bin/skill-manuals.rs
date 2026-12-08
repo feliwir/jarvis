@@ -270,6 +270,7 @@ fn main() {
                     "query": {"type": "string", "description": "A word to look for; empty lists all pages"}
                 }
             }),
+            changes: false,
             run: search_manuals,
         },
         Tool {
@@ -289,6 +290,7 @@ fn main() {
                 },
                 "required": ["page"]
             }),
+            changes: false,
             run: read_manual,
         },
     ])

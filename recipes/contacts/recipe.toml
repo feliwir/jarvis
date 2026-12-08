@@ -31,9 +31,11 @@ parameters = { name = "The person's name, or the start of it" }
 # with these arguments and reads what it prints.
 [app.tools.find]
 description = "Look up a person among the user's contacts by name or nickname (or an exact e-mail address or phone number): their e-mail addresses, phone numbers, addresses, birthday, note, and in how many photos they are. Use it for any question about someone the user knows."
+changes = false
 args = ["--find={name}"]
 parameters = { name = "The name, nickname, or start of a name; or an e-mail address or phone number" }
 
 [app.tools.list]
 description = "All of the user's contacts, by name, with their first e-mail address or phone number"
+changes = false
 args = ["--list"]

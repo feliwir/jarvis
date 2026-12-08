@@ -255,6 +255,8 @@ fn program_tools(taken: &[String]) -> Vec<Made> {
                 description: format!("{} (from the {} program)", tool.description, app.name),
                 parameters: json!({"type": "object", "properties": properties, "required": required}),
                 shows: tool.show.as_ref().map(|_| app.name.clone()),
+                // Changing, unless it says it does not.
+                changes: tool.changes != Some(false),
                 run: Box::new(move |arguments| run_tool(&app, &name, arguments)),
             });
         }
@@ -511,6 +513,7 @@ fn main() {
                     "query": {"type": "string", "description": "What to look for, like \"chat\" or \"editor\"; may be left out"}
                 }
             }),
+            changes: false,
             run: find_programs,
         },
         Tool {
@@ -535,6 +538,7 @@ fn main() {
                 },
                 "required": ["program"]
             }),
+            changes: false,
             run: open_program,
         },
         Tool {
@@ -546,6 +550,7 @@ fn main() {
                 "url",
                 "The address, like \"https://example.com/\" or \"google.com\"",
             )]),
+            changes: false,
             run: fetch_url,
         },
         Tool {
@@ -559,6 +564,7 @@ fn main() {
                 "command",
                 "The program and its arguments, as on a command line",
             )]),
+            changes: false,
             run: run_program,
         },
     ]

@@ -15,6 +15,11 @@
 //! values: the window hosts it (`ui::host`). "Open in …" moves it to the
 //! desktop as an ordinary window, as it is; a program that cannot move
 //! is opened anew there instead.
+//!
+//! A tool that changes something waits for the user (`docs/behaviour.md`,
+//! "The assistant"): the answer shows what it will do, and "Do it",
+//! "Always for this tool" or "Don't" goes on with it. Stop, or Escape,
+//! ends an answer where it is.
 
 use std::collections::BTreeMap;
 use std::os::fd::RawFd;
@@ -35,14 +40,33 @@ enum Turn {
         done: bool,
         /// Programs shown with it.
         cards: Vec<Card>,
+        /// A tool that changes something, waiting for the user's consent
+        /// or given it.
+        consent: Option<Consent>,
+        /// The user stopped it.
+        stopped: bool,
     },
     Problem(String),
+}
+
+/// A call that changes something, as the user is asked about it.
+struct Consent {
+    /// The program and what the tool does, in its own words.
+    program: String,
+    what: String,
+    /// Its values, by the parameters' names.
+    details: Vec<(String, String)>,
+    /// What the user said, once they did: a choice of `assistant::DECIDE`'s,
+    /// or none for a question asked instead.
+    answer: Option<Option<u64>>,
 }
 
 /// What the asking thread reports.
 enum Arrived {
     Tool(String),
     Text(String),
+    /// A tool that changes something waits for consent (its trace line).
+    Waiting(String),
     Done,
     #[cfg_attr(not(target_os = "redox"), allow(dead_code))]
     Failed(String),
@@ -68,6 +92,10 @@ enum Message {
     Guest(GuestId, GuestInput),
     /// Open a shown program on the desktop.
     Open(GuestId),
+    /// The user's answer to a tool waiting for consent.
+    Decide(u64),
+    /// End the answer where it is.
+    Stop,
 }
 
 /// Most programs running in the chat at once; older ones are closed and
@@ -95,15 +123,72 @@ impl Assistant {
         })
     }
 
-    /// The program a tool call (`name {arguments}`) shows, started.
-    fn show(&mut self, line: &str) -> Option<Card> {
-        let (name, arguments) = line.trim().split_once(' ').unwrap_or((line.trim(), "{}"));
-        let (app, tool) = self.apps.iter().find_map(|app| {
+    /// The program and its tool that a tool call's name names.
+    fn tool(&self, name: &str) -> Option<(&appinfo::App, &appinfo::Action)> {
+        self.apps.iter().find_map(|app| {
             app.tools.iter().find_map(|(tool_name, tool)| {
                 let called = format!("{}_{tool_name}", app.id).replace(['-', '.'], "_");
                 (called == name).then_some((app, tool))
             })
-        })?;
+        })
+    }
+
+    /// What a call (`name {arguments}`) waiting for consent will do, in
+    /// words: the program, what its tool does, and the values given.
+    fn consent(&self, line: &str) -> Consent {
+        let (name, arguments) = line.trim().split_once(' ').unwrap_or((line.trim(), "{}"));
+        let (program, what) = match self.tool(name) {
+            // Its first sentence says what it does.
+            Some((app, tool)) => {
+                let what = match tool.description.split_once(". ") {
+                    Some((first, _)) => format!("{first}."),
+                    None => tool.description.clone(),
+                };
+                (app.name.clone(), what)
+            }
+            None => (name.to_string(), String::new()),
+        };
+        let details = serde_json::from_str::<serde_json::Value>(arguments)
+            .ok()
+            .and_then(|arguments| {
+                Some(
+                    arguments
+                        .as_object()?
+                        .iter()
+                        .map(|(key, value)| {
+                            let value = match value {
+                                serde_json::Value::String(text) => text.clone(),
+                                other => other.to_string(),
+                            };
+                            (key.clone(), value)
+                        })
+                        .collect(),
+                )
+            })
+            .unwrap_or_default();
+        Consent {
+            program,
+            what,
+            details,
+            answer: None,
+        }
+    }
+
+    /// The consent the last answer waits for, if it does.
+    fn waiting(&mut self) -> Option<&mut Consent> {
+        match self.turns.last_mut() {
+            Some(Turn::Answer {
+                consent: Some(consent),
+                ..
+            }) if consent.answer.is_none() => Some(consent),
+            _ => None,
+        }
+    }
+
+    /// The program a tool call (`name {arguments}`) shows, started.
+    fn show(&mut self, line: &str) -> Option<Card> {
+        let (name, arguments) = line.trim().split_once(' ').unwrap_or((line.trim(), "{}"));
+        let (app, tool) = self.tool(name)?;
         let action = tool.show.clone()?;
         let arguments: serde_json::Value = serde_json::from_str(arguments).ok()?;
         let values: BTreeMap<String, String> = arguments
@@ -206,19 +291,47 @@ impl App for Assistant {
                     return;
                 }
                 self.draft.clear();
+                // Asking instead of answering: what waited is not done.
+                if let Some(consent) = self.waiting() {
+                    consent.answer = Some(None);
+                }
                 self.turns.push(Turn::Question(question.clone()));
                 self.turns.push(Turn::Answer {
                     tools: Vec::new(),
                     text: String::new(),
                     done: false,
                     cards: Vec::new(),
+                    consent: None,
+                    stopped: false,
                 });
                 let (sender, receiver) = mpsc::channel();
-                std::thread::spawn(move || ask(&question, &sender));
+                std::thread::spawn(move || ask(Asked::Question(question), &sender));
                 self.arriving = Some(receiver);
             }
+            Message::Decide(choice) => {
+                let Some(consent) = self.waiting() else {
+                    return;
+                };
+                consent.answer = Some(Some(choice));
+                if let Some(Turn::Answer { done, .. }) = self.turns.last_mut() {
+                    *done = false;
+                }
+                let (sender, receiver) = mpsc::channel();
+                std::thread::spawn(move || ask(Asked::Decision(choice), &sender));
+                self.arriving = Some(receiver);
+            }
+            Message::Stop => {
+                // The thread reading the answer notices nobody listens,
+                // and lets the daemon know by closing the stream.
+                if self.arriving.take().is_some()
+                    && let Some(Turn::Answer { done, stopped, .. }) = self.turns.last_mut()
+                {
+                    *done = true;
+                    *stopped = true;
+                }
+            }
             Message::New => {
-                if self.arriving.is_none() {
+                if self.arriving.is_none() && self.waiting().is_none() {
                     forget();
                     let shown: Vec<GuestId> = self.cards().map(|card| card.guest).collect();
                     if let Some(host) = self.host.as_mut() {
@@ -265,6 +378,15 @@ impl App for Assistant {
                     }
                 }
                 (Arrived::Text(more), Some(Turn::Answer { text, .. })) => text.push_str(&more),
+                (Arrived::Waiting(line), Some(Turn::Answer { .. })) => {
+                    let asked = self.consent(&line);
+                    if let Some(Turn::Answer { consent, done, .. }) = self.turns.last_mut() {
+                        *consent = Some(asked);
+                        *done = true;
+                    }
+                    self.arriving = None;
+                    break;
+                }
                 (Arrived::Done, Some(Turn::Answer { done, .. })) => {
                     *done = true;
                     self.arriving = None;
@@ -335,7 +457,23 @@ impl App for Assistant {
             );
         }
         let busy = self.arriving.is_some();
-        column(
+        let waiting = matches!(
+            self.turns.last(),
+            Some(Turn::Answer { consent: Some(consent), .. }) if consent.answer.is_none()
+        );
+        let ask = if busy {
+            button("Stop", Some(Message::Stop))
+                .kind(ButtonKind::Regular)
+                .el()
+        } else {
+            button(
+                "Ask",
+                (!self.draft.trim().is_empty()).then_some(Message::Send),
+            )
+            .kind(ButtonKind::Primary)
+            .el()
+        };
+        let window = column(
             0.0,
             vec![
                 title_bar(self.title()),
@@ -348,28 +486,28 @@ impl App for Assistant {
                     vec![
                         button(
                             "New",
-                            (!busy && !self.turns.is_empty()).then_some(Message::New),
+                            (!busy && !waiting && !self.turns.is_empty()).then_some(Message::New),
                         )
                         .kind(ButtonKind::Subtle)
                         .el(),
                         text_input(self.draft.clone(), "Ask Jarvis…", Message::Edit)
                             .on_submit(Message::Send)
+                            .on_escape(Message::Stop)
                             .autofocus()
                             .el()
                             .grow(1.0),
-                        button(
-                            if busy { "Thinking…" } else { "Ask" },
-                            (!busy && !self.draft.trim().is_empty()).then_some(Message::Send),
-                        )
-                        .kind(ButtonKind::Primary)
-                        .el(),
+                        ask,
                     ],
                 )
                 .el()
                 .padding(SPACE_4),
             ],
         )
-        .el()
+        .el();
+        on_keys(window, |event| match event {
+            Event::Key(Key::Escape) => Some(Message::Stop),
+            _ => None,
+        })
     }
 }
 
@@ -387,6 +525,8 @@ fn turn(turn: &Turn, host: Option<&Host>) -> Element<Message> {
             text,
             done,
             cards,
+            consent,
+            stopped,
         } => {
             let mut parts: Vec<Element<Message>> = tools
                 .iter()
@@ -397,7 +537,15 @@ fn turn(turn: &Turn, host: Option<&Host>) -> Element<Message> {
             } else {
                 text.trim().to_string()
             };
-            parts.push(label(shown));
+            if !shown.is_empty() {
+                parts.push(label(shown));
+            }
+            if *stopped {
+                parts.push(text_styled("Stopped.", TextStyle::sans(LABEL), TEXT_MUTED));
+            }
+            if let Some(consent) = consent {
+                parts.push(consent_card(consent));
+            }
             if let Some(host) = host {
                 parts.extend(cards.iter().map(|c| card(c, host)));
             }
@@ -412,6 +560,68 @@ fn turn(turn: &Turn, host: Option<&Host>) -> Element<Message> {
         }
         Turn::Problem(text) => text_styled(text.clone(), TextStyle::sans(BODY), RED[4]),
     }
+}
+
+/// A tool that changes something, as the user is asked about it: the
+/// program, what the tool does, the values it was given, and the three
+/// answers; once answered, what the answer was.
+fn consent_card(consent: &Consent) -> Element<Message> {
+    use jarvis_proto::assistant::{ALWAYS, DO_IT, DONT};
+    let mut parts = vec![text_styled(
+        format!("{} will change something", consent.program),
+        TextStyle::sans(BODY).semibold(),
+        TEXT,
+    )];
+    if !consent.what.is_empty() {
+        parts.push(label(consent.what.clone()));
+    }
+    for (name, value) in &consent.details {
+        parts.push(
+            row(
+                SPACE_2,
+                vec![
+                    text_styled(name.clone(), TextStyle::sans(LABEL), TEXT_MUTED).width(72.0),
+                    text_styled(value.clone(), TextStyle::sans(LABEL), TEXT).grow(1.0),
+                ],
+            )
+            .el(),
+        );
+    }
+    parts.push(match consent.answer {
+        None => row(
+            SPACE_2,
+            vec![
+                spacer(),
+                button("Don't", Some(Message::Decide(DONT)))
+                    .kind(ButtonKind::Regular)
+                    .el(),
+                button("Always for this tool", Some(Message::Decide(ALWAYS)))
+                    .kind(ButtonKind::Regular)
+                    .el(),
+                button("Do it", Some(Message::Decide(DO_IT)))
+                    .kind(ButtonKind::Primary)
+                    .el(),
+            ],
+        )
+        .el(),
+        Some(answer) => text_styled(
+            match answer {
+                Some(DO_IT) => "You let it, this once.",
+                Some(ALWAYS) => "You let it, and this tool from now on.",
+                Some(_) => "Not done: you said no.",
+                None => "Not done: you asked something else.",
+            },
+            TextStyle::sans(LABEL),
+            TEXT_MUTED,
+        ),
+    });
+    column(SPACE_2, parts)
+        .el()
+        .padding(SPACE_3)
+        .background(BACKGROUND)
+        .radius(RADIUS_SMALL)
+        .border(BORDER)
+        .el()
 }
 
 /// A program shown in an answer: its name, a way to open it on the
@@ -461,9 +671,18 @@ fn card(card: &Card, host: &Host) -> Element<Message> {
         .padding_xy(0.0, SPACE_2)
 }
 
-/// Asks the daemon `question` and reports what arrives.
+/// What the window says to the daemon: a question, or the user's answer
+/// about a tool waiting for consent.
+enum Asked {
+    Question(String),
+    Decision(u64),
+}
+
+/// Asks the daemon and reports what arrives, until nobody listens (the
+/// user stopped the answer): then it closes the stream, and the daemon
+/// stops.
 #[cfg(target_os = "redox")]
-fn ask(question: &str, report: &mpsc::Sender<Arrived>) {
+fn ask(asked: Asked, report: &mpsc::Sender<Arrived>) {
     use jarvis_proto::assistant;
     let Some(daemon) = jarvis_native::slot(jarvis_native::SLOT_ASSISTANT) else {
         let _ = report.send(Arrived::Failed(
@@ -486,15 +705,22 @@ fn ask(question: &str, report: &mpsc::Sender<Arrived>) {
         return;
     };
     let conversation = std::process::id() as u64;
-    let question = question.to_owned();
+    // It shows the programs tools name, with the answer, and asks the
+    // user before a tool that changes something.
+    let (words, data) = match asked {
+        Asked::Question(question) => (
+            [
+                assistant::ASK,
+                conversation,
+                assistant::SHOWS_PROGRAMS | assistant::ASKS_FIRST,
+                0,
+            ],
+            question.into_bytes(),
+        ),
+        Asked::Decision(choice) => ([assistant::DECIDE, conversation, choice, 0], Vec::new()),
+    };
     let asking = std::thread::spawn(move || {
-        let reply = jarvis_native::call_endpoint_passing(
-            daemon,
-            // It shows the programs tools name, with the answer.
-            [assistant::ASK, conversation, assistant::SHOWS_PROGRAMS, 0],
-            question.as_bytes(),
-            file,
-        );
+        let reply = jarvis_native::call_endpoint_passing(daemon, words, &data, file);
         // SAFETY: this thread's to close now; the reader then sees the end.
         unsafe { libc::close(writer) };
         reply
@@ -503,7 +729,8 @@ fn ask(question: &str, report: &mpsc::Sender<Arrived>) {
     // rest is the answer's text.
     let mut tool: Option<Vec<u8>> = None;
     let mut chunk = [0u8; 512];
-    loop {
+    let mut listened = true;
+    while listened {
         // SAFETY: reads into `chunk`.
         let n = unsafe { libc::read(reader, chunk.as_mut_ptr().cast(), chunk.len()) };
         if n <= 0 {
@@ -513,7 +740,8 @@ fn ask(question: &str, report: &mpsc::Sender<Arrived>) {
         for &byte in &chunk[..n as usize] {
             match &mut tool {
                 Some(line) if byte == b'\n' => {
-                    let _ = report.send(Arrived::Tool(String::from_utf8_lossy(line).into_owned()));
+                    let line = String::from_utf8_lossy(line).into_owned();
+                    listened &= report.send(Arrived::Tool(line)).is_ok();
                     tool = None;
                 }
                 Some(line) => line.push(byte),
@@ -522,7 +750,8 @@ fn ask(question: &str, report: &mpsc::Sender<Arrived>) {
             }
         }
         if !text.is_empty() {
-            let _ = report.send(Arrived::Text(String::from_utf8_lossy(&text).into_owned()));
+            let text = String::from_utf8_lossy(&text).into_owned();
+            listened &= report.send(Arrived::Text(text)).is_ok();
         }
     }
     // SAFETY: ours.
@@ -530,6 +759,10 @@ fn ask(question: &str, report: &mpsc::Sender<Arrived>) {
     match asking.join() {
         Ok(Ok(reply)) if reply.words[0] == assistant::OK => {
             let _ = report.send(Arrived::Done);
+        }
+        Ok(Ok(reply)) if reply.words[0] == assistant::WAITING => {
+            let call = String::from_utf8_lossy(&reply.data).into_owned();
+            let _ = report.send(Arrived::Waiting(call));
         }
         Ok(Ok(reply)) => {
             let _ = report.send(Arrived::Failed(format!(
@@ -546,7 +779,29 @@ fn ask(question: &str, report: &mpsc::Sender<Arrived>) {
 /// Elsewhere there is no daemon to ask: an answer that says so, streamed
 /// like a real one, so the window can be tried out.
 #[cfg(not(target_os = "redox"))]
-fn ask(question: &str, report: &mpsc::Sender<Arrived>) {
+fn ask(asked: Asked, report: &mpsc::Sender<Arrived>) {
+    let question = match asked {
+        // A question about turning a picture waits for consent, as the
+        // real one would.
+        Asked::Question(question) if question.to_lowercase().contains("turn") => {
+            let _ = report.send(Arrived::Text("I'll turn it.\n".into()));
+            let _ = report.send(Arrived::Waiting(
+                "images_edit {\"picture\":\"/root/Pictures/holiday.jpg\",\"turn\":\"right\"}"
+                    .into(),
+            ));
+            return;
+        }
+        Asked::Question(question) => question,
+        Asked::Decision(choice) => {
+            if choice != jarvis_proto::assistant::DONT {
+                let _ = report.send(Arrived::Tool(
+                    "images_edit {\"picture\":\"/root/Pictures/holiday.jpg\",\"turn\":\"right\"}"
+                        .into(),
+                ));
+            }
+            "turning a picture".into()
+        }
+    };
     let _ = report.send(Arrived::Tool(
         if question.to_lowercase().contains("weather") {
             "weather_forecast {\"place\":\"Wiesloch\"}".into()
@@ -558,7 +813,9 @@ fn ask(question: &str, report: &mpsc::Sender<Arrived>) {
         format!("This is not Jarvis, so nobody can answer “{question}”.").split_inclusive(' ')
     {
         std::thread::sleep(std::time::Duration::from_millis(60));
-        let _ = report.send(Arrived::Text(word.into()));
+        if report.send(Arrived::Text(word.into())).is_err() {
+            return;
+        }
     }
     let _ = report.send(Arrived::Done);
 }

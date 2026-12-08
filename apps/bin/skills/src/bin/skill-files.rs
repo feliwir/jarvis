@@ -61,6 +61,7 @@ fn main() {
                           only: / is the root, /bin holds the programs, /mnt/data is the data \
                           disk.",
             parameters: string_parameters(&[("path", "the directory, e.g. /bin or /mnt/data")]),
+            changes: false,
             run: list_directory,
         },
         Tool {
@@ -68,6 +69,7 @@ fn main() {
             description: "Reads a text file anywhere in the file system, up to 3000 bytes. \
                           Files cannot be changed.",
             parameters: string_parameters(&[("path", "the file, e.g. /etc/greeting")]),
+            changes: false,
             run: read_file,
         },
     ])

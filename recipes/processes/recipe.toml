@@ -32,6 +32,7 @@ optional = ["name"]
 # What the assistant can ask it, without a window (see the appinfo library).
 [app.tools.running]
 description = "The programs running on this computer right now, with their process ids and users, and the machine's uptime and free memory. Use it to answer which programs run or whether one runs. It never ends a program: to end one, the person does it in the Processes window shown with the answer."
+changes = false
 args = ["--list", "--filter={name}"]
 parameters = { name = "Part of the program's name, like vkcube or terminal; leave it out for all of them" }
 optional = ["name"]
