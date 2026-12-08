@@ -1,0 +1,68 @@
+[package]
+version = "0.0.1"
+description = "A PDF viewer, which also reads documents' text and pictures for the assistant"
+
+[source]
+# Jarvis's own: built from this repository.
+path = "apps/bin/pdf"
+
+[build]
+template = "cargo"
+
+[build.cargo]
+package = "pdf"
+
+# How it is found and opened (see the appinfo library): installed as
+# /share/apps/pdf.toml.
+[app]
+name = "PDF Viewer"
+description = "Read PDF documents a page at a time, zoomed as needed"
+keywords = ["pdf", "document", "viewer", "reader", "acrobat", "page"]
+exec = "pdf"
+window = true
+
+# What the assistant can open it showing (see the appinfo library).
+[app.actions.open]
+description = "Show a PDF document, at a page if asked"
+args = ["--pages={page}", "--", "{document}"]
+parameters = { document = "The document, as a full path like /home/user/report.pdf", page = "The page to show first, from 1" }
+optional = ["page"]
+# The file browser offers it for these.
+types = ["application/pdf"]
+
+# What the assistant can ask it, without a window: it runs `pdf` with
+# these arguments and reads what it prints.
+[app.tools.details]
+description = "What a PDF document is: its title, author, subject, how many pages and of what size, whether it holds text (or is only scanned pictures), and how many pictures are in it"
+changes = false
+args = ["--details", "--", "{document}"]
+parameters = { document = "The document, as a full path like /home/user/report.pdf" }
+# The chat shows the document with the answer.
+show = "open"
+
+[app.tools.text]
+description = "The text of a PDF document, page by page in reading order, to read, summarise, quote or answer questions about it. A long one is given in parts: the answer says which pages it holds and how to ask for the next ones."
+changes = false
+args = ["--text", "--pages={pages}", "--", "{document}"]
+parameters = { document = "The document, as a full path like /home/user/report.pdf", pages = "Only these pages, from 1: 3, 2-5 or 4- (all if left out)" }
+optional = ["pages"]
+
+[app.tools.images]
+description = "The pictures in a PDF document (photos, charts, scans): on which page, where on it and how large each is"
+changes = false
+args = ["--images", "--pages={pages}", "--", "{document}"]
+parameters = { document = "The document, as a full path like /home/user/report.pdf", pages = "Only these pages, from 1: 3, 2-5 or 4- (all if left out)" }
+optional = ["pages"]
+
+[app.tools.save_images]
+description = "Save the pictures in a PDF document as PNG files into a folder, to use elsewhere. Says where each went."
+# It writes files: the assistant asks the user first.
+changes = true
+args = ["--images", "--save-images={folder}", "--pages={pages}", "--", "{document}"]
+parameters = { document = "The document, as a full path like /home/user/report.pdf", folder = "The folder to save them in, as a full path", pages = "Only these pages, from 1: 3, 2-5 or 4- (all if left out)" }
+optional = ["pages"]
+
+# Thumbnails of documents for file browsers: their first page.
+[app.thumbnailer]
+types = ["application/pdf"]
+args = ["--thumbnail={size}", "--", "{file}", "{out}"]

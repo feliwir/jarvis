@@ -1,0 +1,20 @@
+[package]
+name = "pdf"
+description = "Shows PDF documents, and reads their text and pictures for the assistant"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+gfx = { path = "../../lib/gfx" }
+ui = { path = "../../lib/ui" }
+# Reading and drawing PDF files, all in Rust; its fonts and CMaps built
+# in, for documents that do not embed theirs.
+hayro = "0.10"
+# Writing thumbnails and the pictures in a document.
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+
+[build-dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+clap_mangen = "0.3.4"
