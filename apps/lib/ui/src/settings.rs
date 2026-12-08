@@ -37,7 +37,11 @@ pub mod thumbnails {
     /// Which of `SIZES` is nearest `size`.
     pub fn index(size: f64) -> usize {
         (0..SIZES.len())
-            .min_by(|&a, &b| (SIZES[a].0 - size).abs().total_cmp(&(SIZES[b].0 - size).abs()))
+            .min_by(|&a, &b| {
+                (SIZES[a].0 - size)
+                    .abs()
+                    .total_cmp(&(SIZES[b].0 - size).abs())
+            })
             .unwrap_or(0)
     }
 }

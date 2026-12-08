@@ -438,7 +438,7 @@ In the order the work depends on. Earlier entries unblock later ones.
 | 11 | A settings surface and assistant tools for scale, theme, text size, language, region (Settings has the scale and thumbnails) | Replaces the Super shortcuts |
 | 12 | String catalogue, runtime language change, region formats | Translation |
 | 13 | Fallback fonts per script; per-script line height | Non-Latin languages |
-| 14 | Keyboard layouts | Non-US keyboards |
+| 14 | Keyboard layouts (US, German and UK in Settings; more layouts, dead keys, the keymap sent to other programs) | Non-US keyboards |
 | 15 | Icon set | Rails, toolbars, compact title bars |
 | 16 | Motion, with reduce motion | |
 | 17 | Accessibility tree and a screen reader | |

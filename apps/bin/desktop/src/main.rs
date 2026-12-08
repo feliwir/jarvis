@@ -66,10 +66,6 @@ const BAR: f64 = 32.0;
 /// The logo (Super) keys, Linux's `KEY_LEFTMETA` and `KEY_RIGHTMETA`.
 const KEY_LEFTMETA: u32 = 125;
 const KEY_RIGHTMETA: u32 = 126;
-/// With the logo key held: a finer scale, a coarser one, and 1.
-const KEY_0: u32 = 11;
-const KEY_MINUS: u32 = 12;
-const KEY_EQUAL: u32 = 13;
 /// How much the logo key with `=` or `-` changes the scale.
 const SCALE_STEP: f64 = 0.25;
 /// Room kept between a floating window and the screen's edge.
@@ -1142,15 +1138,19 @@ impl Desktop {
         } else if pressed {
             self.logo_alone = false;
         }
-        // With the logo key held: the scale. The keys are the desktop's,
-        // going down and coming up.
-        if pressed && self.input.modifiers.logo && matches!(code, KEY_EQUAL | KEY_MINUS | KEY_0) {
+        // With the logo key held: the scale, by what the keys say in the
+        // layout (`+` or `=`, `-`, `0`). The keys are the desktop's, going
+        // down and coming up.
+        let sign = ui::keys::chord(code, self.input.modifiers).filter(|_| pressed);
+        if self.input.modifiers.logo
+            && let Some(sign @ ('+' | '=' | '-' | '0')) = sign
+        {
             self.menu_keys.push(code);
             let scale = self.screen.scale;
-            self.set_scale(match code {
-                KEY_EQUAL => scale + SCALE_STEP,
-                KEY_MINUS => scale - SCALE_STEP,
-                _ => 1.0,
+            self.set_scale(match sign {
+                '-' => scale - SCALE_STEP,
+                '0' => 1.0,
+                _ => scale + SCALE_STEP,
             });
             screen::keep_scale(self.screen.scale);
             return;

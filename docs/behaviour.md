@@ -354,8 +354,10 @@ follows from that.
   ("make the text larger"). A program's own settings are few, in its menu, and say what they
   change.
 - "Restore defaults" for a group, which can be undone.
-- **Partly.** Settings has the scale (the desktop's, also Super with `=`, `-` and `0`) and the
-  size of thumbnails (also Ctrl+Plus, Minus and 0 in Files, which follows a change at once);
+- **Partly.** Settings has the scale (the desktop's, also Super with `=`, `-` and `0`), the
+  size of thumbnails (also Ctrl+Plus, Minus and 0 in Files, which follows a change at once)
+  and the keyboard layout (US, German, UK; shortcuts go by what a key types, so Ctrl+Z is the
+  key marked Z);
   the assistant can read and change both. System settings are kept in
   `~/.config/settings/settings` (`ui::settings`). **Gap:** theme, text size, language,
   region, grants, the programs menu entry by group, Restore defaults.

@@ -5,6 +5,7 @@ use clap::Parser;
 /// The scale, how large everything on the screen is (text, windows,
 /// pictures): the desktop's, changed at once and remembered. The size of
 /// thumbnails in lists, as in Files, which the scale makes larger too.
+/// The keyboard's layout, for every program at once.
 #[derive(Parser, Debug)]
 #[command(name = "settings", version)]
 pub struct Cli {
@@ -16,6 +17,9 @@ pub struct Cli {
     /// larger, largest, or larger, smaller or default.
     #[arg(long, value_name = "SIZE")]
     pub thumbnails: Option<String>,
+    /// Change the keyboard layout: us, de or gb (or its name, German).
+    #[arg(long, value_name = "LAYOUT")]
+    pub keyboard: Option<String>,
     /// Print the settings instead of opening a window (after changing
     /// any asked for).
     #[arg(long)]

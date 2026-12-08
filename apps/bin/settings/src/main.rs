@@ -12,6 +12,7 @@ use appinfo::desktop::Scale;
 use clap::Parser;
 use gfx::TextStyle;
 use gfx::palette::*;
+use ui::keys;
 use ui::settings::{Store, thumbnails};
 use ui::*;
 
@@ -26,6 +27,8 @@ enum Message {
     Refresh,
     /// Thumbnails this large, in units.
     Thumbnails(f64),
+    /// This keyboard layout (its id).
+    Keyboard(&'static str),
 }
 
 struct Settings {
@@ -43,6 +46,29 @@ impl Settings {
             settings: Store::system(),
             problem: None,
         }
+    }
+
+    /// The keyboard's section: its layout.
+    fn keyboard(&self) -> Element<Message> {
+        let now = chosen_layout(&self.settings).id;
+        let pill = |layout: &'static keys::Layout| {
+            pressable(
+                text_line(layout.name, TextStyle::sans(BODY), TEXT).padding_xy(SPACE_3, SPACE_2),
+                Some(Message::Keyboard(layout.id)),
+            )
+            .selected(layout.id == now)
+            .radius(RADIUS_PILL)
+            .el()
+        };
+        section(vec![
+            text_styled("Layout", TextStyle::sans(BODY).semibold(), TEXT),
+            text_styled(
+                "What the keys type, as printed on them. It changes at once in every program.",
+                TextStyle::sans(LABEL),
+                TEXT_MUTED,
+            ),
+            row(SPACE_2, keys::LAYOUTS.iter().map(pill).collect()).el(),
+        ])
     }
 
     /// The thumbnails' section: their size, by name.
@@ -235,7 +261,7 @@ impl App for Settings {
     }
 
     fn size(&self) -> (u32, u32) {
-        (680, 480)
+        (680, 640)
     }
 
     fn update(&mut self, message: Message) {
@@ -249,10 +275,18 @@ impl App for Settings {
                     .err()
                     .map(|error| format!("Cannot change the setting: {error}"));
             }
+            Message::Keyboard(id) => {
+                self.problem = self
+                    .settings
+                    .set(keys::SETTING, id)
+                    .err()
+                    .map(|error| format!("Cannot change the setting: {error}"));
+            }
         }
     }
 
-    /// Files may have changed the size of thumbnails.
+    /// Files may have changed the size of thumbnails, or a program the
+    /// layout.
     fn tick(&mut self) -> bool {
         self.settings.changed()
     }
@@ -264,6 +298,8 @@ impl App for Settings {
                 text_styled("Display", TextStyle::sans(TITLE).semibold(), TEXT),
                 self.display(),
                 self.thumbnails(),
+                text_styled("Keyboard", TextStyle::sans(TITLE).semibold(), TEXT),
+                self.keyboard(),
             ],
         )
         .el()
@@ -276,10 +312,57 @@ impl App for Settings {
     }
 }
 
-/// `settings --print`, with `--scale` or `--thumbnails`, without a
-/// window: the settings after any change, or why not.
-fn print(scale: Option<&str>, thumbs: Option<&str>) -> i32 {
+/// The layout the settings say.
+fn chosen_layout(settings: &Store) -> &'static keys::Layout {
+    settings
+        .get(keys::SETTING)
+        .and_then(keys::layout_named)
+        .unwrap_or(&keys::LAYOUTS[0])
+}
+
+/// The layout `asked` names: its id (de) or its name (German).
+fn wanted_layout(asked: &str) -> Result<&'static keys::Layout, String> {
+    let asked = asked.trim().to_lowercase();
+    keys::LAYOUTS
+        .iter()
+        .find(|layout| layout.id == asked || layout.name.to_lowercase() == asked)
+        .ok_or_else(|| {
+            let known: Vec<String> = keys::LAYOUTS
+                .iter()
+                .map(|layout| format!("{} ({})", layout.id, layout.name))
+                .collect();
+            format!("{asked:?} is not a keyboard layout: {}", known.join(", "))
+        })
+}
+
+/// What `--print` says of the keyboard.
+fn report_keyboard(settings: &Store) -> String {
+    let known: Vec<String> = keys::LAYOUTS
+        .iter()
+        .map(|layout| format!("{} ({})", layout.id, layout.name))
+        .collect();
+    format!(
+        "Keyboard layout: {} (one of {}).\n",
+        chosen_layout(settings).name,
+        known.join(", ")
+    )
+}
+
+/// `settings --print`, with `--scale`, `--thumbnails` or `--keyboard`,
+/// without a window: the settings after any change, or why not.
+fn print(scale: Option<&str>, thumbs: Option<&str>, keyboard: Option<&str>) -> i32 {
     let mut settings = Store::system();
+    if let Some(asked) = keyboard {
+        let changed = wanted_layout(asked).and_then(|layout| {
+            settings
+                .set(keys::SETTING, layout.id)
+                .map_err(|e| format!("cannot change the setting: {e}"))
+        });
+        if let Err(why) = changed {
+            eprintln!("settings: {why}");
+            return 1;
+        }
+    }
     if let Some(asked) = thumbs {
         let now = thumbnails::index(settings.number(thumbnails::NAME, thumbnails::DEFAULT));
         let changed = wanted_thumbnails(asked, now).and_then(|size| {
@@ -312,15 +395,29 @@ fn print(scale: Option<&str>, thumbs: Option<&str>) -> i32 {
         }
     };
     print!("{}", report_thumbnails(&settings));
+    print!("{}", report_keyboard(&settings));
     code
 }
 
 fn main() {
     let cli = cli::Cli::parse();
     if cli.print {
-        std::process::exit(print(cli.scale.as_deref(), cli.thumbnails.as_deref()));
+        std::process::exit(print(
+            cli.scale.as_deref(),
+            cli.thumbnails.as_deref(),
+            cli.keyboard.as_deref(),
+        ));
     }
     let mut app = Settings::new();
+    if let Some(asked) = &cli.keyboard {
+        match wanted_layout(asked) {
+            Ok(layout) => app.update(Message::Keyboard(layout.id)),
+            Err(why) => {
+                eprintln!("settings: {why}");
+                std::process::exit(2);
+            }
+        }
+    }
     if let Some(asked) = &cli.thumbnails {
         let now = thumbnails::index(app.settings.number(thumbnails::NAME, thumbnails::DEFAULT));
         match wanted_thumbnails(asked, now) {
@@ -367,6 +464,9 @@ mod tests {
         assert_eq!(wanted_thumbnails("smaller", 0), Ok(24.0));
         assert_eq!(wanted_thumbnails("default", 4), Ok(32.0));
         assert!(wanted_thumbnails("huge", 1).is_err());
+        assert_eq!(wanted_layout("German").map(|l| l.id), Ok("de"));
+        assert_eq!(wanted_layout(" GB ").map(|l| l.id), Ok("gb"));
+        assert!(wanted_layout("klingon").is_err());
     }
 
     #[test]

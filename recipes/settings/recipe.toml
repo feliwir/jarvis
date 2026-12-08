@@ -16,15 +16,15 @@ package = "settings"
 # /share/apps/settings.toml.
 [app]
 name = "Settings"
-description = "The system's settings: how large everything on the screen is, and how large thumbnails are"
-keywords = ["settings", "preferences", "options", "display", "scale", "zoom", "size", "larger", "smaller", "text size", "thumbnails"]
+description = "The system's settings: how large everything on the screen is, how large thumbnails are, and the keyboard layout"
+keywords = ["settings", "preferences", "options", "display", "scale", "zoom", "size", "larger", "smaller", "text size", "thumbnails", "keyboard", "layout", "german", "qwertz"]
 exec = "settings"
 window = true
 
 # What the assistant can ask it, without a window (see the appinfo
 # library).
 [app.tools.show]
-description = "The system's settings now: the screen's scale (how large text, windows and pictures are) and the most it can be, and the size of thumbnails in lists such as Files."
+description = "The system's settings now: the screen's scale (how large text, windows and pictures are) and the most it can be, the size of thumbnails in lists such as Files, and the keyboard layout."
 changes = false
 args = ["--print"]
 
@@ -39,3 +39,9 @@ description = "Make thumbnails of pictures and documents in lists, as in Files, 
 changes = true
 args = ["--print", "--thumbnails={size}"]
 parameters = { size = "smallest, small, medium, large, larger, largest, or larger, smaller or default" }
+
+[app.tools.keyboard]
+description = "Change the keyboard layout, like \"my keyboard is German\" or \"the keys type the wrong characters\". It changes at once in every program and is remembered."
+changes = true
+args = ["--print", "--keyboard={layout}"]
+parameters = { layout = "us (English, US), de (German) or gb (English, UK)" }
