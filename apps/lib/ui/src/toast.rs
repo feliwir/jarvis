@@ -98,9 +98,7 @@ impl<M: Clone + 'static> Toasts<M> {
             return content;
         };
         let mut parts = vec![
-            text_line(toast.text.clone(), TextStyle::sans(BODY), TEXT)
-                .padding_xy(SPACE_1, 0.0)
-                .align(0.0, 0.5),
+            text_line(toast.text.clone(), TextStyle::sans(BODY), TEXT).padding_xy(SPACE_1, 0.0),
         ];
         if let Some((label, message)) = &toast.action {
             parts.push(
@@ -110,6 +108,7 @@ impl<M: Clone + 'static> Toasts<M> {
             );
         }
         let card = row(SPACE_3, parts)
+            .cross(Cross::Center)
             .el()
             .padding_xy(SPACE_3, SPACE_2)
             .background(ZINC[8])

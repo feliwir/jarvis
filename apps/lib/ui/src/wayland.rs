@@ -607,6 +607,9 @@ fn session<A: App + 'static>(
             caret_shown = shown;
         }
     }
+    if window.closed {
+        window.app.closing();
+    }
     if let Some(keeper) = &mut keeper {
         keeper.keep(&window.app, true);
     }

@@ -338,6 +338,10 @@ pub trait App {
     /// last said, if anything. Not called for a program shown inside
     /// another's window, which shows what it was asked to.
     fn restore(&mut self, _kept: &str) {}
+
+    /// The program is ending (its window closed): the last moment to keep
+    /// what is not kept yet, such as a draft. Its state is kept after.
+    fn closing(&mut self) {}
 }
 
 /// A view laid out at a size: built, laid out, ready to draw and to take
