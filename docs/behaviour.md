@@ -19,7 +19,7 @@ Where they disagree, Jarvis has chosen:
 
 | Question | Jarvis | Who else does |
 |---|---|---|
-| Keeping work | Kept automatically, with a history of versions; no Save | Apple, GNOME, phones |
+| Keeping work | Kept automatically, with a history of versions; no Save. Files other programs read are written on Save, with a draft kept meanwhile | Apple, GNOME, phones |
 | The assistant changing things | Reads freely; asks before it changes or sends anything | (agents generally) |
 | Closing a program's last window | Ends the program; opening it again comes back as left | Apple (state restoration), phones |
 | Deleting files | Into a bin at once, with Undo | Every desktop |
@@ -84,7 +84,8 @@ Jarvis supports (the PinePhone).
 - **Closing a program's last window ends the program.** Nothing keeps running unseen, except
   work the user started and can see in the top bar (a download, a timer). **Today.**
 - Ctrl+W closes a window, Ctrl+Q ends the program with all its windows. Neither ever asks
-  about unsaved work: there is none (see [Keeping work](#keeping-work)).
+  about unsaved work: documents are kept as they change, and changes not yet written to a
+  file others read are kept as a draft (see [Keeping work](#keeping-work)).
 - On a phone the system may end a program that is not in front to free memory. **This must be
   invisible to the user:** the program comes back exactly as left. Programs are written as
   if every close were such an ending.
@@ -108,8 +109,8 @@ When a program is opened again it returns to where the user was. **Gap** in ever
 
 ## Keeping work
 
-**Work is kept automatically. There is no Save.** **Gap:** the editor has an explicit Save and
-warns about unsaved changes today.
+**Work is kept automatically. There is no Save**, except for [files other programs
+read](#files-other-programs-read).
 
 - A change is written within a second of the user pausing, when the window loses focus, and
   when the program ends. Writing never blocks typing.
@@ -128,6 +129,33 @@ warns about unsaved changes today.
   top and offers "Save a copy…" instead of failing on the first keystroke.
 - Settings take effect when changed. There is no Apply button and no OK/Cancel pair for
   settings.
+
+### Files other programs read
+
+Some files are read by other programs while they run: configuration, scripts, source code, a
+service's data. Written a second after each pause, a half-made edit would be read too: a
+service starts with a broken setting, a build takes a half-typed line. These files are
+written only when the user says so.
+
+- **Which files.** Every file opened in the text and hex editor; in any program, files of the
+  configuration, script and source code kinds (as `appinfo` tells kinds) and every file
+  outside the user's home. A program's own documents in the home are kept automatically, as
+  above.
+- **Save writes the file**: Ctrl+S, or "Save" in the window. It is the only way such a file
+  changes. Writing is safe as above, and keeps the file's owner and permissions.
+- **Until then the changes are a draft**, kept in the program's own data (never beside the
+  file, where another program would find it), written as they are made. A closed window or
+  an ended program loses nothing.
+- **Closing never asks.** The draft stays. Opening the file again shows it with the draft,
+  and a banner: "Changes not saved to this file. Save, Discard". Discarding goes into the
+  program's Undo.
+- The window's title marks a file with a draft ("config.toml •"), and so does its name in the
+  top bar.
+- Each save keeps a version, so "Versions…" works here too.
+- **Changed elsewhere** while a draft exists: the banner says so and offers "Compare",
+  "Keep my changes" (the other becomes a version) and "Take theirs" (the draft becomes one).
+- **Partly:** the editor writes only on Save and writes safely. **Gap:** it asks before
+  opening another file over unsaved changes, and keeps no draft.
 
 ## Undo
 
@@ -314,6 +342,7 @@ the key alone; it never gives a standard key another meaning.
 |---|---|
 | Ctrl+N | New document or window |
 | Ctrl+O | Open… |
+| Ctrl+S | Save a file other programs read; elsewhere, keep a version now |
 | Ctrl+W | Close the window |
 | Ctrl+Q | End the program |
 | Ctrl+Z, Ctrl+Shift+Z (Ctrl+Y) | Undo, redo |
@@ -362,7 +391,8 @@ the key alone; it never gives a standard key another meaning.
 
 1. It reacts within 100 ms and never stops drawing while it works.
 2. It opens where the user left it, and loses nothing when ended at any moment.
-3. It keeps work automatically, writes safely, and has no Save and no "unsaved changes".
+3. It keeps work automatically and writes safely. Only files other programs read have Save,
+   and their unsaved changes are kept as a draft, never asked about.
 4. Every change can be undone; it asks only for what cannot, naming the thing.
 5. Deleting goes to the bin with Undo; nothing is overwritten silently.
 6. Long work shows progress and can be stopped, leaving nothing half done.
@@ -379,7 +409,7 @@ In the order the work depends on. Earlier entries unblock later ones.
 | # | Gap | Unblocks |
 |---|---|---|
 | 1 | A place and format for a program's kept state; restore on open | Coming back; ending on a phone |
-| 2 | Automatic, safe writing and a version store in the toolkit; convert the editor | No Save; Versions… |
+| 2 | Automatic, safe writing, drafts and a version store in the toolkit; drafts in the editor | No Save; Versions…; nothing asked on close |
 | 3 | Undo stack in the toolkit, for programs to use | Undo everywhere |
 | 4 | The bin (per disk), with Put back and expiry; delete and rename in files | Deleting files |
 | 5 | Messages (toasts) with an action, in the toolkit | Undo after file actions |
