@@ -243,6 +243,8 @@ pub struct State {
     pub focus: Option<Path>,
     /// Entries used in the current frame; the others are dropped after it.
     used: Vec<(Path, TypeId)>,
+    /// The text fields laid out in the current frame.
+    pub(crate) fields: Vec<Path>,
 }
 
 impl State {
@@ -271,10 +273,11 @@ impl State {
         // whatever takes them when nothing has them (see `on_keys`).
         if let Some(focus) = &self.focus {
             let field = (focus.clone(), TypeId::of::<widget::Editing>());
-            if self.entries.contains_key(&field) && !used.contains(&field) {
+            if self.entries.contains_key(&field) && !self.fields.contains(focus) {
                 self.focus = None;
             }
         }
+        self.fields.clear();
         self.entries.retain(|key, _| used.contains(key));
     }
 }

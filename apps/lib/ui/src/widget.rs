@@ -929,8 +929,9 @@ impl<M: Clone + 'static> TextInput<M> {
         self
     }
 
-    /// Sent when Escape is pressed: the field is given up (a rename
-    /// cancelled, say), and the keys go back to the window.
+    /// Sent when Escape is pressed (a rename cancelled, an answer
+    /// stopped). The field keeps the keys; a field the view then leaves
+    /// out gives them back to the window.
     pub fn on_escape(mut self, message: M) -> Self {
         self.on_escape = Some(message);
         self
@@ -971,6 +972,7 @@ impl<M: Clone + 'static> Widget<M> for TextInput<M> {
         // Nothing has the keys; or, as the field appears, a key handler
         // around it does.
         let new = !cx.state.has::<Editing>(path);
+        cx.state.fields.push(path.clone());
         let free = match &cx.state.focus {
             None => true,
             Some(focus) => new && focus.len() < path.len() && path.starts_with(focus),
@@ -1094,7 +1096,6 @@ impl<M: Clone + 'static> Widget<M> for TextInput<M> {
                         }
                     }
                     Key::Escape if self.on_escape.is_some() => {
-                        cx.state.focus = None;
                         cx.messages.extend(self.on_escape.clone());
                     }
                     _ => return false,
