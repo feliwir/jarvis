@@ -1,6 +1,8 @@
 # Design and style guide
 
-How Jarvis looks and behaves, for whoever writes its shell, its toolkit or a program for it.
+How Jarvis looks and is laid out, for whoever writes its shell, its toolkit or a program for
+it. How it behaves (keeping work, undo, files, the assistant acting, access, notifications) is
+in the [behaviour guide](behaviour.md).
 One interface runs on a desktop monitor, on a phone such as the PinePhone, and on anything
 between: nothing here is written for one kind of device.
 

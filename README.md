@@ -567,7 +567,8 @@ editing itself is tested on the host.
   desktop runs, in quarters; windows draw again as fine as the screen.
   On a screen less than 840 units wide or 480 high a window fills the
   screen instead of floating ([docs/design.md](docs/design.md) has the
-  rules). A floating window is resized by dragging its edge or corner
+  rules for how programs look, [docs/behaviour.md](docs/behaviour.md) for
+  how they behave). A floating window is resized by dragging its edge or corner
   from just outside it; its title bar's buttons put it away, make it
   fill the screen (and float again), and close it. The top bar names the
   open windows: a click there brings one to the front or back from
