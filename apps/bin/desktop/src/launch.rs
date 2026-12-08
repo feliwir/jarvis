@@ -30,6 +30,9 @@ pub struct Launcher {
     pending: Vec<(UnixStream, Vec<u8>)>,
     display: String,
     runtime: String,
+    /// Asked about the scale (`scale`, or `scale NUMBER` to change it):
+    /// answered by `answer_scales`, which the desktop does.
+    scales: Vec<(UnixStream, Option<f64>)>,
 }
 
 impl Launcher {
@@ -53,6 +56,7 @@ impl Launcher {
             pending: Vec::new(),
             display: display.to_string(),
             runtime: runtime.to_string(),
+            scales: Vec::new(),
         }
     }
 
@@ -106,6 +110,16 @@ impl Launcher {
             let (mut stream, got) = self.pending.swap_remove(index);
             let line = String::from_utf8_lossy(&got);
             let line = line.trim_end_matches(['\n', '\r']);
+            if let Some(wanted) = appinfo::desktop::scale_asked(line) {
+                match wanted {
+                    Ok(wanted) => self.scales.push((stream, wanted)),
+                    Err(why) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.write_all(format!("error {why}\n").as_bytes());
+                    }
+                }
+                continue;
+            }
             let answer = match appinfo::desktop::Request::decode(line)
                 .and_then(|request| self.open(&request, running))
             {
@@ -114,6 +128,17 @@ impl Launcher {
             };
             let _ = stream.set_nonblocking(false);
             let _ = stream.write_all(answer.as_bytes());
+        }
+    }
+
+    /// Answers what was asked about the scale: `scale` changes it to the
+    /// nearest the screen can have to the number asked for, if one was,
+    /// and says what it is and the largest it can be.
+    pub fn answer_scales(&mut self, scale: &mut dyn FnMut(Option<f64>) -> (f64, f64)) {
+        for (mut stream, wanted) in self.scales.drain(..) {
+            let (now, most) = scale(wanted);
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.write_all(format!("ok {now} {most}\n").as_bytes());
         }
     }
 

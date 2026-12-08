@@ -13,7 +13,8 @@
 //! many pixels a unit is (`Screen::scale`), and only drawing and the
 //! pointer's picture turn units into pixels. The scale can change while
 //! the desktop runs (`Desktop::set_scale`; the logo key with `=`, `-` or
-//! `0`, until there is a setting for it): windows are told, and draw
+//! `0`, or Settings over the `launch` socket), and is remembered (see
+//! `screen::kept_scale`): windows are told, and draw
 //! again as fine as the screen. On a screen less than 840 units wide, or
 //! less than 480 high, a window fills the screen below the bar instead
 //! of floating.
@@ -1151,6 +1152,7 @@ impl Desktop {
                 KEY_MINUS => scale - SCALE_STEP,
                 _ => 1.0,
             });
+            screen::keep_scale(self.screen.scale);
             return;
         }
         if self.menu.open {
@@ -1797,6 +1799,17 @@ fn main() {
             }
         }
         launcher.serve(&mut |app_id| desktop.bring_forward(app_id));
+        launcher.answer_scales(&mut |wanted| {
+            if let Some(wanted) = wanted {
+                desktop.set_scale(wanted);
+                screen::keep_scale(desktop.screen.scale);
+            }
+            let (width, height) = (desktop.screen.width, desktop.screen.height);
+            (
+                desktop.screen.scale,
+                screen::fit_scale(width, height, f64::MAX),
+            )
+        });
         desktop.clipboard.serve();
         for event in desktop.input.read() {
             if debug && let input::Happened::Key(code, pressed) = event {

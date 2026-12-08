@@ -113,10 +113,12 @@ impl Screen {
     /// memory of their own without one.
     fn new(width: u32, height: u32, back: Option<&'static mut [u8]>, output: Output) -> Self {
         let back = back.unwrap_or_else(|| vec![0; width as usize * height as usize * 4].leak());
+        // Asked for when it started, else as it was left.
         let wanted = ["DESKTOP_SCALE", "JARVIS_SCALE"]
             .iter()
             .find_map(|name| std::env::var(name).ok())
             .and_then(|scale| scale.parse::<f64>().ok())
+            .or_else(kept_scale)
             .unwrap_or(1.0);
         Self {
             width,
@@ -497,6 +499,29 @@ fn straight(pixel: [u8; 4]) -> [u8; 4] {
         colour(pixel[2]),
         pixel[3],
     ]
+}
+
+/// The scale it was left at (Settings, or the logo key with `=` or `-`),
+/// in the desktop's state (`ui::keep`). Not on a screen of its own
+/// (`DESKTOP_HEADLESS`), whose tests start as they ask.
+pub fn kept_scale() -> Option<f64> {
+    if std::env::var_os("DESKTOP_HEADLESS").is_some() {
+        return None;
+    }
+    let kept = ui::keep::read_state("desktop")?;
+    kept.lines()
+        .find_map(|line| line.strip_prefix("scale\t"))
+        .and_then(|scale| scale.parse::<f64>().ok())
+}
+
+/// Remembers `scale` for the next start.
+pub fn keep_scale(scale: f64) {
+    if std::env::var_os("DESKTOP_HEADLESS").is_some() {
+        return;
+    }
+    if let Err(error) = ui::keep::write_state("desktop", &format!("scale\t{scale}\n")) {
+        eprintln!("desktop: cannot remember the scale: {error}");
+    }
 }
 
 /// The scale nearest `wanted` that a screen of this many pixels can

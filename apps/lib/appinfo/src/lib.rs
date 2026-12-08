@@ -745,6 +745,43 @@ pub mod desktop {
         }
     }
 
+    /// The screen's scale, as the desktop says it: how many pixels a unit
+    /// is now, and the most it can be on this screen.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Scale {
+        pub now: f64,
+        pub most: f64,
+    }
+
+    /// Whether `line` asks about the scale (`scale`, or `scale NUMBER` to
+    /// change it): the number asked for, if any, or why it is not one.
+    pub fn scale_asked(line: &str) -> Option<Result<Option<f64>, String>> {
+        let rest = line.strip_prefix("scale")?;
+        if rest.is_empty() {
+            return Some(Ok(None));
+        }
+        let number = rest.strip_prefix(' ')?;
+        Some(match number.parse::<f64>() {
+            Ok(wanted) if wanted.is_finite() && wanted > 0.0 => Ok(Some(wanted)),
+            _ => Err(format!("{number:?} is not a scale")),
+        })
+    }
+
+    /// Asks the desktop for the scale, and to change it to the nearest
+    /// the screen can have to `wanted`, if given (it is remembered).
+    pub fn scale(wanted: Option<f64>) -> Result<Scale, String> {
+        let line = match wanted {
+            Some(wanted) => format!("scale {wanted}"),
+            None => "scale".to_string(),
+        };
+        let answer = ask(&line)?;
+        let mut numbers = answer.split(' ').map(str::parse::<f64>);
+        match (numbers.next(), numbers.next()) {
+            (Some(Ok(now)), Some(Ok(most))) => Ok(Scale { now, most }),
+            _ => Err(format!("the desktop answered {answer:?}")),
+        }
+    }
+
     /// Asks the desktop to open the program described as `id`; returns
     /// the name it opened it as.
     pub fn open(id: &str) -> Result<String, String> {
@@ -757,10 +794,15 @@ pub mod desktop {
     /// Asks the desktop to open a program as `request` says; returns the
     /// name it opened it as.
     pub fn send(request: &Request) -> Result<String, String> {
+        ask(&request.encode())
+    }
+
+    /// Sends the desktop `line`; returns what follows its "ok".
+    fn ask(line: &str) -> Result<String, String> {
         let socket = socket().ok_or("XDG_RUNTIME_DIR is not set, so there is no desktop to ask")?;
         let mut stream = UnixStream::connect(&socket)
             .map_err(|e| format!("no desktop is running ({}: {e})", socket.display()))?;
-        writeln!(stream, "{}", request.encode()).map_err(|e| e.to_string())?;
+        writeln!(stream, "{line}").map_err(|e| e.to_string())?;
         let mut answer = String::new();
         BufReader::new(stream)
             .read_line(&mut answer)
@@ -787,6 +829,17 @@ mod tests {
             window: true,
             ..App::default()
         }
+    }
+
+    #[test]
+    fn the_desktop_is_asked_about_the_scale() {
+        use desktop::scale_asked;
+        assert_eq!(scale_asked("scale"), Some(Ok(None)));
+        assert_eq!(scale_asked("scale 1.5"), Some(Ok(Some(1.5))));
+        assert!(matches!(scale_asked("scale x"), Some(Err(_))));
+        assert!(matches!(scale_asked("scale -1"), Some(Err(_))));
+        assert_eq!(scale_asked("scales"), None);
+        assert_eq!(scale_asked("open files"), None);
     }
 
     #[test]
