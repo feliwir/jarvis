@@ -89,6 +89,9 @@ pub struct Window {
     pub xdg: xdg_surface::XdgSurface,
     pub toplevel: xdg_toplevel::XdgToplevel,
     pub title: String,
+    /// The program, as it names itself (`xdg_toplevel.set_app_id`): its
+    /// file's name, for Jarvis's programs.
+    pub app_id: String,
     /// Top left corner on the screen.
     pub position: Point,
     pub image: Option<Image>,
@@ -535,6 +538,17 @@ impl Desktop {
         self.damage_window(&surface.id());
         self.damage_bar();
         self.pointer_moved(self.pointer);
+    }
+
+    /// Brings forward the newest window of the program `app_id`, if one
+    /// is open: says whether one was (`docs/behaviour.md`, "Opening").
+    pub fn bring_forward(&mut self, app_id: &str) -> bool {
+        let Some(window) = self.windows.iter().rev().find(|w| w.app_id == app_id) else {
+            return false;
+        };
+        let surface = window.surface.id();
+        self.show(&surface);
+        true
     }
 
     /// A window's name in the top bar was clicked: one put away comes
@@ -1769,7 +1783,7 @@ fn main() {
                 );
             }
         }
-        launcher.serve();
+        launcher.serve(&mut |app_id| desktop.bring_forward(app_id));
         for event in desktop.input.read() {
             if debug && let input::Happened::Key(code, pressed) = event {
                 eprintln!(
@@ -1787,7 +1801,9 @@ fn main() {
             input::apply(&mut desktop, event);
         }
         for id in std::mem::take(&mut desktop.to_open) {
-            if let Err(why) = launcher.open_program(&id) {
+            if let Err(why) =
+                launcher.open_program(&id, &mut |app_id| desktop.bring_forward(app_id))
+            {
                 eprintln!("desktop: {why}");
             }
         }

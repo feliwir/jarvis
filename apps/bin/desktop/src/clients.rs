@@ -870,6 +870,7 @@ impl Dispatch<xdg_surface::XdgSurface, wl_surface::WlSurface> for Desktop {
                     restore: None,
                     anchor: None,
                     born,
+                    app_id: String::new(),
                 });
                 // Any size the client likes, or the screen's on a small
                 // one; then it draws.
@@ -903,6 +904,11 @@ impl Dispatch<xdg_toplevel::XdgToplevel, wl_surface::WlSurface> for Desktop {
                     window.title = title;
                 }
                 desktop.damage_bar();
+            }
+            xdg_toplevel::Request::SetAppId { app_id } => {
+                if let Some(window) = desktop.window_mut(&surface.id()) {
+                    window.app_id = app_id;
+                }
             }
             xdg_toplevel::Request::Move { .. } => desktop.start_move(surface),
             xdg_toplevel::Request::Resize { edges, .. } => {

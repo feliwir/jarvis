@@ -7,6 +7,12 @@
 //! request for one of the program's actions gives values, which become
 //! arguments only as the description's action says: one value per
 //! argument, never through a shell.
+//!
+//! A program that is running already is not started again: its window
+//! comes forward (`docs/behaviour.md`, "Opening"). Opening it for an
+//! action (a file, a search) starts it anew, since a running program
+//! cannot be told yet to show something else; so does the terminal, whose
+//! new window is a new shell.
 
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd};
@@ -58,7 +64,9 @@ impl Launcher {
     }
 
     /// Takes new connections and answers the requests that are complete.
-    pub fn serve(&mut self) {
+    /// `running` brings a program's window forward if one is open (by the
+    /// program's file name), and says whether one was.
+    pub fn serve(&mut self, running: &mut dyn FnMut(&str) -> bool) {
         while let Some(listener) = &self.listener {
             match listener.accept() {
                 Ok((stream, _)) => {
@@ -98,7 +106,9 @@ impl Launcher {
             let (mut stream, got) = self.pending.swap_remove(index);
             let line = String::from_utf8_lossy(&got);
             let line = line.trim_end_matches(['\n', '\r']);
-            let answer = match appinfo::desktop::Request::decode(line).and_then(|r| self.open(&r)) {
+            let answer = match appinfo::desktop::Request::decode(line)
+                .and_then(|request| self.open(&request, running))
+            {
                 Ok(name) => format!("ok {name}\n"),
                 Err(why) => format!("error {}\n", why.replace('\n', " ")),
             };
@@ -109,17 +119,28 @@ impl Launcher {
 
     /// Opens the installed program `id` (a description's id), as a request
     /// without an action would: chosen in the menu, say.
-    pub fn open_program(&self, id: &str) -> Result<String, String> {
-        self.open(&appinfo::desktop::Request {
-            id: id.to_string(),
-            ..Default::default()
-        })
+    pub fn open_program(
+        &self,
+        id: &str,
+        running: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<String, String> {
+        self.open(
+            &appinfo::desktop::Request {
+                id: id.to_string(),
+                ..Default::default()
+            },
+            running,
+        )
     }
 
     /// Opens the program the request names, if its description says it
     /// opens a window or runs in a terminal, with the arguments of the
     /// action asked for.
-    fn open(&self, request: &appinfo::desktop::Request) -> Result<String, String> {
+    fn open(
+        &self,
+        request: &appinfo::desktop::Request,
+        running: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<String, String> {
         let id = request.id.as_str();
         if id.is_empty() || id.contains('/') || id.starts_with('.') {
             return Err(format!("{id:?} is not a program's id"));
@@ -143,6 +164,15 @@ impl Launcher {
         let program = app
             .program(&path)
             .ok_or_else(|| format!("{} is not installed ({})", app.name, app.exec))?;
+        // Running already: its window comes forward.
+        let name = Path::new(&program)
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if request.action.is_none() && !app.terminal && name != TERMINAL && running(&name) {
+            eprintln!("desktop: {} is open already: brought forward", app.name);
+            return Ok(app.name);
+        }
         let program = program.to_string_lossy();
         let started = if app.terminal {
             let terminal = path

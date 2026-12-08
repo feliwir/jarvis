@@ -75,7 +75,9 @@ Jarvis supports (the PinePhone).
   before first use; what needs a setting asks for it where it is first needed. **Partly.**
 - **One program, one process.** Opening a program that is already running brings its window
   forward instead of starting it again. A program that shows documents opens a new window
-  for a new document. **Gap:** a second start opens a second copy today.
+  for a new document. **Partly:** opening a running program from the menu, the assistant or
+  another program brings its window forward; opening it for something (a file, a search)
+  still starts a second copy, and the terminal opens a new one, as a new document.
 - Opening a file opens it in the program its kind is for (`appinfo`); "Open with…" offers the
   others that declare the kind, then the programs that take any file. **Today.**
 
@@ -424,7 +426,7 @@ In the order the work depends on. Earlier entries unblock later ones.
 | 4 | **Done.** The bin (per disk), with Put back and expiry; delete and rename in files | Deleting files |
 | 5 | **Done.** Messages (toasts) with an action, in the toolkit | Undo after file actions |
 | 6 | **Done.** Approval of changing tools in the assistant; tools declare whether they only read; Stop | The assistant acting safely |
-| 7 | One running copy per program: opening again brings it forward | |
+| 7 | **Partly.** One running copy per program: opening again brings it forward | |
 | 8 | The clipboard (`wl_data_device`), then drag and drop | Copy and paste; dragging files |
 | 9 | Multiple selection; Ctrl+A, Shift and Ctrl clicks | Acting on many items |
 | 10 | The file chooser, handing over single files | Programs without broad access |
