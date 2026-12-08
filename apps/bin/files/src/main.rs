@@ -7,6 +7,10 @@
 //! the `appinfo` library), through the desktop. See
 //! `cli.rs` for how it is started, also by the assistant (the recipe's
 //! `[app]` actions and tools; `report.rs` for the text the tools print).
+//!
+//! Deleting moves to the bin at once, with Undo; the bin is a place of
+//! its own, where things are put back or, after asking, deleted for good
+//! (`docs/behaviour.md`, "Files").
 
 mod cli;
 mod listing;
@@ -47,6 +51,41 @@ enum Message {
     Deselect,
     /// In a narrow window: show the places, or the list again.
     Places,
+    /// Move the selected file or folder to the bin.
+    ToBin,
+    /// Take back the last change to files (Ctrl+Z, or a message's Undo).
+    Undo,
+    StartRename,
+    EditName(String),
+    Rename,
+    CancelRename,
+    /// Show what is in the bin.
+    ShowBin,
+    /// Put the selected thing in the bin back where it was.
+    PutBack,
+    /// Ask before deleting the selected thing in the bin for good.
+    AskDelete,
+    /// Ask before emptying the bin.
+    AskEmpty,
+    /// The question asked was answered yes.
+    Confirmed,
+    /// Or no.
+    Cancelled,
+}
+
+/// A change to files that Undo takes back.
+#[derive(Debug)]
+enum Done {
+    Binned(wastebin::Binned),
+    Renamed { from: PathBuf, to: PathBuf },
+    PutBack(PathBuf),
+}
+
+/// What is asked before it is done, being a change that cannot be undone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asking {
+    DeleteForGood,
+    EmptyBin,
 }
 
 /// A search's results.
@@ -82,7 +121,21 @@ struct Files {
     notice: Option<String>,
     /// A narrow window shows the places instead of the list.
     places_open: bool,
+    /// The bin is shown, with what is in it (`entries` follows it).
+    bin: Option<Vec<wastebin::Binned>>,
+    /// Changes Undo takes back, the last last.
+    done: Vec<Done>,
+    /// The new name being typed for the selected one.
+    renaming: Option<String>,
+    asking: Option<Asking>,
+    toasts: ui::toast::Toasts<Message>,
+    /// A folder or a search was asked for when it started: that, and not
+    /// where it was left.
+    asked_for: bool,
 }
+
+/// Most changes Undo goes back through.
+const UNDO_MOST: usize = 50;
 
 /// Where people usually go.
 fn places() -> Vec<(&'static str, PathBuf)> {
@@ -117,6 +170,12 @@ impl Files {
             kind: Default::default(),
             notice: None,
             places_open: false,
+            bin: None,
+            done: Vec::new(),
+            renaming: None,
+            asking: None,
+            toasts: ui::toast::Toasts::new(),
+            asked_for: false,
         };
         files.go(start);
         files.back.clear();
@@ -128,6 +187,7 @@ impl Files {
     fn shown(&self) -> Vec<&Entry> {
         match &self.search {
             Some(search) => search.results.iter().collect(),
+            None if self.bin.is_some() => self.entries.iter().collect(),
             None => self
                 .entries
                 .iter()
@@ -169,8 +229,11 @@ impl Files {
 
     fn show_folder(&mut self, folder: PathBuf) {
         self.search = None;
+        self.bin = None;
         self.selected = None;
         self.preview = None;
+        self.renaming = None;
+        self.asking = None;
         match listing::list(&folder) {
             Ok(entries) => {
                 self.entries = entries;
@@ -187,6 +250,8 @@ impl Files {
 
     fn select(&mut self, index: usize) {
         self.notice = None;
+        self.renaming = None;
+        self.asking = None;
         let entry = self.shown().get(index).map(|entry| (*entry).clone());
         self.selected = entry.as_ref().map(|_| index);
         self.preview = entry
@@ -263,6 +328,247 @@ impl Files {
         });
     }
 
+    /// The bins there are: the home's, and those of the disks among the
+    /// places.
+    fn bins() -> Vec<PathBuf> {
+        let tops: Vec<PathBuf> = places().into_iter().map(|(_, path)| path).collect();
+        wastebin::bins(&tops)
+    }
+
+    /// Shows what is in the bin, newest first.
+    fn show_bin(&mut self) {
+        self.search = None;
+        self.selected = None;
+        self.preview = None;
+        self.renaming = None;
+        self.asking = None;
+        self.problem = None;
+        let binned = wastebin::list_in(&Self::bins());
+        // Each as it was named, and when it was deleted.
+        self.entries = binned
+            .iter()
+            .filter_map(|b| {
+                let mut entry = Entry::read(&b.path())?;
+                entry.name = b.original_name();
+                entry.modified = Some(b.deleted);
+                Some(entry)
+            })
+            .collect();
+        self.bin = Some(binned);
+    }
+
+    /// Reads the folder (or the bin) again after a change, keeping the
+    /// search's results that are still there, and selects `path` if
+    /// given, else what is now where the selection was.
+    fn refresh(&mut self, path: Option<&Path>) {
+        let was = self.selected;
+        if self.bin.is_some() {
+            self.show_bin();
+        } else if let Some(search) = &mut self.search {
+            search.results.retain(|entry| entry.path.exists());
+            if let Some(path) = path
+                && !search.results.iter().any(|entry| entry.path == path)
+                && let Some(entry) = Entry::read(path)
+            {
+                search.results.push(entry);
+            }
+        } else {
+            self.show_folder(self.folder.clone());
+        }
+        self.selected = None;
+        self.preview = None;
+        let shown = self.shown();
+        let index = match path {
+            Some(path) => shown.iter().position(|entry| entry.path == path),
+            None => was.map(|index| index.min(shown.len().saturating_sub(1))),
+        };
+        if let Some(index) = index.filter(|_| !shown.is_empty()) {
+            self.select(index);
+        }
+    }
+
+    /// The selected entry, and, in the bin, what it is there.
+    fn selection(&self) -> Option<(Entry, Option<wastebin::Binned>)> {
+        let index = self.selected?;
+        let entry = (*self.shown().get(index)?).clone();
+        let binned = match &self.bin {
+            Some(bin) => Some(bin.iter().find(|b| b.path() == entry.path)?.clone()),
+            None => None,
+        };
+        Some((entry, binned))
+    }
+
+    fn did(&mut self, done: Done) {
+        self.done.push(done);
+        if self.done.len() > UNDO_MOST {
+            self.done.remove(0);
+        }
+    }
+
+    /// Moves the selected file or folder to the bin, at once, with a way
+    /// to take it back.
+    fn move_to_bin(&mut self) {
+        let Some((entry, None)) = self.selection() else {
+            return;
+        };
+        match wastebin::move_to_bin(&entry.path) {
+            Ok(binned) => {
+                self.toasts.show_with(
+                    format!("“{}” moved to the bin", entry.name),
+                    "Undo",
+                    Message::Undo,
+                );
+                self.did(Done::Binned(binned));
+                self.refresh(None);
+            }
+            Err(error) => {
+                self.notice = Some(format!("Could not move it to the bin: {error}."));
+            }
+        }
+    }
+
+    /// Takes back the last change to files.
+    fn undo(&mut self) {
+        self.toasts.clear();
+        let Some(done) = self.done.pop() else {
+            self.toasts.show("Nothing to undo");
+            return;
+        };
+        let back = match &done {
+            Done::Binned(binned) => wastebin::put_back(binned),
+            Done::Renamed { from, to } => {
+                if from.exists() {
+                    Err(std::io::Error::other(format!(
+                        "there is already “{}”",
+                        folder_name(from)
+                    )))
+                } else {
+                    std::fs::rename(to, from).map(|_| from.clone())
+                }
+            }
+            Done::PutBack(path) => wastebin::move_to_bin(path).map(|binned| binned.path()),
+        };
+        match back {
+            Ok(path) => {
+                // Back in the bin: shown where it is now if the bin is.
+                let show = match done {
+                    Done::PutBack(_) => self.bin.is_some().then_some(path),
+                    _ => Some(path),
+                };
+                self.refresh(show.as_deref());
+            }
+            Err(error) => {
+                self.notice = Some(format!("Could not undo: {error}."));
+            }
+        }
+    }
+
+    /// Gives the selected one the name typed, if it can have it.
+    fn rename(&mut self) {
+        let Some(name) = self.renaming.take() else {
+            return;
+        };
+        let Some((entry, None)) = self.selection() else {
+            return;
+        };
+        let name = name.trim();
+        if name == entry.name || name.is_empty() {
+            return;
+        }
+        let problem = if name.contains('/') {
+            Some("A name cannot have / in it.".to_string())
+        } else if name == "." || name == ".." {
+            Some(format!("“{name}” is not a name a file can have."))
+        } else {
+            None
+        };
+        let to = entry.path.with_file_name(name);
+        let problem = problem.or_else(|| {
+            std::fs::symlink_metadata(&to)
+                .is_ok()
+                .then(|| format!("There is already “{name}” here."))
+        });
+        if let Some(problem) = problem {
+            // The name stays, to be put right.
+            self.renaming = Some(name.to_string());
+            self.notice = Some(problem);
+            return;
+        }
+        match std::fs::rename(&entry.path, &to) {
+            Ok(()) => {
+                self.did(Done::Renamed {
+                    from: entry.path.clone(),
+                    to: to.clone(),
+                });
+                if name.starts_with('.') {
+                    self.hidden = true;
+                }
+                self.refresh(Some(&to));
+            }
+            Err(error) => {
+                self.renaming = Some(name.to_string());
+                self.notice = Some(format!("Could not rename it: {error}."));
+            }
+        }
+    }
+
+    fn put_back(&mut self) {
+        let Some((_, Some(binned))) = self.selection() else {
+            return;
+        };
+        match wastebin::put_back(&binned) {
+            Ok(to) => {
+                let name = folder_name(&to);
+                let place = to.parent().map(folder_name).unwrap_or_default();
+                self.toasts.show_with(
+                    format!("“{name}” put back in {place}"),
+                    "Undo",
+                    Message::Undo,
+                );
+                self.did(Done::PutBack(to));
+                self.refresh(None);
+            }
+            Err(error) => self.notice = Some(format!("Could not put it back: {error}.")),
+        }
+    }
+
+    /// Does what was asked about, now that the answer is yes.
+    fn confirmed(&mut self) {
+        let asked = self.asking.take();
+        match asked {
+            Some(Asking::DeleteForGood) => {
+                let Some((entry, Some(binned))) = self.selection() else {
+                    return;
+                };
+                match wastebin::delete_for_good(&binned) {
+                    Ok(()) => {
+                        self.done
+                            .retain(|done| !matches!(done, Done::Binned(b) if *b == binned));
+                        self.toasts.show(format!("“{}” deleted", entry.name));
+                        self.refresh(None);
+                    }
+                    Err(error) => self.notice = Some(format!("Could not delete it: {error}.")),
+                }
+            }
+            Some(Asking::EmptyBin) => {
+                let all = wastebin::list_in(&Self::bins());
+                let failed = all
+                    .iter()
+                    .filter(|b| wastebin::delete_for_good(b).is_err())
+                    .count();
+                // What was undone from the bin can be no more.
+                self.done.retain(|done| !matches!(done, Done::Binned(_)));
+                self.toasts.show(if failed == 0 {
+                    "The bin is empty".to_string()
+                } else {
+                    format!("{failed} could not be deleted")
+                });
+                self.refresh(None);
+            }
+            None => {}
+        }
+    }
+
     fn search_for(&mut self, text: &str) {
         let text = text.trim();
         if text.is_empty() {
@@ -286,6 +592,9 @@ impl App for Files {
     type Message = Message;
 
     fn title(&self) -> String {
+        if self.bin.is_some() {
+            return "Bin".into();
+        }
         match &self.search {
             Some(search) => format!("“{}” in {}", search.text, folder_name(&self.folder)),
             None => folder_name(&self.folder),
@@ -312,6 +621,7 @@ impl App for Files {
                 self.notice = None;
             }
             Message::Places => self.places_open = !self.places_open,
+            Message::Select(index) if self.bin.is_some() => self.select(index),
             Message::Select(index) => {
                 if self.selected == Some(index) {
                     self.open(index);
@@ -323,6 +633,10 @@ impl App for Files {
                         self.select(index);
                     }
                 }
+            }
+            // Out of the bin: to the folder shown before it.
+            Message::Back | Message::Up if self.bin.is_some() => {
+                self.show_folder(self.folder.clone());
             }
             Message::Back => {
                 if let Some(folder) = self.back.pop() {
@@ -392,7 +706,83 @@ impl App for Files {
                 }
             }
             Message::OpenWith(which) => self.open_with(which),
+            Message::ToBin => self.move_to_bin(),
+            Message::Undo => self.undo(),
+            Message::StartRename => {
+                if let Some((entry, None)) = self.selection() {
+                    self.asking = None;
+                    self.renaming = Some(entry.name);
+                }
+            }
+            Message::EditName(name) => {
+                self.notice = None;
+                self.renaming = Some(name);
+            }
+            Message::Rename => self.rename(),
+            Message::CancelRename => {
+                self.renaming = None;
+                self.notice = None;
+            }
+            Message::ShowBin => {
+                self.places_open = false;
+                self.show_bin();
+            }
+            Message::PutBack => self.put_back(),
+            Message::AskDelete => {
+                if matches!(self.selection(), Some((_, Some(_)))) {
+                    self.asking = Some(Asking::DeleteForGood);
+                }
+            }
+            Message::AskEmpty => {
+                if self.bin.as_ref().is_some_and(|bin| !bin.is_empty()) {
+                    self.asking = Some(Asking::EmptyBin);
+                }
+            }
+            Message::Confirmed => self.confirmed(),
+            Message::Cancelled => self.asking = None,
         }
+    }
+
+    fn tick(&mut self) -> bool {
+        self.toasts.tick()
+    }
+
+    /// The folder shown, whether hidden files are, and the one selected.
+    fn kept(&self) -> Option<String> {
+        let selected = self
+            .selection()
+            .filter(|(_, binned)| binned.is_none() && self.search.is_none())
+            .map(|(entry, _)| entry.name)
+            .unwrap_or_default();
+        Some(format!(
+            "folder\t{}\nhidden\t{}\nselected\t{selected}\n",
+            self.folder.display(),
+            u8::from(self.hidden)
+        ))
+    }
+
+    fn restore(&mut self, kept: &str) {
+        if self.asked_for {
+            return;
+        }
+        let field = |name: &str| {
+            kept.lines()
+                .find_map(|line| line.strip_prefix(name)?.strip_prefix('\t'))
+                .unwrap_or_default()
+        };
+        let folder = PathBuf::from(field("folder"));
+        if !folder.is_dir() {
+            return;
+        }
+        self.hidden = field("hidden") == "1";
+        let selected = field("selected");
+        if selected.is_empty() {
+            self.go(&folder);
+        } else {
+            self.go(&folder.join(selected));
+        }
+        self.back.clear();
+        self.forward.clear();
     }
 
     fn view(&self) -> Element<Message> {
@@ -426,28 +816,34 @@ impl App for Files {
         let body = row(0.0, body).cross(Cross::Stretch).el().grow(1.0);
         // Escape goes back a step where the details lie over the list.
         let over = panes == 1 && selected;
+        let in_bin = self.bin.is_some();
+        let asking = self.asking.is_some();
+        let mut parts = vec![title_bar(self.title()), self.toolbar(panes == 1), body];
+        parts.extend(self.question());
+        parts.push(self.status());
         on_keys(
-            column(
-                0.0,
-                vec![
-                    title_bar(self.title()),
-                    self.toolbar(panes == 1),
-                    body,
-                    self.status(),
-                ],
-            )
-            .el(),
+            self.toasts.over(column(0.0, parts).el()),
             move |event| match event {
                 Event::Key(Key::Down) => Some(Message::Move(1)),
                 Event::Key(Key::Up) => Some(Message::Move(-1)),
-                Event::Key(Key::Enter) => Some(Message::OpenSelected),
+                // A question asked waits for its answer: Return is not it,
+                // the answer being one that cannot be undone.
+                Event::Key(Key::Escape) if asking => Some(Message::Cancelled),
+                Event::Key(Key::Enter) if !asking => Some(Message::OpenSelected),
                 Event::Key(Key::Backspace) => Some(Message::Up),
+                Event::Key(Key::Delete) if in_bin => Some(Message::AskDelete),
+                Event::Key(Key::Delete) => Some(Message::ToBin),
+                Event::Key(Key::Function(2)) if !in_bin => Some(Message::StartRename),
                 Event::Key(Key::Escape) if over => Some(Message::Deselect),
                 Event::Key(Key::Escape) => Some(Message::EndSearch),
                 Event::Chord {
                     modifiers,
                     character,
                 } if modifiers.alt && matches!(character, 'h' | 'H') => Some(Message::ToggleHidden),
+                Event::Chord {
+                    modifiers,
+                    character,
+                } if modifiers.control && matches!(character, 'z' | 'Z') => Some(Message::Undo),
                 _ => None,
             },
         )
@@ -641,7 +1037,7 @@ impl Files {
                 .padding_xy(SPACE_2, SPACE_1),
         ];
         for (name, path) in places() {
-            let here = self.search.is_none() && self.folder == path;
+            let here = self.search.is_none() && self.bin.is_none() && self.folder == path;
             items.push(
                 pressable(
                     row(
@@ -659,6 +1055,19 @@ impl Files {
                 .el(),
             );
         }
+        items.push(
+            pressable(
+                row(
+                    SPACE_2,
+                    vec![bin_icon(), text_styled("Bin", TextStyle::sans(BODY), TEXT)],
+                )
+                .el()
+                .padding_xy(SPACE_2, 6.0),
+                Some(Message::ShowBin),
+            )
+            .selected(self.bin.is_some())
+            .el(),
+        );
         // Down to the bottom, so its background does.
         items.push(spacer());
         let places = column(2.0, items).el().padding(SPACE_2);
@@ -681,7 +1090,16 @@ impl Files {
                 text_styled("Size", TextStyle::sans(LABEL).semibold(), TEXT_MUTED)
                     .align_x(1.0)
                     .width(80.0),
-                text_styled("Modified", TextStyle::sans(LABEL).semibold(), TEXT_MUTED).width(140.0),
+                text_styled(
+                    if self.bin.is_some() {
+                        "Deleted"
+                    } else {
+                        "Modified"
+                    },
+                    TextStyle::sans(LABEL).semibold(),
+                    TEXT_MUTED,
+                )
+                .width(140.0),
             ],
         )
         .el()
@@ -699,14 +1117,23 @@ impl Files {
         } else if shown.is_empty() {
             let text = match &self.search {
                 Some(search) => format!("Nothing here is called “{}”.", search.text),
+                None if self.bin.is_some() => "The bin is empty.".to_string(),
                 None => "This folder is empty.".to_string(),
             };
             rows.push(text_styled(text, TextStyle::sans(BODY), TEXT_MUTED).padding(SPACE_4));
         }
         let searching = self.search.is_some();
         for (index, entry) in shown.iter().enumerate() {
-            // Search results show where they are.
-            let name = if searching {
+            // Search results show where they are; what is in the bin,
+            // where it was.
+            let name = if let Some(binned) = self.bin.as_ref().and_then(|bin| bin.get(index)) {
+                let from = binned
+                    .original
+                    .parent()
+                    .map(folder_name)
+                    .unwrap_or_default();
+                format!("{}  ·  from {from}", entry.name)
+            } else if searching {
                 let place = entry
                     .path
                     .parent()
@@ -834,28 +1261,66 @@ impl Files {
                     .align_x(0.0),
             );
         }
-        parts.extend([
-            text_styled(entry.name.clone(), TextStyle::sans(TITLE).semibold(), TEXT),
-            fact("Kind", self.kind_name(entry)),
-        ]);
+        let binned = self
+            .bin
+            .as_ref()
+            .and_then(|bin| bin.iter().find(|b| b.path() == entry.path));
+        // Its name, or a field to give it another.
+        parts.push(match &self.renaming {
+            Some(name) => text_input(name.clone(), "Name", Message::EditName)
+                .on_submit(Message::Rename)
+                .on_escape(Message::CancelRename)
+                .autofocus()
+                .el(),
+            None => text_styled(entry.name.clone(), TextStyle::sans(TITLE).semibold(), TEXT),
+        });
+        parts.push(fact("Kind", self.kind_name(entry)));
         if !entry.folder {
             parts.push(fact(
                 "Size",
-                format!("{} ({} bytes)", listing::size_text(entry.size), entry.size),
+                if entry.size == 1 {
+                    "1 byte".to_string()
+                } else {
+                    format!("{} ({} bytes)", listing::size_text(entry.size), entry.size)
+                },
             ));
         }
         if let Some(modified) = entry.modified {
-            parts.push(fact("Modified", listing::time_text(modified)));
+            let label = if binned.is_some() {
+                "Deleted"
+            } else {
+                "Modified"
+            };
+            parts.push(fact(label, listing::time_text(modified)));
         }
         parts.push(fact("Access", listing::mode_text(entry.mode)));
-        parts.push(fact("Where", entry.path.display().to_string()));
-        if entry.folder {
+        if let Some(binned) = binned {
+            parts.push(fact("From", binned.original.display().to_string()));
+            parts.push(
+                row(
+                    SPACE_2,
+                    vec![
+                        button("Put back", Some(Message::PutBack))
+                            .kind(ButtonKind::Primary)
+                            .el(),
+                        button("Delete for good…", Some(Message::AskDelete))
+                            .kind(ButtonKind::Danger)
+                            .el(),
+                    ],
+                )
+                .el(),
+            );
+        } else {
+            parts.push(fact("Where", entry.path.display().to_string()));
+        }
+        // What is in the bin opens once it is put back.
+        if binned.is_none() && entry.folder {
             parts.push(
                 button("Open", Some(Message::Go(entry.path.clone())))
                     .kind(ButtonKind::Primary)
                     .el(),
             );
-        } else {
+        } else if binned.is_none() {
             // The programs that open it; the first is the usual one.
             for (which, opener) in self.openers(&entry.path).iter().enumerate() {
                 let kind = if which == 0 {
@@ -872,6 +1337,35 @@ impl Files {
                     .el(),
                 );
             }
+        }
+        if binned.is_none() {
+            let renaming = self.renaming.is_some();
+            parts.push(
+                row(
+                    SPACE_2,
+                    vec![
+                        if renaming {
+                            button("Rename", Some(Message::Rename))
+                                .kind(ButtonKind::Primary)
+                                .el()
+                        } else {
+                            button("Rename…", Some(Message::StartRename))
+                                .kind(ButtonKind::Subtle)
+                                .el()
+                        },
+                        if renaming {
+                            button("Cancel", Some(Message::CancelRename))
+                                .kind(ButtonKind::Subtle)
+                                .el()
+                        } else {
+                            button("Move to bin", Some(Message::ToBin))
+                                .kind(ButtonKind::Subtle)
+                                .el()
+                        },
+                    ],
+                )
+                .el(),
+            );
         }
         if let Some(notice) = &self.notice {
             parts.push(text_styled(
@@ -900,6 +1394,26 @@ impl Files {
 
     fn status(&self) -> Element<Message> {
         let count = self.shown().len();
+        if self.bin.is_some() {
+            let days = wastebin::KEPT_FOR.as_secs() / 86_400;
+            let text = match count {
+                0 => "Deleted files wait here to be put back.".to_string(),
+                1 => format!("1 item. It goes by itself after {days} days."),
+                _ => format!("{count} items. Each goes by itself after {days} days."),
+            };
+            return row(
+                SPACE_2,
+                vec![
+                    text_styled(text, TextStyle::sans(LABEL), TEXT_MUTED).grow(1.0),
+                    button("Empty bin…", (count > 0).then_some(Message::AskEmpty))
+                        .kind(ButtonKind::Subtle)
+                        .el(),
+                ],
+            )
+            .cross(Cross::Center)
+            .el()
+            .padding_xy(SPACE_4, SPACE_1);
+        }
         let text = match &self.search {
             Some(search) if search.more => {
                 format!("The first {count} found; there are more. Escape ends the search.")
@@ -911,14 +1425,106 @@ impl Files {
             Some(_) => format!("{count} found. Escape ends the search."),
             None => {
                 let hidden = self.entries.iter().filter(|e| e.hidden()).count();
-                if self.hidden || hidden == 0 {
-                    format!("{count} items")
+                let items = if count == 1 {
+                    "1 item".to_string()
                 } else {
-                    format!("{count} items, {hidden} hidden")
+                    format!("{count} items")
+                };
+                if self.hidden || hidden == 0 {
+                    items
+                } else {
+                    format!("{items}, {hidden} hidden")
                 }
             }
         };
         text_styled(text, TextStyle::sans(LABEL), TEXT_MUTED).padding_xy(SPACE_4, SPACE_2)
+    }
+}
+
+impl Files {
+    /// A question about a change that cannot be undone, in a bar above the
+    /// status: what will happen, Cancel, and the change named.
+    fn question(&self) -> Option<Element<Message>> {
+        let (text, action) = match self.asking? {
+            Asking::DeleteForGood => {
+                let (entry, _) = self.selection()?;
+                (
+                    format!("Delete “{}” for good? It cannot be put back.", entry.name),
+                    "Delete for good",
+                )
+            }
+            Asking::EmptyBin => {
+                let count = self.bin.as_ref().map_or(0, Vec::len);
+                let what = if count == 1 {
+                    "the 1 item".to_string()
+                } else {
+                    format!("all {count} items")
+                };
+                (
+                    format!("Delete {what} in the bin for good? They cannot be put back."),
+                    "Empty bin",
+                )
+            }
+        };
+        Some(
+            row(
+                SPACE_2,
+                vec![
+                    text_styled(text, TextStyle::sans(BODY), TEXT).grow(1.0),
+                    button("Cancel", Some(Message::Cancelled))
+                        .kind(ButtonKind::Regular)
+                        .el(),
+                    button(action, Some(Message::Confirmed))
+                        .kind(ButtonKind::Danger)
+                        .el(),
+                ],
+            )
+            .cross(Cross::Center)
+            .el()
+            .padding_xy(SPACE_4, SPACE_2)
+            .background(SURFACE)
+            .border(BORDER)
+            .el(),
+        )
+    }
+}
+
+/// The bin's place: a pail with a lid.
+fn bin_icon<M: 'static>() -> Element<M> {
+    Element::new(BinIcon { rect: Rect::ZERO })
+}
+
+struct BinIcon {
+    rect: Rect,
+}
+
+impl<M: 'static> Widget<M> for BinIcon {
+    fn layout(&mut self, _cx: &mut Context<M>, _path: &ui::Path, _max: Size) -> Size {
+        self.rect = Rect::new(0.0, 0.0, ICON, ICON);
+        Size::new(ICON, ICON)
+    }
+
+    fn place(&mut self, origin: Point) {
+        self.rect = Rect::from_origin_size(origin, self.rect.size());
+    }
+
+    fn paint(&mut self, canvas: &mut Canvas, _cx: &mut Context<M>, _path: &ui::Path) {
+        let r = self.rect;
+        canvas.fill_rounded(
+            Rect::new(r.x0 + 2.0, r.y0 + 3.0, r.x1 - 2.0, r.y0 + 5.0),
+            1.0,
+            TEXT_MUTED,
+        );
+        canvas.fill_rect(
+            Rect::new(r.x0 + 7.0, r.y0 + 1.0, r.x1 - 7.0, r.y0 + 3.0),
+            TEXT_MUTED,
+        );
+        canvas.stroke_rounded(
+            Rect::new(r.x0 + 4.0, r.y0 + 6.0, r.x1 - 4.0, r.y1 - 1.0),
+            2.0,
+            1.5,
+            TEXT_MUTED,
+        );
     }
 }
 
@@ -978,14 +1584,24 @@ impl<M: 'static> Widget<M> for Icon {
 fn main() {
     let cli = cli::Cli::parse();
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
-    let start = PathBuf::from(cli.path.unwrap_or(home));
+    let start = PathBuf::from(cli.path.clone().unwrap_or(home));
     if cli.list {
         std::process::exit(report::run(&start, cli.search.as_deref()));
     }
+    let asked_for = cli.path.is_some() || cli.search.is_some();
     let mut app = Files::new(&start);
+    app.asked_for = asked_for;
     if let Some(text) = cli.search {
         app.search_for(&text);
     }
+    // What has been in the bin long enough goes, out of the window's way.
+    std::thread::spawn(|| {
+        wastebin::expire(
+            &Files::bins(),
+            wastebin::KEPT_FOR,
+            std::time::SystemTime::now(),
+        )
+    });
     if let Err(error) = ui::wayland::run(app) {
         eprintln!("files: {error:?}");
         std::process::exit(1);
@@ -1143,6 +1759,117 @@ mod tests {
             .filter(|p| p[..3] == [0xfb, 0xbf, 0x24])
             .count();
         assert!(amber > 20, "{amber} amber pixels");
+    }
+
+    #[test]
+    fn deleting_renaming_and_the_bin() {
+        let _turn = DRAWING
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let root = std::env::temp_dir().join(format!("files-bin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let folder = root.join("work");
+        std::fs::create_dir_all(&folder).unwrap();
+        // SAFETY: tests take turns (DRAWING); no other one reads it.
+        unsafe { std::env::set_var("XDG_DATA_HOME", root.join("share")) };
+        std::fs::write(folder.join("a.txt"), "a").unwrap();
+        std::fs::write(folder.join("b.txt"), "b").unwrap();
+        let (a, b) = (folder.join("a.txt"), folder.join("b.txt"));
+        let mut app = Files::new(&a);
+        let mut fonts = Fonts::new();
+        let mut state = State::default();
+        let mut draw = |app: &Files, name: &str| {
+            let pixels = render(app, Size::new(920.0, 580.0), &mut fonts, &mut state);
+            if let Ok(dir) = std::env::var("UI_PNG_DIR") {
+                let file = std::fs::File::create(format!("{dir}/files-{name}.png")).unwrap();
+                let mut encoder = png::Encoder::new(file, 920, 580);
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.set_depth(png::BitDepth::Eight);
+                encoder
+                    .write_header()
+                    .unwrap()
+                    .write_image_data(&pixels)
+                    .unwrap();
+            }
+        };
+
+        // Into the bin at once, with Undo; the next one is selected.
+        app.update(Message::ToBin);
+        assert!(!a.exists());
+        assert_eq!(app.toasts.text(), Some("“a.txt” moved to the bin"));
+        assert_eq!(app.selection().unwrap().0.path, b);
+        draw(&app, "binned");
+        app.update(Message::Undo);
+        assert!(a.exists());
+        assert_eq!(app.selection().unwrap().0.path, a);
+
+        // Renamed; a name taken is not; Undo takes the name back.
+        app.update(Message::StartRename);
+        app.update(Message::EditName("b.txt".into()));
+        app.update(Message::Rename);
+        assert!(app.notice.as_deref().unwrap().contains("already"));
+        assert_eq!(app.renaming.as_deref(), Some("b.txt"));
+        draw(&app, "renaming");
+        app.update(Message::EditName("c.txt".into()));
+        app.update(Message::Rename);
+        assert!(!a.exists() && folder.join("c.txt").exists());
+        assert_eq!(app.selection().unwrap().0.name, "c.txt");
+        app.update(Message::Undo);
+        assert!(a.exists());
+
+        // In the bin: put back, and back in again with Undo.
+        app.update(Message::ToBin);
+        app.update(Message::ShowBin);
+        assert_eq!(app.title(), "Bin");
+        assert_eq!(app.shown().len(), 1);
+        assert_eq!(app.shown()[0].name, "a.txt");
+        app.update(Message::Select(0));
+        draw(&app, "bin");
+        app.update(Message::PutBack);
+        assert!(a.exists());
+        assert!(app.shown().is_empty());
+        app.update(Message::Undo);
+        assert!(!a.exists());
+        assert_eq!(app.shown().len(), 1);
+
+        // Deleting for good asks first; Escape's answer is no.
+        app.update(Message::Select(0));
+        app.update(Message::AskDelete);
+        assert_eq!(app.asking, Some(Asking::DeleteForGood));
+        draw(&app, "delete-for-good");
+        app.update(Message::Cancelled);
+        assert_eq!(app.shown().len(), 1);
+        app.update(Message::AskDelete);
+        app.update(Message::Confirmed);
+        assert!(app.shown().is_empty());
+        assert!(wastebin::list_in(&Files::bins()).is_empty());
+
+        // Emptying the bin asks too.
+        app.update(Message::Back);
+        assert_eq!(app.folder, folder);
+        app.update(Message::Select(0));
+        app.update(Message::ToBin);
+        app.update(Message::ShowBin);
+        app.update(Message::AskEmpty);
+        draw(&app, "empty-bin");
+        app.update(Message::Confirmed);
+        assert!(app.shown().is_empty());
+        assert!(!b.exists());
+
+        // Coming back to the folder left, unless one was asked for.
+        std::fs::write(&b, "b").unwrap();
+        app.update(Message::Back);
+        app.update(Message::Select(0));
+        let kept = ui::App::kept(&app).unwrap();
+        let mut again = Files::new(&root);
+        ui::App::restore(&mut again, &kept);
+        assert_eq!(again.folder, folder);
+        assert_eq!(again.selection().unwrap().0.path, b);
+        let mut asked = Files::new(&root);
+        asked.asked_for = true;
+        ui::App::restore(&mut asked, &kept);
+        assert_eq!(asked.folder, root);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
