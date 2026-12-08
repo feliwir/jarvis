@@ -7,6 +7,10 @@
 # it), and SmolLM2-135M-Instruct (8 bits, about 145 MB), a small one for
 # quick tests. All are pinned to a revision and checked against a SHA-256.
 #
+# For describing pictures: SmolVLM2-500M-Video-Instruct (Apache-2.0),
+# its language model and its vision encoder (SigLIP and the connector,
+# "mmproj") as ggml-org converted them, 8 bits, about 550 MB in all.
+#
 # For faces: OpenCV's YuNet (finds faces, MIT) and SFace (tells who they
 # are, Apache-2.0), and in disk/pictures/portraits public-domain portraits
 # from Wikimedia Commons (two of one person, one of another) that the
@@ -53,6 +57,15 @@ fetch https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/09816a
 fetch https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/resolve/12fd25f77366fa6b3b4b768ec3050bf629380bac/tokenizer.json \
     smollm2-135m-instruct-tokenizer.json \
     9ca9acddb6525a194ec8ac7a87f24fbba7232a9a15ffa1af0c1224fcd888e47c
+fetch https://huggingface.co/ggml-org/SmolVLM2-500M-Video-Instruct-GGUF/resolve/ccd7aae53bcb1997355c2f094959e72b3642ce17/SmolVLM2-500M-Video-Instruct-Q8_0.gguf \
+    smolvlm2-500m-q8_0.gguf \
+    6f67b8036b2469fcd71728702720c6b51aebd759b78137a8120733b4d66438bc
+fetch https://huggingface.co/ggml-org/SmolVLM2-500M-Video-Instruct-GGUF/resolve/ccd7aae53bcb1997355c2f094959e72b3642ce17/mmproj-SmolVLM2-500M-Video-Instruct-Q8_0.gguf \
+    smolvlm2-500m-mmproj-q8_0.gguf \
+    921dc7e259f308e5b027111fa185efcbf33db13f6e35749ddf7f5cdb60ef520b
+fetch https://huggingface.co/HuggingFaceTB/SmolVLM2-500M-Video-Instruct/resolve/4cde9d208e19519c36917aa170fffc7e381aa0ad/tokenizer.json \
+    smolvlm2-500m-tokenizer.json \
+    5ece781dc8d2b2f3e2f289ca0ae50b17cfc27dd27bfe7971bb8241e0b964331a
 fetch https://huggingface.co/opencv/face_detection_yunet/resolve/3cc26e7f1014a5ee5d74a42acee58bafc9d0a310/face_detection_yunet_2023mar.onnx \
     face_detection_yunet_2023mar.onnx \
     8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4

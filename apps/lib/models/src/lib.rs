@@ -15,11 +15,15 @@
 //!
 //! [`onnx`] runs small vision networks from ONNX files (convolutional
 //! ones); [`faces`] uses two of them to find faces and tell them apart.
+//! [`vision`] turns a picture into embeddings a language model reads in
+//! place of tokens ([`Model::forward_embeddings`]): SmolVLM's SigLIP
+//! encoder and connector.
 
 use std::fmt;
 
 pub mod faces;
 pub mod onnx;
+pub mod vision;
 
 use tensor::source::WeightSource;
 use tensor::{Backend, CacheInfo, Graph, Shape, Var, WeightInfo};
@@ -304,7 +308,45 @@ where
     /// # Panics
     /// If `tokens` is empty or there is no room for it in `state`.
     pub fn forward(&self, backend: &B, state: &mut State<B>, tokens: &[u32]) -> Vec<f32> {
-        let t = tokens.len();
+        self.forward_input(backend, state, Input::Tokens(tokens))
+    }
+
+    /// As [`forward`](Self::forward), for inputs given as embeddings
+    /// (`t × config.dim`, row after row): the tokens' own (from
+    /// [`embed`](Self::embed)), with a picture's in place of some.
+    ///
+    /// # Panics
+    /// If there are none, they are not whole rows, or there is no room.
+    pub fn forward_embeddings(
+        &self,
+        backend: &B,
+        state: &mut State<B>,
+        embeddings: &[f32],
+    ) -> Vec<f32> {
+        assert!(
+            embeddings.len().is_multiple_of(self.config.dim),
+            "embeddings of {} values, not rows of {}",
+            embeddings.len(),
+            self.config.dim
+        );
+        self.forward_input(backend, state, Input::Embeddings(embeddings))
+    }
+
+    /// The embeddings of `tokens`, `tokens.len() × config.dim`.
+    pub fn embed(&self, backend: &B, tokens: &[u32]) -> Vec<f32> {
+        let mut graph = Graph::new();
+        let ids = graph.input(Shape([1, 1, tokens.len()]));
+        let x = graph.get_rows(&self.embed, ids);
+        graph.output(x);
+        let ids: Vec<f32> = tokens.iter().map(|&id| id as f32).collect();
+        backend.run(&graph, &[&ids]).remove(0)
+    }
+
+    fn forward_input(&self, backend: &B, state: &mut State<B>, input: Input<'_>) -> Vec<f32> {
+        let t = match input {
+            Input::Tokens(tokens) => tokens.len(),
+            Input::Embeddings(rows) => rows.len() / self.config.dim,
+        };
         assert!(t > 0, "no tokens");
         assert!(
             state.position + t <= state.capacity,
@@ -314,19 +356,25 @@ where
             state.capacity
         );
         let mut graph = Graph::new();
-        let ids = graph.input(Shape([1, 1, t]));
-        let logits = self.build(&mut graph, ids, state);
+        let (x, values) = match input {
+            Input::Tokens(tokens) => {
+                let ids = graph.input(Shape([1, 1, t]));
+                let x = graph.get_rows(&self.embed, ids);
+                (x, tokens.iter().map(|&id| id as f32).collect())
+            }
+            Input::Embeddings(rows) => (graph.input(Shape([1, t, self.config.dim])), rows.to_vec()),
+        };
+        let logits = self.build(&mut graph, x, state);
         graph.output(logits);
-        let ids: Vec<f32> = tokens.iter().map(|&id| id as f32).collect();
-        let mut outputs = backend.run(&graph, &[&ids]);
+        let mut outputs = backend.run(&graph, &[&values]);
         state.position += t;
         outputs.remove(0)
     }
 
-    /// The graph of one forward pass of the tokens `ids` (`[1, 1, t]`).
-    fn build<'a>(&'a self, g: &mut Graph<'a, B>, ids: Var, state: &'a State<B>) -> Var {
+    /// The graph of one forward pass of the inputs `x` (`[1, t, dim]`).
+    fn build<'a>(&'a self, g: &mut Graph<'a, B>, x: Var, state: &'a State<B>) -> Var {
         let c = &self.config;
-        let t = g.shape(ids).elems();
+        let t = g.shape(x).rows();
         let position = state.position;
         let seen = position + t;
         let neox = c.arch.neox();
@@ -340,7 +388,7 @@ where
             let x = g.reshape(x, Shape([t, heads, c.head_dim]));
             g.swap_batch_rows(x)
         };
-        let mut x = g.get_rows(&self.embed, ids);
+        let mut x = x;
         for (layer, (keys, values)) in self.layers.iter().zip(&state.caches) {
             let h = norm(g, x, &layer.attn_norm);
             let mut q = g.matmul(h, &layer.q);
@@ -386,6 +434,13 @@ where
         let last = norm(g, last, &self.norm);
         g.matmul(last, self.output.as_ref().unwrap_or(&self.embed))
     }
+}
+
+/// What a forward pass reads: tokens, or their embeddings.
+#[derive(Clone, Copy)]
+enum Input<'a> {
+    Tokens(&'a [u32]),
+    Embeddings(&'a [f32]),
 }
 
 /// The likeliest token by `logits`.

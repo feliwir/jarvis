@@ -7,6 +7,13 @@
 //! and values (the weights themselves are shared), so continuing it only
 //! costs the new tokens, and several conversations can be kept side by
 //! side.
+//!
+//! [`Vision`] describes pictures: SmolVLM2, which reads a picture's
+//! embeddings with the words.
+
+pub mod vision;
+
+pub use vision::Vision;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
