@@ -435,7 +435,7 @@ In the order the work depends on. Earlier entries unblock later ones.
 | 8 | Compact shell: handle, gestures, switcher, status bar, insets | The phone |
 | 9 | On-screen keyboard | The phone |
 | 10 | Docked assistant panel on expanded screens | Home at every size |
-| 11 | A settings surface and assistant tools for scale, theme, text size, language, region | Replaces the Super shortcuts |
+| 11 | A settings surface and assistant tools for scale, theme, text size, language, region (Settings has the scale and thumbnails) | Replaces the Super shortcuts |
 | 12 | String catalogue, runtime language change, region formats | Translation |
 | 13 | Fallback fonts per script; per-script line height | Non-Latin languages |
 | 14 | Keyboard layouts | Non-US keyboards |

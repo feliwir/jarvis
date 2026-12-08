@@ -1,0 +1,41 @@
+[package]
+version = "0.0.1"
+description = "The system's settings in one place"
+
+[source]
+# Jarvis's own: built from this repository.
+path = "apps/bin/settings"
+
+[build]
+template = "cargo"
+
+[build.cargo]
+package = "settings"
+
+# How it is found and opened (see the appinfo library): installed as
+# /share/apps/settings.toml.
+[app]
+name = "Settings"
+description = "The system's settings: how large everything on the screen is, and how large thumbnails are"
+keywords = ["settings", "preferences", "options", "display", "scale", "zoom", "size", "larger", "smaller", "text size", "thumbnails"]
+exec = "settings"
+window = true
+
+# What the assistant can ask it, without a window (see the appinfo
+# library).
+[app.tools.show]
+description = "The system's settings now: the screen's scale (how large text, windows and pictures are) and the most it can be, and the size of thumbnails in lists such as Files."
+changes = false
+args = ["--print"]
+
+[app.tools.scale]
+description = "Make everything on the screen (text, windows, pictures) larger or smaller, like \"make the text bigger\". It changes at once and is remembered."
+changes = true
+args = ["--print", "--scale={scale}"]
+parameters = { scale = "larger, smaller, default (100%), or a percentage like 150%" }
+
+[app.tools.thumbnails]
+description = "Make thumbnails of pictures and documents in lists, as in Files, larger or smaller. It changes at once, also in open windows, and is remembered."
+changes = true
+args = ["--print", "--thumbnails={size}"]
+parameters = { size = "smallest, small, medium, large, larger, largest, or larger, smaller or default" }

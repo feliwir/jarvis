@@ -1,0 +1,19 @@
+[package]
+name = "settings"
+description = "The system's settings in one place: how large everything on the screen is"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+appinfo = { path = "../../lib/appinfo" }
+clap = { version = "4.6.10", features = ["derive"] }
+gfx = { path = "../../lib/gfx" }
+ui = { path = "../../lib/ui" }
+
+[dev-dependencies]
+png = "0.17"
+
+[build-dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+clap_mangen = "0.3.4"

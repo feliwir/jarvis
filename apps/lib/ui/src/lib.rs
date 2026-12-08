@@ -22,6 +22,7 @@ pub mod host;
 pub mod keep;
 pub mod keys;
 pub mod protocols;
+pub mod settings;
 pub mod toast;
 pub mod wayland;
 pub mod widget;

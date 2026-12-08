@@ -3942,6 +3942,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "settings"
+version = "0.0.1"
+dependencies = [
+ "appinfo",
+ "clap",
+ "clap_mangen",
+ "gfx",
+ "png 0.17.16",
+ "ui",
+]
+
+[[package]]
 name = "sevenz-rust2"
 version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

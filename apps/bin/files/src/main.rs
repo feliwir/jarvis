@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use clap::Parser;
 use gfx::TextStyle;
 use gfx::palette::*;
+use ui::settings::thumbnails;
 use ui::*;
 
 use appinfo::kinds::{self, Kind};
@@ -150,16 +151,10 @@ struct Files {
     /// where it was left.
     asked_for: bool,
     thumbs: gallery::Thumbnails,
-    /// Which of `THUMBNAILS` the list's thumbnails are.
-    thumbnail: usize,
+    /// The system's settings: the size of thumbnails, which Settings
+    /// changes too.
+    settings: ui::settings::Store,
 }
-
-/// The sizes of the list's thumbnails, the room for an entry's icon
-/// when some show one.
-const THUMBNAILS: [f64; 6] = [24.0, 32.0, 48.0, 64.0, 96.0, 128.0];
-
-/// The size they start at.
-const THUMBNAIL: usize = 1;
 
 /// Most changes Undo goes back through.
 const UNDO_MOST: usize = 50;
@@ -205,7 +200,7 @@ impl Files {
             toasts: ui::toast::Toasts::new(),
             asked_for: false,
             thumbs: gallery::Thumbnails::new(),
-            thumbnail: THUMBNAIL,
+            settings: ui::settings::Store::system(),
         };
         files.go(start);
         files.back.clear();
@@ -312,6 +307,11 @@ impl Files {
             }
         }
     }
+    /// Which of the sizes of thumbnails the settings say.
+    fn thumbnail(&self) -> usize {
+        thumbnails::index(self.settings.number(thumbnails::NAME, thumbnails::DEFAULT))
+    }
+
     /// Whether `entry` shows a thumbnail.
     fn has_thumbnail(&self, entry: &Entry) -> bool {
         !entry.folder && self.thumbs.may_show(&entry.path)
@@ -937,13 +937,17 @@ impl App for Files {
                 }
             }
             Message::Thumbnails(step) => {
-                self.thumbnail = match step {
-                    0 => THUMBNAIL,
+                let index = match step {
+                    0 => thumbnails::index(thumbnails::DEFAULT),
                     _ => self
-                        .thumbnail
+                        .thumbnail()
                         .saturating_add_signed(step as isize)
-                        .min(THUMBNAILS.len() - 1),
+                        .min(thumbnails::SIZES.len() - 1),
                 };
+                let size = thumbnails::SIZES[index].0.to_string();
+                if let Err(error) = self.settings.set(thumbnails::NAME, &size) {
+                    self.notice = Some(format!("Cannot change the setting: {error}"));
+                }
             }
             Message::Confirmed => self.confirmed(),
             Message::Cancelled => self.asking = None,
@@ -951,11 +955,11 @@ impl App for Files {
     }
 
     fn tick(&mut self) -> bool {
-        self.toasts.tick() | self.thumbs.tick()
+        // Settings may have changed the size of thumbnails.
+        self.toasts.tick() | self.thumbs.tick() | self.settings.changed()
     }
 
-    /// The folder shown, whether hidden files are, the one selected, and
-    /// how large thumbnails are.
+    /// The folder shown, whether hidden files are, and the one selected.
     fn kept(&self) -> Option<String> {
         let selected = self
             .selection()
@@ -963,28 +967,21 @@ impl App for Files {
             .map(|(entry, _)| entry.name)
             .unwrap_or_default();
         Some(format!(
-            "folder\t{}\nhidden\t{}\nselected\t{selected}\nthumbnails\t{}\n",
+            "folder\t{}\nhidden\t{}\nselected\t{selected}\n",
             self.folder.display(),
-            u8::from(self.hidden),
-            THUMBNAILS[self.thumbnail]
+            u8::from(self.hidden)
         ))
     }
 
     fn restore(&mut self, kept: &str) {
+        if self.asked_for {
+            return;
+        }
         let field = |name: &str| {
             kept.lines()
                 .find_map(|line| line.strip_prefix(name)?.strip_prefix('\t'))
                 .unwrap_or_default()
         };
-        // The size is kept wherever it starts.
-        if let Ok(size) = field("thumbnails").parse::<f64>()
-            && let Some(index) = THUMBNAILS.iter().position(|&s| s == size)
-        {
-            self.thumbnail = index;
-        }
-        if self.asked_for {
-            return;
-        }
         let folder = PathBuf::from(field("folder"));
         if !folder.is_dir() {
             return;
@@ -1383,7 +1380,7 @@ impl Files {
         // Rows grow for thumbnails when any has one. They are asked for
         // from the last, so the first, at the top, are made first.
         let room = if shown.iter().any(|e| self.has_thumbnail(e)) {
-            THUMBNAILS[self.thumbnail]
+            thumbnails::SIZES[self.thumbnail()].0
         } else {
             ICON
         };
@@ -1811,21 +1808,19 @@ impl Files {
         if !shown.iter().any(|e| self.has_thumbnail(e)) {
             return text.padding_xy(SPACE_4, SPACE_2);
         }
-        let last = THUMBNAILS.len() - 1;
+        let last = thumbnails::SIZES.len() - 1;
+        let now = self.thumbnail();
         row(
             SPACE_1,
             vec![
                 text.grow(1.0),
                 text_styled("Thumbnails", TextStyle::sans(LABEL), TEXT_MUTED),
-                button("−", (self.thumbnail > 0).then_some(Message::Thumbnails(-1)))
+                button("−", (now > 0).then_some(Message::Thumbnails(-1)))
                     .kind(ButtonKind::Subtle)
                     .el(),
-                button(
-                    "+",
-                    (self.thumbnail < last).then_some(Message::Thumbnails(1)),
-                )
-                .kind(ButtonKind::Subtle)
-                .el(),
+                button("+", (now < last).then_some(Message::Thumbnails(1)))
+                    .kind(ButtonKind::Subtle)
+                    .el(),
             ],
         )
         .cross(Cross::Center)
@@ -2314,6 +2309,7 @@ mod tests {
         )
         .unwrap();
         let mut app = Files::new(&root.join("plan.xyz"));
+        app.settings = ui::settings::Store::at(root.join("settings"));
         app.thumbs = gallery::Thumbnails::with_cache(None).with_programs(vec![xyz]);
         let entries: Vec<Entry> = app.shown().into_iter().cloned().collect();
         let shows: Vec<(String, bool)> = entries
@@ -2338,7 +2334,7 @@ mod tests {
         // Every thumbnail asked for is made: the list's and the details'.
         assert!(!app.thumbs.busy());
         for entry in entries.iter().filter(|e| app.has_thumbnail(e)) {
-            let key = gallery::Key::whole(&entry.path, THUMBNAILS[THUMBNAIL]);
+            let key = gallery::Key::whole(&entry.path, thumbnails::DEFAULT);
             assert!(
                 matches!(app.thumbs.get(&key), gallery::Thumb::Ready(_)),
                 "{}",
@@ -2346,7 +2342,7 @@ mod tests {
             );
         }
         // Its shape kept: the wide picture is wide in the list too.
-        let wide = gallery::Key::whole(root.join("green.png"), THUMBNAILS[THUMBNAIL]);
+        let wide = gallery::Key::whole(root.join("green.png"), thumbnails::DEFAULT);
         let gallery::Thumb::Ready(made) = app.thumbs.get(&wide) else {
             panic!("the picture's thumbnail");
         };
@@ -2367,29 +2363,34 @@ mod tests {
     }
 
     #[test]
-    fn thumbnails_grow_and_shrink_and_are_remembered() {
+    fn thumbnails_grow_and_shrink_as_the_setting_says() {
+        let folder = std::env::temp_dir().join(format!("files-settings-{}", std::process::id()));
+        let path = folder.join("settings");
         let mut app = Files::new(Path::new("/"));
-        assert_eq!(THUMBNAILS[app.thumbnail], 32.0);
+        app.settings = ui::settings::Store::at(&path);
+        let size = |app: &Files| thumbnails::SIZES[app.thumbnail()].0;
+        assert_eq!(size(&app), 32.0);
         app.update(Message::Thumbnails(1));
         app.update(Message::Thumbnails(1));
-        assert_eq!(THUMBNAILS[app.thumbnail], 64.0);
+        assert_eq!(size(&app), 64.0);
         for _ in 0..10 {
             app.update(Message::Thumbnails(1));
         }
-        assert_eq!(THUMBNAILS[app.thumbnail], 128.0);
-        let kept = app.kept().unwrap();
+        assert_eq!(size(&app), 128.0);
         app.update(Message::Thumbnails(0));
-        assert_eq!(THUMBNAILS[app.thumbnail], 32.0);
+        assert_eq!(size(&app), 32.0);
         for _ in 0..10 {
             app.update(Message::Thumbnails(-1));
         }
-        assert_eq!(THUMBNAILS[app.thumbnail], 24.0);
-        // Started again, even on a folder asked for, they are as large as
-        // they were left.
-        let mut again = Files::new(Path::new("/"));
-        again.asked_for = true;
-        again.restore(&kept);
-        assert_eq!(THUMBNAILS[again.thumbnail], 128.0);
+        assert_eq!(size(&app), 24.0);
+        // Settings changes it, and a Files open sees it at its next tick.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        ui::settings::Store::at(&path)
+            .set(thumbnails::NAME, "96")
+            .unwrap();
+        assert!(app.tick());
+        assert_eq!(size(&app), 96.0);
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
