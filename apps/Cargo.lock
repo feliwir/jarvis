@@ -2127,6 +2127,7 @@ dependencies = [
  "image",
  "kamadak-exif",
  "library",
+ "llm",
  "models",
  "png 0.17.16",
  "tensor",
@@ -3029,6 +3030,7 @@ dependencies = [
  "gfx",
  "hayro",
  "image",
+ "llm",
  "ui",
 ]
 

@@ -19,6 +19,21 @@ pub fn details(path: &Path) -> Result<String, String> {
     Ok(out)
 }
 
+/// What the picture at `path` shows, the right way up, in a few
+/// sentences by the vision model in `models`.
+pub fn describe(path: &Path, models: &Path) -> Result<String, String> {
+    let picture = load::load(path)?;
+    let vision = llm::Vision::load(&models.to_string_lossy())?;
+    let rgb = picture.preview.to_rgb8();
+    let text = vision.describe(rgb.as_raw(), rgb.width() as usize, rgb.height() as usize)?;
+    Ok(format!(
+        "{}
+{text}
+",
+        path.display()
+    ))
+}
+
 /// A turn by its name: right (clockwise), left, or around.
 pub fn turn(name: &str) -> Result<Turn, String> {
     match name.trim().to_lowercase().as_str() {

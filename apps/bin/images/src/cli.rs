@@ -45,6 +45,10 @@ pub struct Cli {
     /// Print what FILE is, without a window.
     #[arg(long, conflicts_with_all = ["turn", "mirror", "crop"], requires = "file")]
     pub details: bool,
+    /// Print what FILE shows, in a few sentences said by the vision model
+    /// (SmolVLM2), without a window.
+    #[arg(long, conflicts_with_all = ["details", "turn", "mirror", "crop", "index", "find", "thumbnail"], requires = "file")]
+    pub describe: bool,
     /// Turn FILE right (clockwise), left or around, saving a copy.
     #[arg(long, value_name = "WAY", requires = "file")]
     pub turn: Option<String>,
@@ -62,7 +66,7 @@ pub struct Cli {
     /// With --index: index again every five minutes, for good.
     #[arg(long, requires = "index")]
     pub watch: bool,
-    /// Where the face networks are.
+    /// Where the face networks and the vision model are.
     #[arg(
         long,
         value_name = "FOLDER",

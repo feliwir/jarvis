@@ -850,6 +850,17 @@ fn main() {
         }
         return;
     }
+    if let (true, Some(file)) = (cli.describe, &cli.file) {
+        let path = absolute(Path::new(file));
+        match headless::describe(&path, Path::new(&cli.models)) {
+            Ok(text) => print!("{text}"),
+            Err(why) => {
+                eprintln!("images: {}: {why}", path.display());
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if let Some(folders) = cli.index {
         let folders = folders.iter().map(|f| absolute(Path::new(f))).collect();
         if let Err(why) = index::run(folders, cli.watch, Path::new(&cli.models)) {

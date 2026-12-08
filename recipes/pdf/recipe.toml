@@ -54,6 +54,13 @@ args = ["--images", "--pages={pages}", "--", "{document}"]
 parameters = { document = "The document, as a full path like /home/user/report.pdf", pages = "Only these pages, from 1: 3, 2-5 or 4- (all if left out)" }
 optional = ["pages"]
 
+[app.tools.describe]
+description = "What the pictures in a PDF document show (photos, charts, scans), a few sentences each, said by a small vision model: at most 4 at a time, so ask for a few pages at once"
+changes = false
+args = ["--images", "--describe", "--pages={pages}", "--", "{document}"]
+parameters = { document = "The document, as a full path like /home/user/report.pdf", pages = "Only these pages, from 1: 3, 2-5 or 4- (all if left out)" }
+optional = ["pages"]
+
 [app.tools.save_images]
 description = "Save the pictures in a PDF document as PNG files into a folder, to use elsewhere. Says where each went."
 # It writes files: the assistant asks the user first.

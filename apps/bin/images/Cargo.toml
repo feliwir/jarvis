@@ -16,6 +16,8 @@ kamadak-exif = "0.6.2"
 gallery = { path = "../../lib/gallery" }
 library = { path = "../../lib/library" }
 models = { path = "../../lib/models" }
+# Describing pictures (SmolVLM2).
+llm = { path = "../../lib/llm" }
 tensor = { path = "../../lib/tensor" }
 
 [build-dependencies]

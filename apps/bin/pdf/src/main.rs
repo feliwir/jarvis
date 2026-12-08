@@ -256,6 +256,9 @@ fn print(result: Result<String, String>, path: &Path) {
     }
 }
 
+/// Pictures `--describe` describes at most in one go.
+const DESCRIBED_MOST: usize = 4;
+
 fn main() {
     let cli = cli::Cli::parse();
     let file = cli.file.as_deref().map(|f| absolute(Path::new(f)));
@@ -276,12 +279,37 @@ fn main() {
         }
         if cli.images {
             let save = cli.save_images.as_deref().map(|f| absolute(Path::new(f)));
-            if cli.describe {
-                eprintln!("pdf: describing pictures needs the vision model, which is not here yet");
-                std::process::exit(1);
-            }
+            // Loaded once, for all the pictures.
+            let vision = if cli.describe {
+                match llm::Vision::load(&cli.models) {
+                    Ok(vision) => Some(vision),
+                    Err(why) => {
+                        eprintln!("pdf: {why}");
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                None
+            };
+            // A few at a time: each takes seconds, and the assistant's
+            // tools a half minute at most.
+            let mut described = 0;
+            let mut describe = |picture: &image::RgbaImage| {
+                let vision = vision.as_ref().ok_or("no vision model")?;
+                if described == DESCRIBED_MOST {
+                    return Err(format!(
+                        "only {DESCRIBED_MOST} are described at a time; ask for fewer pages"
+                    ));
+                }
+                described += 1;
+                let rgb = image::DynamicImage::ImageRgba8(picture.clone()).into_rgb8();
+                vision.describe(rgb.as_raw(), rgb.width() as usize, rgb.height() as usize)
+            };
+            let describe: Option<headless::Describe<'_>> = vision
+                .is_some()
+                .then_some(&mut describe as headless::Describe<'_>);
             print(
-                headless::images(path, cli.pages.as_deref(), save.as_deref(), None),
+                headless::images(path, cli.pages.as_deref(), save.as_deref(), describe),
                 path,
             );
             return;

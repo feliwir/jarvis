@@ -14,6 +14,8 @@ ui = { path = "../../lib/ui" }
 hayro = "0.10"
 # Writing thumbnails and the pictures in a document.
 image = { version = "0.25.10", default-features = false, features = ["png"] }
+# Describing the pictures in a document (SmolVLM2).
+llm = { path = "../../lib/llm" }
 
 [build-dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
