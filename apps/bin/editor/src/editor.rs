@@ -37,6 +37,8 @@ const SAMPLE: usize = 64 * 1024;
 const RECOUNT: Duration = Duration::from_millis(500);
 /// Copied text kept over a save at most; more is let go.
 const KEEP_COPIED: u64 = 16 << 20;
+/// Most of a copy other programs get, as text.
+const SHARED_MOST: u64 = 4 << 20;
 /// How far a word is looked for.
 const WORD: usize = 4096;
 
@@ -68,6 +70,9 @@ pub struct Editor {
     /// Text cut or copied (as pieces of the document: copying a gigabyte
     /// copies nothing).
     pub clipboard: Vec<Piece>,
+    /// The same, as it went on the desktop's clipboard, if it is text and
+    /// not too much: pasted back, it is pasted as the pieces.
+    copied: Option<String>,
     pub modifiers: Modifiers,
     /// What to tell (an error, a result).
     pub notice: Option<String>,
@@ -115,6 +120,7 @@ impl Editor {
             hex_width: 16,
             goal: None,
             clipboard: Vec::new(),
+            copied: None,
             modifiers: Modifiers::default(),
             notice: None,
             index,
@@ -634,9 +640,17 @@ impl Editor {
     }
 
     pub fn copy(&mut self) {
-        if let Some((start, end)) = self.selection() {
-            self.clipboard = self.document.pieces_of(start, end - start);
-        }
+        let Some((start, end)) = self.selection() else {
+            return;
+        };
+        self.clipboard = self.document.pieces_of(start, end - start);
+        // Other programs get it if it is text and not too much; else
+        // nothing, rather than what was copied before (and this editor,
+        // pasting nothing, pastes its pieces).
+        self.copied = (end - start <= SHARED_MOST)
+            .then(|| String::from_utf8(self.document.read_pieces(&self.clipboard)).ok())
+            .flatten();
+        ui::clipboard::copy(self.copied.clone().unwrap_or_default());
     }
 
     pub fn cut(&mut self) {
@@ -646,6 +660,20 @@ impl Editor {
         }
     }
 
+    /// The clipboard's text came (asked for with `ui::clipboard::paste`):
+    /// what this editor copied is pasted as its pieces, anything else as
+    /// text.
+    pub fn paste_text(&mut self, text: &str) {
+        if self.copied.as_deref() == Some(text) || (text.is_empty() && self.copied.is_none()) {
+            return self.paste();
+        }
+        if self.busy() {
+            return;
+        }
+        self.type_bytes(text.as_bytes(), false);
+    }
+
+    /// Pastes what this editor cut or copied last.
     pub fn paste(&mut self) {
         if self.clipboard.is_empty() || self.busy() {
             return;

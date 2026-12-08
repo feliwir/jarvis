@@ -28,10 +28,10 @@ use std::time::{Duration, Instant};
 
 use gfx::{Canvas, Fonts, Point, Size};
 use wayland_client::protocol::{
-    wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
-    wl_shm_pool, wl_surface,
+    wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
+    wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
 };
-use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
 };
@@ -41,6 +41,9 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 use crate::keys::{self, Modifiers};
 use crate::protocols::client::jarvis_embedding_v1::{self, JarvisEmbeddingV1};
 use crate::{App, Context, Event, Frame, Request, State};
+
+/// The types text is copied in, the one asked for first.
+const TEXT: [&str; 3] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"];
 
 /// A window's size when the application does not say (`App::size`).
 pub const DEFAULT_SIZE: (u32, u32) = (720, 480);
@@ -144,8 +147,18 @@ struct Window<A: App> {
     waiting_frame: bool,
     pointer: Point,
     last_press: u32,
+    /// The serial of the last key or press: copying names it.
+    last_input: u32,
     modifiers: Modifiers,
     closed: bool,
+    /// The clipboard (see [`crate::clipboard`]): the desktop's device,
+    /// what is on it as offered to this program, what this program put on
+    /// it, and the clipboard's text coming in to be pasted.
+    data_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
+    data_device: Option<wl_data_device::WlDataDevice>,
+    offer: Option<wl_data_offer::WlDataOffer>,
+    source: Option<(wl_data_source::WlDataSource, String)>,
+    pasting: Option<(std::io::PipeReader, Vec<u8>)>,
 }
 
 impl<A: App + 'static> Window<A> {
@@ -219,6 +232,72 @@ impl<A: App + 'static> Window<A> {
                 }
             }
         }
+    }
+
+    /// Does what was asked of the clipboard since the last look: puts text
+    /// on it, or asks for its text to paste.
+    fn clipboard(&mut self, qh: &QueueHandle<Self>) {
+        let (copy, paste) = crate::clipboard::take();
+        if let Some(text) = copy
+            && let (Some(manager), Some(device)) = (&self.data_manager, &self.data_device)
+        {
+            let source = manager.create_data_source(qh, ());
+            for kind in TEXT {
+                source.offer(kind.into());
+            }
+            device.set_selection(Some(&source), self.last_input);
+            if let Some((old, _)) = self.source.replace((source, text)) {
+                old.destroy();
+            }
+        }
+        if !paste {
+            return;
+        }
+        // What this program copied, or all there is without the desktop's
+        // clipboard: no need to ask.
+        if self.source.is_some() || self.data_device.is_none() {
+            if let Some(text) = crate::clipboard::own() {
+                self.handle_events(vec![Event::Paste(text)]);
+            }
+            return;
+        }
+        let Some(offer) = &self.offer else {
+            return;
+        };
+        let types = offer
+            .data::<std::sync::Mutex<Vec<String>>>()
+            .map(|types| types.lock().unwrap().clone())
+            .unwrap_or_default();
+        let Some(kind) = TEXT.iter().find(|t| types.iter().any(|o| o == *t)) else {
+            return;
+        };
+        let Ok((reader, writer)) = std::io::pipe() else {
+            return;
+        };
+        let _ = rustix::fs::fcntl_setfl(&reader, rustix::fs::OFlags::NONBLOCK);
+        offer.receive(kind.to_string(), writer.as_fd());
+        self.pasting = Some((reader, Vec::new()));
+    }
+
+    /// Reads what came of the clipboard's text; once all has, pastes it.
+    fn read_paste(&mut self) {
+        use std::io::Read;
+        let Some((pipe, got)) = &mut self.pasting else {
+            return;
+        };
+        let mut chunk = [0u8; 4096];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => got.extend_from_slice(&chunk[..n]),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        let (_, got) = self.pasting.take().expect("pasting");
+        let text = String::from_utf8_lossy(&got).into_owned();
+        self.handle_events(vec![Event::Paste(text)]);
     }
 
     /// Makes buffers for the current size and scale, if they do not fit.
@@ -479,8 +558,14 @@ fn session<A: App + 'static>(
         waiting_frame: false,
         pointer: Point::ORIGIN,
         last_press: 0,
+        last_input: 0,
         modifiers: Modifiers::default(),
         closed: false,
+        data_manager: None,
+        data_device: None,
+        offer: None,
+        source: None,
+        pasting: None,
     };
     let debug = std::env::var("UI_DEBUG").is_ok();
     if debug {
@@ -493,6 +578,9 @@ fn session<A: App + 'static>(
         eprintln!("ui: globals bound");
     }
     crate::set_embedded(window.embedding.is_some());
+    if let (Some(manager), Some(seat)) = (&window.data_manager, &window.seat) {
+        window.data_device = Some(manager.get_data_device(seat, &qh, ()));
+    }
     // Back as it was left: once, in a window of its own.
     let mut keeper = (window.embedding.is_none()).then(Keeper::new);
     if let Some(keeper) = &keeper
@@ -569,9 +657,17 @@ fn session<A: App + 'static>(
                     .iter()
                     .map(|fd| rustix::event::PollFd::new(fd, rustix::event::PollFlags::IN)),
             );
+            if let Some((pipe, _)) = &window.pasting {
+                fds.push(rustix::event::PollFd::new(
+                    pipe,
+                    rustix::event::PollFlags::IN,
+                ));
+            }
             let timeout = rustix::event::Timespec::try_from(wait).ok();
             let ready = rustix::event::poll(&mut fds, timeout.as_ref()).unwrap_or(0);
-            woken = fds[1..].iter().any(|fd| !fd.revents().is_empty());
+            woken = fds[1..=extra.len()]
+                .iter()
+                .any(|fd| !fd.revents().is_empty());
             let window_ready = !fds[0].revents().is_empty();
             drop(fds);
             if ready > 0 && window_ready {
@@ -581,6 +677,8 @@ fn session<A: App + 'static>(
         queue
             .dispatch_pending(&mut window)
             .map_err(|e| Error::Protocol(e.to_string()))?;
+        window.read_paste();
+        window.clipboard(&qh);
         if woken && window.app.tick() {
             window.dirty = true;
         }
@@ -711,6 +809,9 @@ impl<A: App + 'static> Dispatch<wl_registry::WlRegistry, ()> for Window<A> {
                     window.scales = Some(registry.bind(name, 1, qh, ()));
                 }
                 "wp_viewporter" => window.viewporter = Some(registry.bind(name, 1, qh, ())),
+                "wl_data_device_manager" => {
+                    window.data_manager = Some(registry.bind(name, version.min(3), qh, ()));
+                }
                 "jarvis_embedding_v1" => {
                     window.embedding = Some(registry.bind(name, 1, qh, ()));
                 }
@@ -931,6 +1032,7 @@ impl<A: App + 'static> Dispatch<wl_pointer::WlPointer, ()> for Window<A> {
             } => {
                 if state == wl_pointer::ButtonState::Pressed {
                     window.last_press = serial;
+                    window.last_input = serial;
                     vec![Event::PointerDown(window.pointer)]
                 } else {
                     vec![Event::PointerUp(window.pointer)]
@@ -958,11 +1060,13 @@ impl<A: App + 'static> Dispatch<wl_keyboard::WlKeyboard, ()> for Window<A> {
     ) {
         match event {
             wl_keyboard::Event::Key {
+                serial,
                 key,
                 state: WEnum::Value(state),
                 ..
             } => {
                 let pressed = state == wl_keyboard::KeyState::Pressed;
+                window.last_input = serial;
                 window.handle_events(vec![Event::KeyCode { code: key, pressed }]);
                 if window.modifiers.update(key, pressed) || !pressed {
                     return;
@@ -982,6 +1086,89 @@ impl<A: App + 'static> Dispatch<wl_keyboard::WlKeyboard, ()> for Window<A> {
                 window.handle_events(vec![event]);
             }
             wl_keyboard::Event::Leave { .. } => window.modifiers = Modifiers::default(),
+            _ => {}
+        }
+    }
+}
+
+impl<A: App + 'static> Dispatch<wl_data_device::WlDataDevice, ()> for Window<A> {
+    fn event(
+        window: &mut Self,
+        _: &wl_data_device::WlDataDevice,
+        event: wl_data_device::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // What is on the clipboard now; nothing is dragged here yet.
+        if let wl_data_device::Event::Selection { id } = event {
+            if let Some(old) = window.offer.take()
+                && Some(&old) != id.as_ref()
+            {
+                old.destroy();
+            }
+            window.offer = id;
+        }
+    }
+
+    fn event_created_child(
+        opcode: u16,
+        qh: &QueueHandle<Self>,
+    ) -> std::sync::Arc<dyn wayland_client::backend::ObjectData> {
+        match opcode {
+            wl_data_device::EVT_DATA_OFFER_OPCODE => qh.make_data::<wl_data_offer::WlDataOffer, _>(
+                std::sync::Mutex::new(Vec::<String>::new()),
+            ),
+            _ => panic!("wl_data_device made an object with event {opcode}"),
+        }
+    }
+}
+
+impl<A: App + 'static> Dispatch<wl_data_offer::WlDataOffer, std::sync::Mutex<Vec<String>>>
+    for Window<A>
+{
+    fn event(
+        _: &mut Self,
+        _: &wl_data_offer::WlDataOffer,
+        event: wl_data_offer::Event,
+        types: &std::sync::Mutex<Vec<String>>,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_data_offer::Event::Offer { mime_type } = event {
+            types.lock().unwrap().push(mime_type);
+        }
+    }
+}
+
+impl<A: App + 'static> Dispatch<wl_data_source::WlDataSource, ()> for Window<A> {
+    fn event(
+        window: &mut Self,
+        source: &wl_data_source::WlDataSource,
+        event: wl_data_source::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            // Another program pastes: the text goes to it, beside, so a
+            // slow reader holds the window up in nothing.
+            wl_data_source::Event::Send { fd, .. } => {
+                if let Some((_, text)) = window.source.as_ref().filter(|(s, _)| s == source) {
+                    let text = text.clone();
+                    std::thread::spawn(move || {
+                        use std::io::Write;
+                        let _ = std::fs::File::from(fd).write_all(text.as_bytes());
+                    });
+                }
+            }
+            // Something else was copied.
+            wl_data_source::Event::Cancelled => {
+                if window.source.as_ref().is_some_and(|(s, _)| s == source) {
+                    window.source = None;
+                }
+                source.destroy();
+            }
             _ => {}
         }
     }
@@ -1008,6 +1195,7 @@ delegate_noop!(@<A: App + 'static> Window<A>: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(@<A: App + 'static> Window<A>: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
 delegate_noop!(@<A: App + 'static> Window<A>: ignore wp_viewporter::WpViewporter);
 delegate_noop!(@<A: App + 'static> Window<A>: ignore wp_viewport::WpViewport);
+delegate_noop!(@<A: App + 'static> Window<A>: ignore wl_data_device_manager::WlDataDeviceManager);
 
 #[cfg(test)]
 mod tests {

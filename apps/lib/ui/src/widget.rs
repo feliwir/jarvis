@@ -1063,6 +1063,38 @@ impl<M: Clone + 'static> Widget<M> for TextInput<M> {
                 cx.messages.push((self.on_change)(value));
                 true
             }
+            // One line: what was copied over several becomes one.
+            Event::Paste(text) if cx.state.focus.as_ref() == Some(path) => {
+                let text = text
+                    .trim_end_matches(['\n', '\r'])
+                    .replace(['\n', '\r'], " ");
+                let editing = cx.state.get::<Editing>(path);
+                let cursor = editing.cursor.min(self.value.len());
+                let mut value = self.value.clone();
+                value.insert_str(cursor, &text);
+                editing.cursor = cursor + text.len();
+                cx.messages.push((self.on_change)(value));
+                cx.repaint = true;
+                true
+            }
+            // Copying and cutting take the whole field: it has no
+            // selection of its own.
+            Event::Chord {
+                modifiers,
+                character,
+            } if cx.state.focus.as_ref() == Some(path) && modifiers.control && !modifiers.alt => {
+                match character.to_ascii_lowercase() {
+                    'c' => crate::clipboard::copy(self.value.clone()),
+                    'x' => {
+                        crate::clipboard::copy(self.value.clone());
+                        cx.state.get::<Editing>(path).cursor = 0;
+                        cx.messages.push((self.on_change)(String::new()));
+                    }
+                    'v' => crate::clipboard::paste(),
+                    _ => return false,
+                }
+                true
+            }
             Event::Key(key) if cx.state.focus.as_ref() == Some(path) => {
                 let editing = cx.state.get::<Editing>(path);
                 let cursor = editing.cursor.min(self.value.len());

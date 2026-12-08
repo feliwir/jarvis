@@ -457,6 +457,7 @@ impl<M: Clone + 'static> Widget<M> for EditorView<M> {
                 }
             }
             Event::Text(text) if focused => editor.type_text(text),
+            Event::Paste(text) if focused => editor.paste_text(text),
             Event::Key(key) if focused => editor.key(*key),
             Event::Chord {
                 modifiers,
@@ -469,7 +470,8 @@ impl<M: Clone + 'static> Widget<M> for EditorView<M> {
                     'a' => editor.select_all(),
                     'c' => editor.copy(),
                     'x' => editor.cut(),
-                    'v' => editor.paste(),
+                    // The clipboard's text comes as a paste event.
+                    'v' => ui::clipboard::paste(),
                     _ => return false,
                 }
             }

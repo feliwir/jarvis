@@ -4,7 +4,8 @@
 //! Offered: `wl_compositor`, `wl_subcompositor` (see `subsurfaces`),
 //! `wl_shm` (ARGB8888 and XRGB8888), `wl_seat` (pointer and keyboard),
 //! `wl_output`, `xdg_wm_base` (toplevel windows; popups are refused
-//! for now), and `wp_fractional_scale_manager_v1` with `wp_viewporter`.
+//! for now), and `wp_fractional_scale_manager_v1` with `wp_viewporter`;
+//! `wl_data_device_manager`, the clipboard, is in `clipboard`.
 //! A surface's contents are copied out of its buffer at commit and the
 //! buffer released at once, so clients may reuse it straight away.
 //!

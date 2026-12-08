@@ -225,7 +225,9 @@ cannot be called back once sent. Ending a running program counts: what it held i
 - Selection survives a change of size class, of scale and of sort order.
 - **Clipboard:** Ctrl+C, Ctrl+X, Ctrl+V everywhere, with the same items in a menu and, on
   touch, from a long press. Cutting files moves them only when pasted; until then nothing
-  disappears. What was copied stays after the program ends. **Gap:** no clipboard yet.
+  disappears. What was copied stays after the program ends. **Today** for text, between all
+  programs (the desktop keeps a copy of up to 4 MiB): text fields copy and cut their whole
+  text, the editor its selection. **Gap:** the terminal, pictures and files.
 - Pasting into a field takes plain text unless the field can hold more.
 
 ## Navigation
@@ -434,7 +436,7 @@ In the order the work depends on. Earlier entries unblock later ones.
 | 5 | **Done.** Messages (toasts) with an action, in the toolkit | Undo after file actions |
 | 6 | **Done.** Approval of changing tools in the assistant; tools declare whether they only read; Stop | The assistant acting safely |
 | 7 | **Partly.** One running copy per program: opening again brings it forward | |
-| 8 | The clipboard (`wl_data_device`), then drag and drop | Copy and paste; dragging files |
+| 8 | **Partly** (text; dragging is a gap). The clipboard (`wl_data_device`), then drag and drop | Copy and paste; dragging files |
 | 9 | Multiple selection; Ctrl+A, Shift and Ctrl clicks | Acting on many items |
 | 10 | The file chooser, handing over single files | Programs without broad access |
 | 11 | Asking for broader access; grants in Settings | Network, camera, location |

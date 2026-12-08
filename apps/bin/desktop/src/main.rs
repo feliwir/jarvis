@@ -38,6 +38,7 @@
 //! screenshots and tests.
 
 mod clients;
+mod clipboard;
 mod input;
 mod launch;
 mod menu;
@@ -262,6 +263,10 @@ pub struct Desktop {
     /// The surface under the pointer, as clients were told.
     pointer_focus: Option<wl_surface::WlSurface>,
     keyboard_focus: Option<wl_surface::WlSurface>,
+    pub clipboard: clipboard::Clipboard,
+    /// The program with the keyboard is to be told what is on the
+    /// clipboard: it changed, or the keyboard moved.
+    pub clipboard_changed: bool,
     /// A window being dragged: its surface, and the pointer's offset in it.
     drag: Option<(ObjectId, Point)>,
     /// A window whose edges are being dragged.
@@ -844,6 +849,7 @@ impl Desktop {
             keyboard.modifiers(serial, self.input.modifier_mask(), 0, 0, 0);
         }
         self.keyboard_focus = Some(surface.clone());
+        self.clipboard_changed = true;
     }
 
     fn height(&self) -> f64 {
@@ -1620,6 +1626,7 @@ fn main() {
         }
     };
     clients::create_globals(&display.handle(), &screen);
+    clipboard::create_global(&display.handle());
     let (width, height) = (screen.width, screen.height);
     let scale = screen.scale;
     let mut desktop = Desktop {
@@ -1631,6 +1638,8 @@ fn main() {
         callbacks: HashMap::new(),
         pointers: Vec::new(),
         keyboards: Vec::new(),
+        clipboard: clipboard::Clipboard::default(),
+        clipboard_changed: false,
         outputs: Vec::new(),
         scales: Vec::new(),
         pointer: Point::new(width as f64 / scale / 2.0, height as f64 / scale / 2.0),
@@ -1750,6 +1759,10 @@ fn main() {
             for fd in &launch_fds {
                 fds.push(rustix::event::PollFd::new(fd, rustix::event::PollFlags::IN));
             }
+            let clipboard_fds = desktop.clipboard.fds();
+            for fd in &clipboard_fds {
+                fds.push(rustix::event::PollFd::new(fd, rustix::event::PollFlags::IN));
+            }
             let timeout = rustix::event::Timespec::try_from(wait).ok();
             let _ = rustix::event::poll(&mut fds, timeout.as_ref());
             if fds[first_input..first_input + input_count]
@@ -1784,6 +1797,7 @@ fn main() {
             }
         }
         launcher.serve(&mut |app_id| desktop.bring_forward(app_id));
+        desktop.clipboard.serve();
         for event in desktop.input.read() {
             if debug && let input::Happened::Key(code, pressed) = event {
                 eprintln!(
@@ -1809,6 +1823,9 @@ fn main() {
         }
         if let Err(error) = display.dispatch_clients(&mut desktop) {
             eprintln!("desktop: dispatching: {error}");
+        }
+        if desktop.clipboard_changed {
+            desktop.selection_changed(&display.handle());
         }
         let minute = clock_text();
         if minute != last_minute {

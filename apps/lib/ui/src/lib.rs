@@ -16,6 +16,7 @@
 //! backend, so an application runs on Jarvis's desktop and on any Wayland
 //! desktop alike. [`render`] draws a view without a window, for tests.
 
+pub mod clipboard;
 pub mod history;
 pub mod host;
 pub mod keep;
@@ -196,6 +197,9 @@ pub enum Event {
     Key(Key),
     /// Text typed (one or more characters), for the focused widget.
     Text(String),
+    /// The clipboard's text, asked for with [`clipboard::paste`], for the
+    /// focused widget.
+    Paste(String),
     /// A character key pressed with Control, Alt or the logo key held:
     /// the character it types (with Shift), and the modifiers.
     Chord {

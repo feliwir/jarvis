@@ -151,6 +151,25 @@ fn clicking_the_button_sends() {
         cx.messages.last(),
         Some(&Message::Edit("What runs right now?!".into()))
     );
+    // Pasted text goes in at the caret, on one line; cutting takes the
+    // field, onto the clipboard.
+    frame.event(&Event::Paste("\nand why\n".into()), &mut cx);
+    assert_eq!(
+        cx.messages.last(),
+        Some(&Message::Edit("What runs right now? and why".into()))
+    );
+    let control = ui::keys::Modifiers {
+        control: true,
+        ..Default::default()
+    };
+    frame.event(
+        &Event::Chord {
+            modifiers: control,
+            character: 'x',
+        },
+        &mut cx,
+    );
+    assert_eq!(cx.messages.last(), Some(&Message::Edit(String::new())));
 }
 
 /// A window's width and height have classes, and a view reads them.
