@@ -258,9 +258,23 @@ impl State {
             .expect("keyed by type")
     }
 
+    /// Whether the widget at `path` has state of type `T` yet.
+    pub fn has<T: Any>(&self, path: &Path) -> bool {
+        self.entries
+            .contains_key(&(path.clone(), TypeId::of::<T>()))
+    }
+
     /// Forgets the state of widgets no longer in the view.
     fn sweep(&mut self) {
         let used: std::collections::HashSet<_> = self.used.drain(..).collect();
+        // A text field that had the keys and is gone gives them back, to
+        // whatever takes them when nothing has them (see `on_keys`).
+        if let Some(focus) = &self.focus {
+            let field = (focus.clone(), TypeId::of::<widget::Editing>());
+            if self.entries.contains_key(&field) && !used.contains(&field) {
+                self.focus = None;
+            }
+        }
         self.entries.retain(|key, _| used.contains(key));
     }
 }

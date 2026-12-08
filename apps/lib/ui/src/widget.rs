@@ -886,7 +886,7 @@ impl<M: Clone + 'static> Widget<M> for Button<M> {
 // ---- text input ----
 
 #[derive(Default)]
-struct Editing {
+pub(crate) struct Editing {
     /// Byte offset of the cursor in the text.
     cursor: usize,
 }
@@ -897,6 +897,7 @@ pub struct TextInput<M> {
     placeholder: String,
     on_change: Box<dyn Fn(String) -> M>,
     on_submit: Option<M>,
+    on_escape: Option<M>,
     rect: Rect,
     style: TextStyle,
     laid: Option<gfx::Text>,
@@ -913,6 +914,7 @@ pub fn text_input<M: Clone + 'static>(
         placeholder: placeholder.into(),
         on_change: Box::new(on_change),
         on_submit: None,
+        on_escape: None,
         rect: Rect::ZERO,
         style: TextStyle::sans(BODY),
         laid: None,
@@ -927,8 +929,15 @@ impl<M: Clone + 'static> TextInput<M> {
         self
     }
 
-    /// Takes the keyboard when nothing else has it, so typing goes here
-    /// from the start.
+    /// Sent when Escape is pressed: the field is given up (a rename
+    /// cancelled, say), and the keys go back to the window.
+    pub fn on_escape(mut self, message: M) -> Self {
+        self.on_escape = Some(message);
+        self
+    }
+
+    /// Takes the keyboard as it appears, from the window's own keys (see
+    /// [`on_keys`]) if they have it, so typing goes here from the start.
     pub fn autofocus(mut self) -> Self {
         self.autofocus = true;
         self
@@ -959,7 +968,14 @@ impl<M: Clone + 'static> Widget<M> for TextInput<M> {
         let laid = cx.fonts.layout(shown, &self.style, None);
         let height = (self.style.size * self.style.line_height) as f64 + 2.0 * SPACE_2;
         self.laid = Some(laid);
-        if self.autofocus && cx.state.focus.is_none() {
+        // Nothing has the keys; or, as the field appears, a key handler
+        // around it does.
+        let new = !cx.state.has::<Editing>(path);
+        let free = match &cx.state.focus {
+            None => true,
+            Some(focus) => new && focus.len() < path.len() && path.starts_with(focus),
+        };
+        if self.autofocus && free {
             cx.state.focus = Some(path.clone());
             let len = self.value.len();
             cx.state.get::<Editing>(path).cursor = len;
@@ -1076,6 +1092,10 @@ impl<M: Clone + 'static> Widget<M> for TextInput<M> {
                         if let Some(message) = &self.on_submit {
                             cx.messages.push(message.clone());
                         }
+                    }
+                    Key::Escape if self.on_escape.is_some() => {
+                        cx.state.focus = None;
+                        cx.messages.extend(self.on_escape.clone());
                     }
                     _ => return false,
                 }
