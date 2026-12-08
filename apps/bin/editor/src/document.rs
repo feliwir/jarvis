@@ -314,6 +314,93 @@ impl Content {
     }
 }
 
+/// A stretch of a draft (see `draft`): of the file as it was opened, or
+/// bytes of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Segment {
+    File { start: u64, len: u64 },
+    Bytes(Vec<u8>),
+}
+
+impl Content {
+    /// The text as segments: what was added as bytes; the file's
+    /// stretches as references to it, or, `whole`, as bytes too (a draft
+    /// that does not need the file).
+    pub fn segments(&self, whole: bool) -> io::Result<Vec<Segment>> {
+        let mut out = Vec::with_capacity(self.pieces.len());
+        for piece in &self.pieces {
+            match piece.source {
+                Source::File if !whole => out.push(Segment::File {
+                    start: piece.start,
+                    len: piece.len,
+                }),
+                Source::File => {
+                    let mut bytes = vec![0; piece.len as usize];
+                    match &self.file {
+                        Some(file) => read_file(file, piece.start, &mut bytes)?,
+                        None => return Err(short()),
+                    }
+                    out.push(Segment::Bytes(bytes));
+                }
+                Source::Added => {
+                    let mut bytes = vec![0; piece.len as usize];
+                    self.read_added(piece.start, &mut bytes);
+                    out.push(Segment::Bytes(bytes));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// `file` (`file_len` long, or none) with the text `segments` make.
+    /// A segment reaching past the file's end makes it an error.
+    pub fn of_segments(
+        file: Option<File>,
+        file_len: u64,
+        segments: &[Segment],
+    ) -> io::Result<Self> {
+        let mut content = Content {
+            file: file.map(Arc::new),
+            file_len,
+            ..Content::default()
+        };
+        for segment in segments {
+            let piece = match segment {
+                Segment::File { start, len } => {
+                    if content.file.is_none() || start + len > file_len {
+                        return Err(short());
+                    }
+                    Piece {
+                        source: Source::File,
+                        start: *start,
+                        len: *len,
+                    }
+                }
+                Segment::Bytes(bytes) if bytes.is_empty() => continue,
+                Segment::Bytes(bytes) => content.add(bytes),
+            };
+            content.pieces.push(piece);
+        }
+        content.restart(0);
+        Ok(content)
+    }
+}
+
+impl Document {
+    /// The text as segments (see [`Content::segments`]).
+    pub fn segments(&self, whole: bool) -> io::Result<Vec<Segment>> {
+        self.content.segments(whole)
+    }
+
+    /// A document of `content` that is not what its file holds: changes
+    /// kept from before, not saved yet.
+    pub fn unsaved(content: Content) -> Self {
+        let mut document = Self::of(content);
+        document.saved_at = None;
+        document
+    }
+}
+
 /// One change: at `offset`, `removed` went and `inserted` came.
 #[derive(Clone, Debug)]
 struct Edit {

@@ -4,6 +4,7 @@
 
 mod cli;
 mod document;
+mod draft;
 mod editor;
 mod index;
 mod layout;
@@ -13,6 +14,7 @@ mod view;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::{Duration, Instant, SystemTime};
 
 use clap::Parser;
 use gfx::palette::*;
@@ -26,6 +28,7 @@ use crate::view::{EditorView, TextCache, shortcuts};
 enum Bar {
     Find,
     GoTo,
+    Versions,
 }
 
 #[derive(Clone, Debug)]
@@ -44,7 +47,18 @@ enum Message {
     GoTo,
     Undo,
     Redo,
+    /// Let the unsaved changes go; the file as it is saved.
+    Discard,
+    /// Bring the discarded changes back.
+    UndoDiscard,
+    /// Make the text the version at this place in the list, newest first.
+    BringBack(usize),
 }
+
+/// How long typing pauses before the draft is kept.
+const DRAFT_AFTER: Duration = Duration::from_secs(1);
+/// The largest file a version is kept of when it is opened or saved.
+const VERSION_MOST: u64 = 4 << 20;
 
 struct App {
     editor: Rc<RefCell<Editor>>,
@@ -54,8 +68,33 @@ struct App {
     bar: Option<Bar>,
     query: String,
     target: String,
-    /// Open was pressed with unsaved changes: once more opens anyway.
-    discard: bool,
+    /// Where unsaved changes are kept (see `draft`).
+    drafts: ui::keep::Drafts,
+    /// The document's version when its draft was last kept or let go,
+    /// and since when it differs.
+    drafted: u64,
+    changed_since: Option<Instant>,
+    /// The text came back from a draft: say so until it is saved or let
+    /// go. True when the file also changed elsewhere.
+    from_draft: Option<bool>,
+    /// The changes last discarded, as a draft, for Undo.
+    discarded: Option<Vec<u8>>,
+    toasts: ui::toast::Toasts<Message>,
+    /// A file was asked for on the command line: it is shown, not the
+    /// one open last time.
+    from_command_line: bool,
+}
+
+/// "5 minutes ago", for a version.
+fn ago(at: SystemTime) -> String {
+    let seconds = at.elapsed().map_or(0, |d| d.as_secs());
+    let (n, unit) = match seconds {
+        0..60 => return "Just now".into(),
+        60..3600 => (seconds / 60, "minute"),
+        3600..86_400 => (seconds / 3600, "hour"),
+        _ => (seconds / 86_400, "day"),
+    };
+    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
 }
 
 /// `path` made absolute, against the working folder.
@@ -64,6 +103,14 @@ fn absolute(path: &Path) -> PathBuf {
         path.to_path_buf()
     } else {
         std::env::current_dir().map_or_else(|_| path.to_path_buf(), |dir| dir.join(path))
+    }
+}
+
+/// Keeps `path`'s contents as a version, if it is a file small enough.
+fn keep_version(path: &Path) {
+    let small = std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= VERSION_MOST);
+    if small && let Ok(bytes) = std::fs::read(path) {
+        let _ = ui::keep::Versions::new().keep(path, &bytes);
     }
 }
 
@@ -96,8 +143,86 @@ impl App {
             bar: None,
             query: String::new(),
             target: String::new(),
-            discard: false,
+            drafts: ui::keep::Drafts::of("editor"),
+            drafted: 0,
+            changed_since: None,
+            from_draft: None,
+            discarded: None,
+            toasts: ui::toast::Toasts::new(),
+            from_command_line: false,
         }
+    }
+
+    /// The name the open text's draft is kept under.
+    fn draft_key(&self) -> PathBuf {
+        self.editor
+            .borrow()
+            .path
+            .clone()
+            .unwrap_or_else(draft::unnamed)
+    }
+
+    /// Keeps the unsaved changes as a draft, or lets the draft go when
+    /// there are none.
+    fn keep_draft(&mut self) {
+        let key = self.draft_key();
+        let editor = self.editor.borrow();
+        if editor.save.is_some() {
+            return;
+        }
+        if editor.document.modified() {
+            match draft::encode(&editor.document, editor.path.as_deref()) {
+                Ok(bytes) => {
+                    if let Err(error) = self.drafts.keep(&key, &bytes) {
+                        eprintln!("editor: cannot keep the draft: {error}");
+                    }
+                }
+                Err(error) => eprintln!("editor: cannot read the text for its draft: {error}"),
+            }
+        } else {
+            self.drafts.clear(&key);
+        }
+        self.drafted = editor.document.version;
+        self.changed_since = None;
+    }
+
+    /// Puts `editor` in place, with its draft if it has one, and keeps a
+    /// version of its file as it is now.
+    fn adopt(&mut self, editor: Editor) {
+        let modifiers = self.editor.borrow().modifiers;
+        let path = editor.path.clone();
+        *self.editor.borrow_mut() = editor;
+        self.editor.borrow_mut().modifiers = modifiers;
+        self.path = path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        self.from_draft = None;
+        let key = self.draft_key();
+        if let Some(bytes) = self.drafts.get(&key) {
+            match draft::decode(&bytes)
+                .ok_or_else(|| "The unsaved changes kept for it could not be read.".to_string())
+                .and_then(|kept| draft::bring_back(&kept, path.as_deref()))
+            {
+                Ok((document, back)) => {
+                    let read_only = self.editor.borrow().read_only;
+                    let mut editor = Editor::new(document, path.clone());
+                    editor.read_only = read_only;
+                    editor.modifiers = modifiers;
+                    *self.editor.borrow_mut() = editor;
+                    self.from_draft = Some(back == draft::Back::ChangedElsewhere);
+                }
+                Err(why) => {
+                    self.drafts.clear(&key);
+                    self.editor.borrow_mut().notice = Some(why);
+                }
+            }
+        }
+        if let Some(path) = &path {
+            keep_version(path);
+        }
+        self.drafted = self.editor.borrow().document.version;
+        self.changed_since = None;
     }
 
     fn open(&mut self) {
@@ -113,21 +238,96 @@ impl App {
                 editor.notice = Some("Saving: open another file once it is saved.".into());
                 return;
             }
-            if editor.document.modified() && !self.discard {
-                editor.notice =
-                    Some("There are unsaved changes: Open again to let them go.".into());
-                self.discard = true;
-                return;
-            }
         }
+        // Nothing is lost: what was not saved stays as a draft.
+        let unsaved = self.editor.borrow().document.modified();
+        let name = ui::App::title(self);
+        self.keep_draft();
         match Editor::open(&path) {
-            Ok(mut editor) => {
-                editor.modifiers = self.editor.borrow().modifiers;
-                *self.editor.borrow_mut() = editor;
-                self.path = path.display().to_string();
+            Ok(editor) => {
+                self.adopt(editor);
+                if unsaved {
+                    self.toasts.show(format!(
+                        "Unsaved changes to {} are kept. Open it again to go on",
+                        name.trim_end_matches(" •")
+                    ));
+                }
             }
             Err(error) => self.editor.borrow_mut().notice = Some(error),
         }
+    }
+
+    /// Lets the unsaved changes go, with Undo.
+    fn discard(&mut self) {
+        let path = self.editor.borrow().path.clone();
+        let kept = {
+            let editor = self.editor.borrow();
+            draft::encode(&editor.document, None).ok()
+        };
+        let fresh = match &path {
+            Some(path) => Editor::open(path),
+            None => Ok(Editor::empty()),
+        };
+        match fresh {
+            Ok(mut editor) => {
+                editor.modifiers = self.editor.borrow().modifiers;
+                *self.editor.borrow_mut() = editor;
+                self.from_draft = None;
+                self.keep_draft();
+                self.discarded = kept;
+                self.toasts
+                    .show_with("Unsaved changes discarded", "Undo", Message::UndoDiscard);
+            }
+            Err(error) => self.editor.borrow_mut().notice = Some(error),
+        }
+    }
+
+    fn undo_discard(&mut self) {
+        self.toasts.clear();
+        let Some(bytes) = self.discarded.take() else {
+            return;
+        };
+        let path = self.editor.borrow().path.clone();
+        let Some(Ok((document, _))) =
+            draft::decode(&bytes).map(|kept| draft::bring_back(&kept, None))
+        else {
+            return;
+        };
+        let read_only = self.editor.borrow().read_only;
+        let modifiers = self.editor.borrow().modifiers;
+        let mut editor = Editor::new(document, path);
+        editor.read_only = read_only;
+        editor.modifiers = modifiers;
+        *self.editor.borrow_mut() = editor;
+        self.keep_draft();
+    }
+
+    /// Makes the text the `index`th version, newest first: one step to
+    /// undo.
+    fn bring_back(&mut self, index: usize) {
+        let Some(path) = self.editor.borrow().path.clone() else {
+            return;
+        };
+        let versions = ui::keep::Versions::new().of(&path);
+        let Some(version) = versions.get(index) else {
+            return;
+        };
+        match version.read() {
+            Ok(bytes) => {
+                let mut editor = self.editor.borrow_mut();
+                editor.select_all();
+                editor.type_bytes(&bytes, false);
+                editor.move_to(0, false);
+                editor.notice = Some(format!(
+                    "The text as it was {}. Undo goes back.",
+                    ago(version.at).to_lowercase()
+                ));
+            }
+            Err(error) => {
+                self.editor.borrow_mut().notice = Some(format!("Cannot read that version: {error}"))
+            }
+        }
+        self.bar = None;
     }
 
     fn save(&mut self) {
@@ -142,6 +342,8 @@ impl App {
             editor.notice = Some("That is a folder: type a file's path.".into());
             return;
         }
+        // What is there now stays to go back to.
+        keep_version(&path);
         editor.save_to(path);
     }
 
@@ -187,6 +389,15 @@ impl App {
                 button("Find", Some(Message::ShowBar(Bar::Find)))
                     .kind(ButtonKind::Subtle)
                     .el(),
+                button(
+                    "Versions…",
+                    editor
+                        .path
+                        .is_some()
+                        .then_some(Message::ShowBar(Bar::Versions)),
+                )
+                .kind(ButtonKind::Subtle)
+                .el(),
                 button("Go to", Some(Message::ShowBar(Bar::GoTo)))
                     .kind(ButtonKind::Subtle)
                     .el(),
@@ -197,7 +408,92 @@ impl App {
         .padding_xy(SPACE_3, SPACE_2)
     }
 
+    /// The file's earlier versions, newest first, each to bring back.
+    fn versions(&self) -> Element<Message> {
+        let path = self.editor.borrow().path.clone();
+        let versions = path.map_or_else(Vec::new, |p| ui::keep::Versions::new().of(&p));
+        let mut rows: Vec<Element<Message>> = versions
+            .iter()
+            .take(8)
+            .enumerate()
+            .map(|(index, version)| {
+                let size = std::fs::metadata(&version.file).map_or(0, |m| m.len());
+                row(
+                    SPACE_3,
+                    vec![
+                        text_line(
+                            format!("{}   ·   {}", ago(version.at), size_text(size)),
+                            TextStyle::sans(BODY),
+                            TEXT,
+                        ),
+                        spacer(),
+                        button("Bring back", Some(Message::BringBack(index)))
+                            .kind(ButtonKind::Subtle)
+                            .el(),
+                    ],
+                )
+                .cross(Cross::Center)
+                .el()
+            })
+            .collect();
+        if rows.is_empty() {
+            rows.push(text_line(
+                "No earlier versions yet. One is kept when the file is opened and before each save.",
+                TextStyle::sans(BODY),
+                TEXT_MUTED,
+            ));
+        }
+        rows.push(
+            button("Close", Some(Message::CloseBar))
+                .kind(ButtonKind::Subtle)
+                .el()
+                .align_x(1.0),
+        );
+        column(SPACE_1, rows)
+            .el()
+            .padding_xy(SPACE_3, SPACE_2)
+            .background(SURFACE)
+            .el()
+    }
+
+    /// Says that the text has changes not saved to its file, kept from
+    /// before, with Save and Discard.
+    fn banner(&self) -> Option<Element<Message>> {
+        let elsewhere = self.from_draft?;
+        let editor = self.editor.borrow();
+        if !editor.document.modified() {
+            return None;
+        }
+        let text = if elsewhere {
+            "Changes not saved to this file. It also changed elsewhere since: saving replaces that."
+        } else {
+            "Changes not saved to this file."
+        };
+        Some(
+            row(
+                SPACE_2,
+                vec![
+                    text_line(text, TextStyle::sans(BODY), TEXT).grow(1.0),
+                    button("Discard", Some(Message::Discard))
+                        .kind(ButtonKind::Subtle)
+                        .el(),
+                    button("Save", editor.save.is_none().then_some(Message::Save))
+                        .kind(ButtonKind::Primary)
+                        .el(),
+                ],
+            )
+            .cross(Cross::Center)
+            .el()
+            .padding_xy(SPACE_3, SPACE_2)
+            .background(AMBER[9])
+            .el(),
+        )
+    }
+
     fn bar(&self, bar: Bar) -> Element<Message> {
+        if bar == Bar::Versions {
+            return self.versions();
+        }
         let editor = self.editor.borrow();
         let (field, action) = match bar {
             Bar::Find => {
@@ -215,6 +511,7 @@ impl App {
                         .el(),
                 )
             }
+            Bar::Versions => unreachable!("shown above"),
             Bar::GoTo => {
                 let hint = match editor.mode {
                     Mode::Text => "Line number",
@@ -358,9 +655,6 @@ impl ui::App for App {
     }
 
     fn update(&mut self, message: Message) {
-        if !matches!(message, Message::Open | Message::Changed) {
-            self.discard = false;
-        }
         match message {
             Message::Changed => {}
             Message::EditPath(path) => self.path = path,
@@ -384,6 +678,9 @@ impl ui::App for App {
             }
             Message::Undo => self.editor.borrow_mut().undo(),
             Message::Redo => self.editor.borrow_mut().redo(),
+            Message::Discard => self.discard(),
+            Message::UndoDiscard => self.undo_discard(),
+            Message::BringBack(index) => self.bring_back(index),
         }
     }
 
@@ -397,6 +694,7 @@ impl ui::App for App {
             return column(0.0, vec![text.grow(1.0), self.status()]).el();
         }
         let mut children = vec![title_bar(self.title()), self.toolbar()];
+        children.extend(self.banner());
         if let Some(bar) = self.bar {
             children.push(self.bar(bar));
         }
@@ -404,7 +702,7 @@ impl ui::App for App {
         children.push(self.status());
         let bar_open = self.bar.is_some();
         shortcuts(
-            column(0.0, children).el(),
+            self.toasts.over(column(0.0, children).el()),
             self.editor.clone(),
             move |event, _editor| match event {
                 Event::Chord {
@@ -426,7 +724,74 @@ impl ui::App for App {
     }
 
     fn tick(&mut self) -> bool {
-        self.editor.borrow_mut().tick()
+        let mut changed = self.editor.borrow_mut().tick();
+        changed |= self.toasts.tick();
+        // The draft follows the text a second after typing pauses.
+        let version = self.editor.borrow().document.version;
+        if version != self.drafted {
+            let since = *self.changed_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= DRAFT_AFTER {
+                self.keep_draft();
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn closing(&mut self) {
+        self.keep_draft();
+    }
+
+    /// The file open, where the cursor was, and how it was shown.
+    fn kept(&self) -> Option<String> {
+        let editor = self.editor.borrow();
+        let path = editor
+            .path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let mode = match editor.mode {
+            Mode::Text => "text",
+            Mode::Hex => "hex",
+        };
+        Some(format!(
+            "path\t{path}\ncursor\t{}\nmode\t{mode}\n",
+            editor.cursor
+        ))
+    }
+
+    fn restore(&mut self, kept: &str) {
+        // A file asked for on the command line wins.
+        if self.from_command_line {
+            return;
+        }
+        let field = |name: &str| {
+            kept.lines()
+                .find_map(|line| line.strip_prefix(name)?.strip_prefix('\t'))
+                .unwrap_or_default()
+        };
+        let path = field("path");
+        if !path.is_empty() {
+            match Editor::open(Path::new(path)) {
+                Ok(editor) => self.adopt(editor),
+                Err(error) => {
+                    self.editor.borrow_mut().notice =
+                        Some(format!("{error}. It was open last time."));
+                    return;
+                }
+            }
+        } else {
+            // A text never named: its draft, if any.
+            self.adopt(Editor::empty());
+        }
+        let mut editor = self.editor.borrow_mut();
+        if (field("mode") == "hex") != (editor.mode == Mode::Hex) {
+            editor.toggle_mode();
+        }
+        if let Ok(cursor) = field("cursor").parse::<u64>() {
+            let end = editor.len();
+            editor.move_to(cursor.min(end), false);
+        }
     }
 }
 
@@ -450,7 +815,9 @@ fn main() {
     if let Some(line) = cli.line {
         editor.go_to(&line.to_string());
     }
-    let mut app = App::new(editor);
+    let mut app = App::new(Editor::empty());
+    app.from_command_line = cli.file.is_some();
+    app.adopt(editor);
     if app.path.is_empty()
         && let Some(file) = &cli.file
     {
